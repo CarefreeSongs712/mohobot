@@ -290,3 +290,49 @@ async def test_stop_keeps_real_echo_reader_and_bot_identity_until_archive_finish
             if stopping is not None:
                 await asyncio.gather(stopping, return_exceptions=True)
             await server.stop()
+
+
+async def test_confirmed_archive_write_survives_caller_or_transport_cancellation():
+    for cancel_via in ("caller", "transport"):
+        with tempfile.TemporaryDirectory() as folder:
+            server, manager, instance, socket = _server(folder)
+            entered, release = asyncio.Event(), asyncio.Event()
+            write_archive = server._write_archive_line
+
+            async def held_archive(*args, **kwargs):
+                entered.set()
+                await release.wait()
+                await write_archive(*args, **kwargs)
+
+            server._write_archive_line = held_archive
+            sending = asyncio.create_task(server.send_to_bot(
+                instance.bot_id, "send_private_msg",
+                {"user_id": 444, "message": "confirmed before cancellation"},
+                wait_response=True,
+            ))
+            stopping = None
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                if cancel_via == "caller":
+                    sending.cancel()
+                else:
+                    stopping = asyncio.create_task(server.stop())
+                await asyncio.wait_for(asyncio.gather(sending, return_exceptions=True), 1)
+                assert sending.cancelled()
+                assert server._archive_tasks, "confirmed archive must retain an owner"
+                release.set()
+                if stopping is not None:
+                    await asyncio.wait_for(stopping, 1)
+                await server.stop()
+                rows = _rows(folder, instance.bot_id)
+                assert len(socket.payloads) == len(rows) == 1
+                assert rows[0]["message_id"] == "1"
+                assert not manager._pending_sent and not manager._pending_responses
+            finally:
+                release.set()
+                if not sending.done():
+                    sending.cancel()
+                await asyncio.gather(sending, return_exceptions=True)
+                if stopping is not None:
+                    await asyncio.gather(stopping, return_exceptions=True)
+                await server.stop()

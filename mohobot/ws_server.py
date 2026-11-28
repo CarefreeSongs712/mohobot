@@ -712,13 +712,17 @@ class WSServer:
                 outcome.update(status="failed", reason="negative_ack")
             else:
                 outcome.update(status="unknown", reason="unconfirmed_ack")
-        await self._archive_sent_message(
+        archive = self._start_archive_task(self._archive_sent_message(
             bot_id, chat_type, chat_id, action, params, None, echo, source,
             owns_response=False, response=response,
-        )
+        ))
+        await asyncio.shield(archive)
         return response
 
     def _spawn_archive_task(self, coro) -> None:
+        self._start_archive_task(coro)
+
+    def _start_archive_task(self, coro) -> asyncio.Task:
         """Keep archive ownership until stop() drains it, even during shutdown."""
         task = asyncio.create_task(coro, name="archive-send")
         self._archive_tasks.add(task)
@@ -739,6 +743,7 @@ class WSServer:
             except TaskSupervisorClosed:
                 # A rejected wrapper is closed; the actual archive remains live.
                 pass
+        return task
 
     def _archive_task_done(self, task: asyncio.Task) -> None:
         self._archive_tasks.discard(task)
