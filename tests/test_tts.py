@@ -1059,7 +1059,7 @@ async def test_streaming_all_segments_dropped_skips_tagged_tts() -> None:
     out = await handler._stream_llm_reply(
         "bot_001", _event_with_text("（咬天钿）"), [], {})
 
-    assert out != ""  # 文本仍是英文漂移内容, 只是没发出去
+    assert out == ""  # 全部丢弃时没有可持久化的正文, 不能把未展示内容写入记忆。
     assert _displayed(handler) == ""
     assert tts.jobs == []
 
