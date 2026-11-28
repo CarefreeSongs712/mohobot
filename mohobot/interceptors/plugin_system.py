@@ -344,7 +344,10 @@ class PluginSystem(Interceptor):
         imports = PluginImports(module_name, entry_dir)
         meta["_imports"] = imports
         module = None
-        tool_stage = registry.new_plugin_stage(plugin_name, self._state_file)
+        tool_stage = registry.new_plugin_stage(
+            plugin_name, self._state_file,
+            admission_closed=lambda: self._admission_closed,
+        )
         meta["_llm_tool_stage"] = tool_stage
         tool_stage.tools.update(registry.take_unowned_plugin_tools(plugin_name))
         try:
@@ -841,7 +844,10 @@ class PluginSystem(Interceptor):
 
         stage = meta.get("_llm_tool_stage")
         if stage is None:
-            stage = registry.new_plugin_stage(str(meta.get("name", "")), self._state_file)
+            stage = registry.new_plugin_stage(
+                str(meta.get("name", "")), self._state_file,
+                admission_closed=lambda: self._admission_closed,
+            )
             import_tools = meta.get("_llm_tool_import_tools")
             if isinstance(import_tools, dict):
                 stage.tools.update(import_tools)
@@ -930,7 +936,11 @@ class PluginSystem(Interceptor):
 
     def close_admission(self) -> None:
         """Retire this plugin system before the application drains it."""
+        from mohobot.services.llm_tools import registry
+
         self._admission_closed = True
+        for meta in self._plugins:
+            registry.block_owner(str(meta.get("name", "")))
 
     def _require_admission(self) -> None:
         if self._admission_closed:

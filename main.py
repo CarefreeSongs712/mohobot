@@ -730,6 +730,8 @@ class MohobotApplication:
     async def _shutdown_components(self) -> None:
         logger.info("Shutting down Mohobot...")
         self._running = False
+        if self._plugin_system:
+            self._plugin_system.close_admission()
 
         # 歌曲索引后台构建是 daemon 线程: 先请求取消并等待退出,
         # 避免面板内重启/再次 startup 时出现两个构建线程。
