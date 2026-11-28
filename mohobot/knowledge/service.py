@@ -309,16 +309,23 @@ class KnowledgeService:
             if self._state["indexing"]:
                 return {"error": "索引重建已在进行中"}
             self._state["indexing"] = True
+            # 捕获与登记之间不能 await: 扫描/元数据读取期间热更也可能退休该实例。
+            embedding = self._embedding
+            embedding_identity = self._embedding_identity(embedding)
+            self._acquire_provider(embedding)
             try:
-                return await self._reindex_locked(force)
+                return await self._reindex_locked(force, embedding, embedding_identity)
             except Exception as exc:
                 self._state["error"] = str(exc)
                 logger.warning(f"知识库索引重建失败: {exc}")
                 return {"error": str(exc)}
             finally:
+                self._release_provider(embedding)
                 self._state["indexing"] = False
 
-    async def _reindex_locked(self, force: bool) -> dict:
+    async def _reindex_locked(
+        self, force: bool, embedding, embedding_identity: tuple[str, str],
+    ) -> dict:
         started = time.monotonic()
         source_dir = self._cfg.source_dir
         if not Path(source_dir).is_dir():
@@ -331,16 +338,14 @@ class KnowledgeService:
         for path, abs_path, _, _ in files:
             all_chunks[path] = await asyncio.to_thread(chunk_file, abs_path, path)
 
-        # 捕获本次重建使用的 provider: sync_config 可能并发替换 self._embedding,
-        # 重建中途读 live 属性会混用旧模型标签与新 provider 向量(异代写入)。
-        embedding = self._embedding
-        embedding_identity = self._embedding_identity(embedding)
+        # reindex 入场时已捕获并持有 provider, 不能在 await 后改读 live 实例,
+        # 否则热更可能混用旧模型标签与新 provider 向量(异代写入)。
         fingerprint = self._identity_fingerprint(embedding_identity)
 
         # 实际用于嵌入的模型名: provider 自报优先。热同步换模型但 provider 重建
         # 失败(如缺 key)时 provider 仍是旧模型 —— meta/行标签必须反映真实模型,
         # 否则标记成新模型会导致下次配置齐后漏触发重建, 索引混入旧模型向量。
-        embed_model = embedding_identity[0] or self._cfg.embedding_model
+        embed_model = embedding_identity[0]
         stored = await asyncio.to_thread(self._store.list_file_states)
         stored_model = await asyncio.to_thread(self._store.get_meta, "embedding_model")
         stored_fingerprint = await asyncio.to_thread(
@@ -367,16 +372,10 @@ class KnowledgeService:
             ]
             if pending:
                 # 嵌入输入带标题(标题不含在正文里, 带上才能命中"按名字搜"的查询)
-                # 在途使用期间 sync_config 可能把该 provider 移出活跃列表, 计数
-                # 保证延迟关闭任务不会关掉正在嵌入的客户端(#158 N3)。
-                self._acquire_provider(embedding)
-                try:
-                    vectors = await embed_in_batches(
-                        embedding,
-                        [f"{c.title}\n{c.text}" for _, c in pending],
-                    )
-                finally:
-                    self._release_provider(embedding)
+                vectors = await embed_in_batches(
+                    embedding,
+                    [f"{c.title}\n{c.text}" for _, c in pending],
+                )
                 by_file: dict[str, list[dict]] = {}
                 for (path, chunk), vec in zip(pending, vectors):
                     by_file.setdefault(path, []).append({
