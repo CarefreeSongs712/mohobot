@@ -2,6 +2,7 @@
 import json
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 from review.app import create_app
 from review.config import ReviewConfig, ReviewUser
 from review.hash_password import hash_password
-from review.loader import MohobotData, parse_session_key
+from review.loader import MohobotData, _ROW_FIELDS, parse_session_key
 from review.store import ReviewStore
 
 
@@ -91,3 +92,105 @@ def test_symlinked_merged_file_cannot_escape_root():
         assert data.list_sessions(force=True) == []
         with pytest.raises(ValueError, match="history"):
             data.history_path("_merged/group/20002")
+
+
+def _cached_history_fixture(root: Path, cache: Path):
+    sessions = {
+        "bot_001/private/10001": "history/bot_001/private/10001.jsonl",
+        "bot_legacy/group/20003": "history/bot_legacy/group/20003.jsonl",
+        "_merged/group/20002": "history/group/20002.jsonl",
+    }
+    data = MohobotData(root, cache_path=cache)
+    try:
+        for number, (sk, rel) in enumerate(sessions.items(), 1):
+            path = root / rel
+            _write(path)
+            row = json.loads(path.read_text(encoding="utf-8"))
+            row["message_id"] = f"valid-cache-{number}"
+            row["message"][0]["data"]["text"] = f"valid-cache-content-{number}"
+            if "/group/" in sk:
+                row.update(post_type="message_sent", message_type="group",
+                           bot_id="bot_legacy", source="llm")
+            path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            assert len(data.load_entries(sk)) == 1
+        data.flush_cache()
+        return sessions, json.loads(cache.read_text(encoding="utf-8"))
+    finally:
+        data.flush_cache()
+
+
+def test_legacy_v10_sidecar_cannot_return_outside_history_rows(tmp_path: Path):
+    root, cache = tmp_path / "data", tmp_path / "sidecar.json"
+    sessions, payload = _cached_history_fixture(root, cache)
+    outside = root / "private" / "outside.jsonl"
+    _write(outside)
+    outside_bytes = outside.read_bytes()
+    item = json.loads(json.dumps(payload["files"][sessions["bot_001/private/10001"]]))
+    item["rows"][0][_ROW_FIELDS.index("text")] = "fixture-cache-residue"
+    payload["version"] = 10
+    payload["files"]["private/outside.jsonl"] = item
+    cache.write_text(json.dumps(payload), encoding="utf-8")
+
+    data = MohobotData(root, cache_path=cache, exempt_uids=[222])
+    try:
+        assert data.search_content("fixture-cache-residue") == []
+        for sk in sessions:
+            assert len(data.load_entries(sk)) == 1
+        assert str(outside) not in data._file_cache
+        assert {entry["session_key"] for entry in data.list_sessions(force=True)} == {
+            "bot_001/private/10001", "_merged/group/20002",
+        }
+        assert data.unreviewed_counts({}) == {
+            "bot_legacy/group/20003": 1, "_merged/group/20002": 1,
+        }
+        assert data.exempt_pending_counts({}) == {"bot_001/private/10001": 1}
+        data.flush_cache()
+        assert set(json.loads(cache.read_text(encoding="utf-8"))["files"]) == set(sessions.values())
+        assert outside.read_bytes() == outside_bytes
+    finally:
+        data.flush_cache()
+    restarted = MohobotData(root, cache_path=cache)
+    try:
+        assert restarted.search_content("fixture-cache-residue") == []
+        assert len(restarted.search_content("valid-cache-content")) == 3
+    finally:
+        restarted.flush_cache()
+
+
+def test_current_sidecar_keeps_only_canonical_history_layouts(tmp_path: Path):
+    root, cache = tmp_path / "data", tmp_path / "sidecar.json"
+    sessions, payload = _cached_history_fixture(root, cache)
+    expected = {str(root / rel) for rel in sessions.values()}
+    history_bytes = {rel: (root / rel).read_bytes() for rel in sessions.values()}
+    template = payload["files"][sessions["bot_001/private/10001"]]
+    invalid = [
+        "private/outside.jsonl", "history-extra/bot_001/private/10001.jsonl",
+        "history/bot_001/unknown/10001.jsonl", "history/group/nested/20002.jsonl",
+        "history/_merged/private/10001.jsonl", "history/_merged/group/20002.jsonl",
+        "history/bot_001/private/.jsonl", "history/bot_001/private/../10001.jsonl",
+        "history/bot_001/private/10001.txt", "history\\bot_001\\private\\10001.jsonl",
+        str((root / sessions["bot_001/private/10001"]).resolve()),
+    ]
+    for rel in invalid:
+        payload["files"][rel] = json.loads(json.dumps(template))
+    cache.write_text(json.dumps(payload), encoding="utf-8")
+
+    data = MohobotData(root, cache_path=cache)
+    try:
+        data._ensure_cache_loaded()
+        assert set(data._file_cache) == expected
+        with patch.object(data, "_parse_line", side_effect=AssertionError("valid cache reparsed")), \
+                patch.object(data, "_parse_merged_line", side_effect=AssertionError("valid cache reparsed")):
+            for sk in sessions:
+                assert len(data.load_entries(sk)) == 1
+        data.flush_cache()
+        assert set(json.loads(cache.read_text(encoding="utf-8"))["files"]) == set(sessions.values())
+        assert all((root / rel).read_bytes() == raw for rel, raw in history_bytes.items())
+    finally:
+        data.flush_cache()
+    restarted = MohobotData(root, cache_path=cache)
+    try:
+        restarted._ensure_cache_loaded()
+        assert set(restarted._file_cache) == expected
+    finally:
+        restarted.flush_cache()

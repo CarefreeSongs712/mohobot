@@ -407,8 +407,10 @@ class MohobotData:
                 return
             for rel, d in (data.get("files") or {}).items():
                 try:
-                    self._file_cache[str(self.data_dir / rel)] = _FileIndex.from_cache(d)
+                    path = self._restored_history_path(rel)
+                    self._file_cache[str(path)] = _FileIndex.from_cache(d)
                 except Exception:
+                    self._mark_dirty()  # Rewrite rejected legacy entries out of the sidecar.
                     continue
         except Exception:
             pass  # 缓存文件损坏 → 忽略, 走冷解析
@@ -520,6 +522,20 @@ class MohobotData:
 
     def _hist_base(self) -> Path:
         return self.data_dir / "history"
+
+    def _restored_history_path(self, rel: str) -> Path:
+        """Accept only canonical sidecar keys for supported history layouts."""
+        parts = rel.split("/")
+        if len(parts) == 3 and parts[:2] == ["history", "group"]:
+            bot_id, chat_type, name = MERGED_BOT_ID, "group", parts[2]
+        elif len(parts) == 4 and parts[0] == "history" and parts[1] != MERGED_BOT_ID:
+            bot_id, chat_type, name = parts[1:]
+        else:
+            raise InvalidSessionKey("bad cached history path")
+        if not name.endswith(".jsonl"):
+            raise InvalidSessionKey("bad cached history path")
+        # Reuse both session validation and resolved containment, including links.
+        return self.history_path(session_key(bot_id, chat_type, name[:-6]))
 
     def _checked_history_path(self, path: Path) -> Path:
         """Resolve links for containment, retaining the lexical cache key."""
