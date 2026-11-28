@@ -336,3 +336,75 @@ async def test_confirmed_archive_write_survives_caller_or_transport_cancellation
                 if stopping is not None:
                     await asyncio.gather(stopping, return_exceptions=True)
                 await server.stop()
+
+
+async def _assert_cancelled_shutdown_keeps_archive_owned(shutdown_method):
+    with tempfile.TemporaryDirectory() as folder:
+        server, manager, instance, socket = _server(folder)
+        entered, release, scheduler_closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        path = server._archive_paths(instance.bot_id, "private", 444)[0]
+        writer = server._get_archive_writer(path)
+        await writer._ensure_open()
+        append = writer.append
+        close_scheduler = server._outbound_scheduler.close
+
+        async def held_append(event):
+            entered.set()
+            await release.wait()
+            await append(event)
+
+        async def observed_scheduler_close():
+            await close_scheduler()
+            scheduler_closed.set()
+
+        writer.append = held_append
+        server._outbound_scheduler.close = observed_scheduler_close
+        stopping = retry = None
+        try:
+            await server.send_private_msg(instance.bot_id, 444, "confirmed before shutdown cancellation")
+            await asyncio.wait_for(entered.wait(), 1)
+            archive_task, = server._archive_tasks
+            assert instance.is_my_message("private", 444, 1)
+            stopping = asyncio.create_task(getattr(server, shutdown_method)())
+            await asyncio.wait_for(scheduler_closed.wait(), 1)
+            stopping.cancel()
+            await asyncio.wait_for(asyncio.gather(stopping, return_exceptions=True), 1)
+            assert stopping.cancelled(), "shutdown cancellation must reach its caller"
+            assert not archive_task.done(), "shutdown cancellation must not cancel the archive"
+            assert archive_task in server._archive_tasks, "pending archive must retain its owner"
+            assert server._archive_writers[path] is writer
+            assert writer._file is not None and not writer._file.closed
+            assert _rows(folder, instance.bot_id) == []
+
+            scheduler_closed.clear()
+            retry = asyncio.create_task(getattr(server, shutdown_method)())
+            await asyncio.wait_for(scheduler_closed.wait(), 1)
+            assert not retry.done(), "retry must drain the same pending archive"
+            assert writer._file is not None and not writer._file.closed
+            release.set()
+            await asyncio.wait_for(retry, 1)
+            await server.stop()
+            rows = _rows(folder, instance.bot_id)
+            assert len(socket.payloads) == len(rows) == 1
+            assert rows[0]["message_id"] == "1"
+            assert archive_task.done() and not archive_task.cancelled()
+            assert not server._send_tasks and not server._archive_tasks
+            assert not server._archive_writers and writer._file is None
+            assert not manager._pending_sent and not manager._pending_responses
+        finally:
+            release.set()
+            if stopping is not None:
+                if not stopping.done():
+                    stopping.cancel()
+                await asyncio.gather(stopping, return_exceptions=True)
+            if retry is not None:
+                await asyncio.gather(retry, return_exceptions=True)
+            await asyncio.wait_for(server.stop(), 1)
+
+
+async def test_stop_waiter_cancellation_preserves_confirmed_archive_for_retry():
+    await _assert_cancelled_shutdown_keeps_archive_owned("stop")
+
+
+async def test_close_waiter_cancellation_preserves_confirmed_archive_for_retry():
+    await _assert_cancelled_shutdown_keeps_archive_owned("close")

@@ -171,7 +171,11 @@ class WSServer:
         # No send can submit another handoff after this point. In particular,
         # never close a writer while an echo timeout can still reopen it.
         if self._archive_tasks:
-            await asyncio.gather(*tuple(self._archive_tasks), return_exceptions=True)
+            # A cancelled shutdown waiter must leave archives owned and alive
+            # so a retry can drain them before closing their writers.
+            await asyncio.shield(asyncio.gather(
+                *tuple(self._archive_tasks), return_exceptions=True,
+            ))
         # Keep the response reader and bot identity alive until all dispatched
         # messages have either an echo or their bounded local-id fallback.
         if self._server:
