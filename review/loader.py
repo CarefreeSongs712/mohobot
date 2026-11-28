@@ -56,11 +56,24 @@ def session_key(bot_id: str, chat_type: str, chat_id: str) -> str:
     return f"{bot_id}/{chat_type}/{chat_id}"
 
 
+class InvalidSessionKey(ValueError):
+    """Invalid session input or a history path outside its data boundary."""
+
+
 def parse_session_key(key: str) -> tuple[str, str, str]:
-    parts = key.split("/")
-    if len(parts) != 3:
-        raise ValueError(f"bad session key: {key!r}")
-    return parts[0], parts[1], parts[2]
+    parts = key.split("/") if isinstance(key, str) else []
+    if (len(parts) != 3 or any(
+        not part or part in (".", "..")
+        or any(not (char.isalnum() or char in "_-.") for char in part)
+        for part in parts
+    )):
+        raise InvalidSessionKey("bad session key")
+    bot_id, chat_type, chat_id = parts
+    if chat_type not in ("private", "group") or (
+        bot_id == MERGED_BOT_ID and chat_type != "group"
+    ):
+        raise InvalidSessionKey("bad session key")
+    return bot_id, chat_type, chat_id
 
 
 def content_fingerprint(sk: str, kind: str, timestamp: Any, content: str) -> str:
@@ -508,16 +521,29 @@ class MohobotData:
     def _hist_base(self) -> Path:
         return self.data_dir / "history"
 
+    def _checked_history_path(self, path: Path) -> Path:
+        """Resolve links for containment, retaining the lexical cache key."""
+        try:
+            if not path.resolve().is_relative_to(self._hist_base().resolve()):
+                raise InvalidSessionKey("path outside history")
+        except (OSError, RuntimeError) as exc:
+            raise InvalidSessionKey("invalid history path") from exc
+        return path
+
     def history_path(self, sk: str) -> Path:
         bot_id, chat_type, chat_id = parse_session_key(sk)
         if bot_id == MERGED_BOT_ID and chat_type == "group":
             # 群聊合并会话: 单文件 data/history/group/{群号}.jsonl
-            return self._hist_base() / "group" / f"{chat_id}.jsonl"
-        return self._hist_base() / bot_id / chat_type / f"{chat_id}.jsonl"
+            path = self._hist_base() / "group" / f"{chat_id}.jsonl"
+        else:
+            path = self._hist_base() / bot_id / chat_type / f"{chat_id}.jsonl"
+        return self._checked_history_path(path)
 
     def _group_file(self, group_id: str) -> Path:
         """群聊合并归档文件 data/history/group/{群号}.jsonl。"""
-        return self._hist_base() / "group" / f"{group_id}.jsonl"
+        return self._checked_history_path(
+            self._hist_base() / "group" / f"{group_id}.jsonl",
+        )
 
     # ── bot 元信息 ───────────────────────────────────────────
 
@@ -667,6 +693,11 @@ class MohobotData:
         派生缓存继续复用旧内容(issue #133)。
         """
         self._ensure_cache_loaded()
+        try:
+            self._checked_history_path(path)
+        except InvalidSessionKey:
+            self._forget_file(path)
+            return None
         try:
             st = path.stat()
         except FileNotFoundError:
