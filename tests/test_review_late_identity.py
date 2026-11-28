@@ -8,7 +8,7 @@ import httpx
 from review.app import create_app
 from review.config import ReviewConfig, ReviewUser
 from review.hash_password import hash_password
-from review.loader import MohobotData
+from review.loader import MohobotData, _ROW_FIELDS
 from review.store import ReviewStore
 
 
@@ -77,6 +77,164 @@ def test_late_reference_deduplicates_and_reassigns_deterministically(tmp_path: P
     data.flush_cache()
     cold = MohobotData(tmp_path, cache_path=tmp_path / "sidecar.json")
     assert cold.load_entries(sk)[0]["bot"] == "bot_001"
+
+
+def _assert_late_reference_duplicate_preserves_first_archive_position(
+    tmp_path: Path, legacy: bool, mode: str, mid: str,
+) -> None:
+    path = tmp_path / "history" / ("bot_001/group" if legacy else "group") / "20001.jsonl"
+    sk = "bot_001/group/20001" if legacy else "_merged/group/20001"
+    user = _event(mid, replies=("b", "b"))
+    sent = _event("b", bot="bot_001")
+    _write(path, [user, sent, user] if mode == "batch" else [user])
+    cache = tmp_path / "sidecar.json"
+    data = MohobotData(tmp_path, cache_path=cache)
+    if mode != "batch":
+        assert data.load_entries(sk) == []
+        if mode == "cold_pending":
+            data.flush_cache()
+            data = MohobotData(tmp_path, cache_path=cache)
+        _write(path, [sent, user], append=True)
+    archive = path.read_bytes()
+    duplicate_position = sum(map(len, archive.splitlines(keepends=True)[:2]))
+    expected = [mid, "b"] + ([""] if legacy and not mid else [])
+    rows = data.load_entries(sk)
+    assert [row["mid"] for row in rows] == expected
+    assert rows[0]["_position"] == 0
+    index = data._file_cache[str(path)]
+    positions = {0} if mid else {0, duplicate_position}
+    assert len(index.rows) == (2 if mid else 3)
+    assert index.seen_mids == ({mid, "b"} if mid else {"b"})
+    assert set(index.reference_rows) == positions
+    assert index.reference_targets == {position: ((), ("b",)) for position in positions}
+    assert index.reference_lookup == {("reply", "b"): positions}
+    assert index.pending_references == set()
+    data.flush_cache()
+    saved = cache.read_text(encoding="utf-8")
+    cold = MohobotData(tmp_path, cache_path=cache)
+    assert cold.load_entries(sk) == rows
+    restored = cold._file_cache[str(path)]
+    assert restored.seen_mids == index.seen_mids
+    assert restored.reference_targets == index.reference_targets
+    assert restored.reference_lookup == index.reference_lookup
+    assert restored.pending_references == set()
+    cold.flush_cache()
+    assert cache.read_text(encoding="utf-8") == saved
+    assert path.read_bytes() == archive
+
+
+def _assert_earlier_same_mid_replaces_valid_copy_and_keeps_owner_reassignment(
+    tmp_path: Path, cold: bool,
+) -> None:
+    path = tmp_path / "history/group/20001.jsonl"
+    sk = "_merged/group/20001"
+    first = _event("u", replies=("late", "late", "last"))
+    duplicate = _event("u", replies=("visible",))
+    _write(path, [first, _event("visible", bot="bot_002"), duplicate])
+    cache = tmp_path / "sidecar.json"
+    data = MohobotData(tmp_path, cache_path=cache)
+    before = data.load_entries(sk)
+    assert [row["mid"] for row in before] == ["visible", "u"]
+    assert before[1]["_position"] > 0 and before[1]["bot"] == "bot_002"
+    data.flush_cache()
+    if cold:
+        data = MohobotData(tmp_path, cache_path=cache)
+    _write(path, [_event("late", bot="bot_001", source="auto")], append=True)
+    rows = data.load_entries(sk)
+    assert [row["mid"] for row in rows] == ["u", "visible"]
+    assert rows[0]["_position"] == 0 and rows[0]["bot"] == "bot_001"
+    assert before[1]["bot"] == "bot_002"  # Published snapshots remain immutable.
+    index = data._file_cache[str(path)]
+    assert set(index.reference_rows) == {0}
+    assert index.reference_lookup == {("reply", "late"): {0}, ("reply", "last"): {0}}
+    _write(path, [_event("last", bot="bot_000", source="auto"), duplicate], append=True)
+    final = data.load_entries(sk)
+    assert [row["mid"] for row in final] == ["u", "visible"]
+    assert final[0]["_position"] == 0 and final[0]["bot"] == "bot_000"
+    assert rows[0]["bot"] == "bot_001"
+    assert len(index.rows) == 2 and index.seen_mids == {"u", "visible"}
+    assert set(index.reference_rows) == {0} and not index.pending_references
+    data.flush_cache()
+    restarted = MohobotData(tmp_path, cache_path=cache)
+    assert restarted.load_entries(sk) == final
+
+
+def _assert_v11_late_reference_duplicate_cache_rebuilds_from_unchanged_history(
+    tmp_path: Path, legacy: bool,
+) -> None:
+    path = tmp_path / "history" / ("bot_001/group" if legacy else "group") / "20001.jsonl"
+    sk = "bot_001/group/20001" if legacy else "_merged/group/20001"
+    user, sent = _event("u", replies=("b",)), _event("b", bot="bot_001")
+    _write(path, [user, sent, user])
+    archive = path.read_bytes()
+    duplicate_position = sum(map(len, archive.splitlines(keepends=True)[:2]))
+    cache = tmp_path / "sidecar.json"
+    data = MohobotData(tmp_path, cache_path=cache)
+    data.load_entries(sk)
+    data.flush_cache()
+    payload = json.loads(cache.read_text(encoding="utf-8"))
+    cached = payload["files"][path.relative_to(tmp_path).as_posix()]
+    by_mid = {dict(zip(_ROW_FIELDS, row))["mid"]: row for row in cached["rows"]}
+    by_mid["u"][_ROW_FIELDS.index("_position")] = duplicate_position
+    cached["rows"] = [by_mid["b"], by_mid["u"]]
+    cached["references"] = [[duplicate_position, [], ["b"]]]
+    cached["pending_rows"] = []
+    payload["version"] = 11  # The old cache already discarded the position-0 candidate.
+    cache.write_text(json.dumps(payload), encoding="utf-8")
+    cold = MohobotData(tmp_path, cache_path=cache)
+    rows = cold.load_entries(sk)
+    assert [row["mid"] for row in rows] == ["u", "b"]
+    assert rows[0]["_position"] == 0
+    assert set(cold._file_cache[str(path)].reference_rows) == {0}
+    cold.flush_cache()
+    assert json.loads(cache.read_text(encoding="utf-8"))["version"] > 11
+    assert path.read_bytes() == archive
+
+
+def test_late_reference_duplicate_preserves_first_archive_position(tmp_path: Path) -> None:
+    for legacy in (False, True):
+        for mode in ("batch", "append", "cold_pending"):
+            for mid in ("u", ""):
+                root = tmp_path / f"{legacy}-{mode}-{bool(mid)}"
+                _assert_late_reference_duplicate_preserves_first_archive_position(
+                    root, legacy, mode, mid,
+                )
+
+
+def test_earlier_same_mid_replaces_valid_copy_and_keeps_owner_reassignment(tmp_path: Path) -> None:
+    for cold in (False, True):
+        _assert_earlier_same_mid_replaces_valid_copy_and_keeps_owner_reassignment(
+            tmp_path / str(cold), cold,
+        )
+
+
+def test_v11_late_reference_duplicate_cache_rebuilds_from_unchanged_history(tmp_path: Path) -> None:
+    for legacy in (False, True):
+        _assert_v11_late_reference_duplicate_cache_rebuilds_from_unchanged_history(
+            tmp_path / str(legacy), legacy,
+        )
+
+
+def test_late_owner_reassignment_does_not_scan_published_rows(tmp_path: Path) -> None:
+    path = tmp_path / "history/group/20001.jsonl"
+    _write(path, [_event("u", replies=("visible", "late")),
+                  _event("visible", bot="bot_002", source="auto")]
+           + [_event(f"old-{i}", bot="bot_002") for i in range(100)])
+    data = MohobotData(tmp_path)
+    assert len(data.load_entries("_merged/group/20001")) == 101
+    index = data._file_cache[str(path)]
+
+    class NoScanRows(list):
+        def __iter__(self):
+            raise AssertionError("late owner updates must use the accepted-row index")
+
+        def sort(self, *args, **kwargs):
+            raise AssertionError("owner-only updates do not change archive order")
+
+    index.rows = NoScanRows(index.rows)
+    _write(path, [_event("late", bot="bot_001", source="auto")], append=True)
+    assert data._read_file_index(path) is index
+    assert index.rows[0]["mid"] == "u" and index.rows[0]["bot"] == "bot_001"
 
 
 def test_late_reference_cache_only_keeps_rendered_candidate_and_reference_ids(tmp_path: Path) -> None:

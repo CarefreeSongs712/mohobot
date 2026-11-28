@@ -214,7 +214,7 @@ class _FileIndex:
     __slots__ = ("mtime", "mtime_ns", "ctime_ns", "change_ns", "generation",
                  "tail_anchor", "head_anchor", "verified_identity", "size",
                  "offset", "inode", "prefix_digest", "prefix_hasher",
-                 "rows", "bot_mids", "seen_mids",
+                 "rows", "bot_mids", "seen_mids", "mid_positions", "row_slots",
                  "bot_mids_by_bot", "bot_self_ids", "bots",
                  "reference_rows", "reference_targets", "reference_lookup",
                  "pending_references")
@@ -256,6 +256,10 @@ class _FileIndex:
         self.bot_mids: set[str] = set()
         # 已见 message_id(去重用; 与 rows 同生命周期)
         self.seen_mids: set[str] = set()
+        # Accepted identities -> archive positions -> list slots. Late candidates
+        # may replace a later copy; owner-only updates need no history scan.
+        self.mid_positions: dict[str, int] = {}
+        self.row_slots: dict[int, int] = {}
         # 群合并文件专用: {bot_id: 该 bot 发言的 mid 集合}(引用过滤按 bot 归属判定)
         self.bot_mids_by_bot: dict[str, set[str]] = {}
         # 群合并文件专用: {bot_id: self_id(QQ)}(来自 message_sent 行, @ 过滤兜底)
@@ -303,7 +307,7 @@ class _FileIndex:
         except UnicodeEncodeError:
             idx.head_anchor = b""
         idx.rows = [dict(zip(_ROW_FIELDS, r)) for r in (d.get("rows") or [])]
-        idx.seen_mids = {r["mid"] for r in idx.rows if r["mid"]}
+        idx.reindex_rows()
         rows = {r["_position"]: r for r in idx.rows}
         pending = [dict(zip(_ROW_FIELDS, r)) for r in d.get("pending_rows", [])]
         rows.update((r["_position"], r) for r in pending)
@@ -314,8 +318,43 @@ class _FileIndex:
                                     pending=position in pending_positions)
         return idx
 
+    def reindex_rows(self) -> None:
+        self.row_slots = {row["_position"]: slot for slot, row in enumerate(self.rows)}
+        self.mid_positions = {row["mid"]: row["_position"] for row in self.rows if row["mid"]}
+        self.seen_mids = set(self.mid_positions)
+
+    def accept_row(self, row: dict[str, Any]) -> bool:
+        """Keep the earliest currently valid archive position for each mid."""
+        position, mid = row["_position"], row["mid"]
+        previous = self.mid_positions.get(mid) if mid else None
+        if previous is not None:
+            if previous < position:
+                self.discard_reference(position)
+                return False
+            slot = self.row_slots.pop(previous)
+            if previous != position:
+                self.discard_reference(previous)
+        else:
+            slot = self.row_slots.get(position)
+        if slot is None:
+            slot = len(self.rows)
+            self.rows.append(row)
+        else:
+            self.rows[slot] = row
+        self.row_slots[position] = slot
+        if mid:
+            self.mid_positions[mid] = position
+            self.seen_mids.add(mid)
+        if position in self.reference_rows:
+            self.reference_rows[position] = row
+            self.pending_references.discard(position)
+        return True
+
     def track_reference(self, row, ats, replies, *, pending: bool) -> None:
         position = row["_position"]
+        previous = self.mid_positions.get(row["mid"]) if row["mid"] else None
+        if previous is not None and previous < position:
+            return
         ats, replies = tuple(dict.fromkeys(ats)), tuple(dict.fromkeys(replies))
         self.reference_rows[position] = row
         self.reference_targets[position] = (ats, replies)
@@ -354,6 +393,8 @@ class _FileIndex:
         self.rows = []
         self.bot_mids = set()
         self.seen_mids = set()
+        self.mid_positions.clear()
+        self.row_slots.clear()
         self.bot_mids_by_bot = {}
         self.bot_self_ids = {}
         self.bots = []
@@ -381,7 +422,8 @@ class MohobotData:
     # v8: offset 改为字节偏移; v7 缓存里存的是字符偏移(含中文时错位), 必须作废
     # v9: 文件身份加入高精度 mtime_ns/ctime_ns + 尾部锚点(issue #133 缓存失效)
     # v10: 已消费前缀完整 SHA-256, 不再把旧尾部 64B 相同当作纯追加证明。
-    _CACHE_VERSION = 11
+    # v12: v11 may have permanently cached a later duplicate of a late reference.
+    _CACHE_VERSION = 12
     _PREFIX_READ_CHUNK = 1 << 20  # 增长时流式校验前缀, 不复制整个旧文件
     _SAVE_MIN_INTERVAL = 30.0  # sidecar 保存节流(秒)
     _TAIL_ANCHOR_BYTES = 64    # 已消费字节的尾部锚点长度(非追加更新探测)
@@ -752,7 +794,6 @@ class MohobotData:
             if rewrite:
                 # 文件被截断/替换/就地改写 → 旧解析结果作废, 全量重读
                 idx.reset()
-            new_rows: list[dict[str, Any]] = []
             try:
                 # offset 是字节偏移: 必须二进制读、按字节切分再解码。文本模式下
                 # 用字符下标累加 offset 会在含中文(多字节 UTF-8)的文件上 seek
@@ -837,14 +878,7 @@ class MohobotData:
                 if row is None:
                     continue
                 row["_position"] = line_position
-                if row["mid"] and row["mid"] in idx.seen_mids:
-                    idx.discard_reference(line_position)
-                    continue
-                if row["mid"]:
-                    idx.seen_mids.add(row["mid"])
-                new_rows.append(row)
-            if new_rows:
-                idx.rows.extend(new_rows)
+                idx.accept_row(row)
             resolved = self._resolve_references(
                 idx, reference_keys, merged_group,
                 "" if merged_group else path.parts[-3],
@@ -1038,7 +1072,9 @@ class MohobotData:
         changed = False
         added = False
         for position in sorted(positions):
-            old = idx.reference_rows[position]
+            old = idx.reference_rows.get(position)
+            if old is None:  # An earlier candidate may have displaced this copy.
+                continue
             ats, replies = idx.reference_targets[position]
             message = ([{"type": "at", "data": {"qq": x}} for x in ats]
                        + [{"type": "reply", "data": {"id": x}} for x in replies])
@@ -1050,26 +1086,18 @@ class MohobotData:
                 continue
             row = {**old, "bot": owner}
             if position in idx.pending_references:
-                if row["mid"] and row["mid"] in idx.seen_mids:
-                    idx.discard_reference(position)
+                if not idx.accept_row(row):
                     continue
-                if row["mid"]:
-                    idx.seen_mids.add(row["mid"])
-                idx.rows.append(row)
-                idx.pending_references.discard(position)
                 added = True
             elif owner != old["bot"]:
                 # Copy on reassignment: published rows and sidecar snapshots stay immutable.
-                for i, existing in enumerate(idx.rows):
-                    if existing is old:
-                        idx.rows[i] = row
-                        break
+                idx.accept_row(row)
             else:
                 continue
-            idx.reference_rows[position] = row
             changed = True
         if added:
             idx.rows.sort(key=lambda row: row["_position"])
+            idx.reindex_rows()
         return changed
 
     def _user_hits_any_bot(self, message: Any, idx: "_FileIndex") -> str | None:
