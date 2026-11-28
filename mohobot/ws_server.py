@@ -37,6 +37,7 @@ _MESSAGE_ACTIONS = {
     "send_group_msg": "group",
     "send_private_msg": "private",
     "send_group_forward_msg": "group",
+    "send_private_forward_msg": "private",
 }
 _BLOCKED_GROUP_SEND = object()
 _BLOCKED_DISPATCH = object()
@@ -120,6 +121,11 @@ class WSServer:
         # (群聊写合并文件 data/history/group/{群号}.jsonl, 私聊与收到的消息
         # 同一目录/文件), 供审核面板识别"bot 说过什么"。
         self._archive_writers: dict[str, JSONLWriter] = {}
+        # A sender can hand off its archive while the application supervisor is
+        # cancelling it. Keep that finalization owned by this transport instead.
+        self._archive_tasks: set[asyncio.Task] = set()
+        self._send_tasks: set[asyncio.Task] = set()
+        self._stopping = False
         # 发送侧跨账号指纹登记: 供入站归档识别"这是我方发言的副本"
         self._sent_claims = SentMessageClaims()
         self._outbound_scheduler = outbound_scheduler or OutboundScheduler(
@@ -153,12 +159,26 @@ class WSServer:
 
     async def stop(self) -> None:
         """Gracefully stop the WebSocket server and outbound workers."""
+        self._stopping = True
+        await self._outbound_scheduler.close()
+        # Confirmed-delivery callers may still be waiting for an echo. Cancel
+        # those sends so dispatched messages hand off to their archive tasks.
+        sends = tuple(self._send_tasks)
+        for task in sends:
+            task.cancel()
+        if sends:
+            await asyncio.gather(*sends, return_exceptions=True)
+        # No send can submit another handoff after this point. In particular,
+        # never close a writer while an echo timeout can still reopen it.
+        if self._archive_tasks:
+            await asyncio.gather(*tuple(self._archive_tasks), return_exceptions=True)
+        # Keep the response reader and bot identity alive until all dispatched
+        # messages have either an echo or their bounded local-id fallback.
         if self._server:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
             logger.info("WebSocket server stopped")
-        await self._outbound_scheduler.close()
         for writer in self._archive_writers.values():
             await writer.close()
         self._archive_writers.clear()
@@ -273,6 +293,8 @@ class WSServer:
         if "status" in data:
             await self._bot_manager.handle_api_response(bot_id, data)
             return
+        if getattr(self, "_stopping", False):
+            return
         if getattr(instance, "client_role", "Universal") == "API":
             return
 
@@ -281,7 +303,11 @@ class WSServer:
         # 通知本身不依赖 enabled 开关, 先于开关判断处理。
         if data.get("post_type") == "notice" and data.get("notice_type") == "group_decrease":
             group_id = data.get("group_id")
-            if group_id is not None:
+            user_id = data.get("user_id")
+            bot_left = (
+                user_id is not None and str(user_id) == str(instance.qq)
+            ) or data.get("sub_type") == "kick_me"
+            if group_id is not None and bot_left:
                 try:
                     self._bot_manager.note_group_left(bot_id, group_id)
                 except Exception as exc:  # noqa: BLE001
@@ -462,6 +488,30 @@ class WSServer:
                 future.cancel()
 
     async def _send_tracked(
+        self, bot_id: str, action: str, params: dict[str, Any],
+        chat_type: str, chat_id: int | str,
+        wait_response: bool = False, timeout: float = 10.0,
+        source: str = "auto",
+        outcome: dict[str, Any] | None = None,
+        quick_ack_timeout: float = 0.0,
+        dispatch_guard: Callable[[], bool] | None = None,
+    ) -> dict[str, Any] | None:
+        """Own the send through its final archive handoff during shutdown."""
+        if self._stopping:
+            if outcome is not None:
+                outcome.update(status="blocked", reason="transport_stopping")
+            return None
+        task = asyncio.create_task(self._send_tracked_impl(
+            bot_id, action, params, chat_type, chat_id,
+            wait_response=wait_response, timeout=timeout, source=source,
+            outcome=outcome, quick_ack_timeout=quick_ack_timeout,
+            dispatch_guard=dispatch_guard,
+        ), name=f"send:{bot_id}")
+        self._send_tasks.add(task)
+        task.add_done_callback(self._send_tasks.discard)
+        return await task
+
+    async def _send_tracked_impl(
         self, bot_id: str, action: str, params: dict[str, Any],
         chat_type: str, chat_id: int | str,
         wait_response: bool = False, timeout: float = 10.0,
@@ -669,16 +719,31 @@ class WSServer:
         return response
 
     def _spawn_archive_task(self, coro) -> None:
-        """派发归档后台任务(supervisor 优先, 关闭中回退裸 task)。"""
-        if self._task_supervisor is not None:
+        """Keep archive ownership until stop() drains it, even during shutdown."""
+        task = asyncio.create_task(coro, name="archive-send")
+        self._archive_tasks.add(task)
+        task.add_done_callback(self._archive_task_done)
+        if self._task_supervisor is not None and not self._task_supervisor.stopping:
+            async def supervise_archive():
+                # Supervisor cancellation must not cancel finalization of an
+                # already-dispatched message. stop() still owns/drains `task`.
+                try:
+                    await asyncio.shield(task)
+                except Exception:
+                    pass  # The transport's done callback reports archive errors.
+
             try:
                 self._task_supervisor.create_task(
-                    coro, name="archive-send", owner="archive",
+                    supervise_archive(), name="archive-send", owner="archive",
                 )
-                return
             except TaskSupervisorClosed:
+                # A rejected wrapper is closed; the actual archive remains live.
                 pass
-        asyncio.create_task(coro)
+
+    def _archive_task_done(self, task: asyncio.Task) -> None:
+        self._archive_tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("Outbound archive failed: {}", task.exception())
 
     # ── 发送侧指纹登记(入站归档去重) ─────────────────────────
 
@@ -764,7 +829,7 @@ class WSServer:
     @staticmethod
     def _archive_content(action: str, params: dict[str, Any]) -> list[dict[str, Any]] | None:
         """归档用的消息内容(统一成消息段列表); 无内容返回 None。"""
-        if action == "send_group_forward_msg":
+        if action in ("send_group_forward_msg", "send_private_forward_msg"):
             # 合并转发: 展平为一条带署名的文本(bot 发言按节点内容归档)
             lines = []
             for node in (params.get("messages") or []):

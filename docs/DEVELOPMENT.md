@@ -254,6 +254,8 @@ interceptors = [ban_filter, plugin_system, command_handler, keyword_filter]
 
 **优雅关闭**：`shutdown()` 顺序为 WebPanel → 插件 `on_shutdown` + 取消 owner `plugins` → 取消 `context-sweep` → 情感 flush → TTS stop → WS stop → LLM close → ImageCache close → MessageHandler.close()（刷文件 writer）→ UsageRecorder close → supervisor shutdown。
 
+`WSServer.stop()` 先关闭新事件/消息准入并排空出站队列，再结清在途发送和归档，最后关闭 WebSocket 与归档 writer。已派发消息的归档由传输层持有，supervisor 取消发送调用方时不取消归档；关闭期间仍接收已有发送的 echo，超时才使用 `local:` 身份。私聊合并转发与普通消息走同一禁用检查、队列、追踪和归档路径。
+
 > **关键约束（`main.py:551-557` 有注释警告）**：`startup()` 和 `run_forever()` 必须共享**同一个 event loop**。曾用两次 `asyncio.run()` 导致服务器全部死亡。
 
 **重启**：`WebPanel` 的 `POST /api/settings/restart` → 1 秒后调 `MohobotApplication.restart()` → **进程内** `shutdown()` + `startup()`。所以 `shutdown` 必须真的释放端口（面板先 `stop()` 再 await 其任务，超时则取消，否则重启会 `Address already in use`）。
