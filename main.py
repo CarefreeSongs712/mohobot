@@ -56,6 +56,7 @@ class MohobotApplication:
         self._database_manager: DatabaseManager | None = None
         self._usage_recorder: UsageRecorder | None = None
         self._song_matcher: Any | None = None
+        self._retiring_song_matcher: Any | None = None
         self._song_info_service: Any | None = None
         self._tts_service: Any | None = None
         self._knowledge_service: Any | None = None
@@ -106,22 +107,14 @@ class MohobotApplication:
         # 索引在后台构建(期间歌曲识别为空, 不影响聊天)。
         # 面板内重启: 上一实例的构建线程可能仍在退出。先继续排空, 尚未退出时
         # 不创建第二个 matcher, 避免新旧构建线程并发写同一 cache 目录(#164 审查 P3)。
-        self._song_matcher: SongInfoMatcher | None = getattr(self, "_song_matcher", None)
-        if self._song_matcher is not None:
-            try:
-                drained = self._song_matcher.close(timeout=5.0)
-            except Exception as exc:
-                drained = False
-                logger.debug(f"song matcher close failed before restart: {exc}")
-            if drained:
-                self._song_matcher = None
-            else:
-                logger.error(
-                    "上一轮歌曲索引构建线程未在 5.0s 内退出, "
-                    "跳过创建新实例以免并发构建"
-                )
+        drained = self._drain_song_matcher()
+        if not drained:
+            logger.error(
+                "上一轮歌曲索引构建线程未在 5.0s 内退出, "
+                "跳过创建新实例以免并发构建"
+            )
         music_cfg = (self._config.music_knowledge or {})
-        if self._song_matcher is None and music_cfg.get("enabled", True):
+        if drained and music_cfg.get("enabled", True):
             try:
                 from mohobot.music_knowledge import SongInfoMatcher, SongInfoService
                 song_db_cfg = music_cfg.get("song_database") or {}
@@ -177,12 +170,8 @@ class MohobotApplication:
                         "索引缓存未命中/已失效, 后台构建中(构建完成前歌曲识别降级为空)"
                     )
             except Exception as e:
-                self._song_matcher = None
-                self._song_info_service = None
+                self._drain_song_matcher()
                 logger.warning(f"全局歌曲知识库初始化失败, 已降级: {e}")
-        else:
-            self._song_matcher = None
-            self._song_info_service = None
 
         self._image_cache = ImageCache(cache_dir=f"{self._config.data_dir}/cache")
         self._llm_service = LLMService(
@@ -636,6 +625,24 @@ class MohobotApplication:
         await self.startup()
         logger.info("Mohobot restarted successfully")
 
+    def _drain_song_matcher(self) -> bool:
+        """Detach the active matcher but retain an unfinished builder for retry."""
+        if self._retiring_song_matcher is None:
+            self._retiring_song_matcher = self._song_matcher
+            self._song_matcher = None
+        self._song_info_service = None
+        matcher = self._retiring_song_matcher
+        if matcher is None:
+            return True
+        try:
+            drained = matcher.close(timeout=5.0)
+        except Exception as exc:
+            logger.debug(f"song matcher close failed: {exc}")
+            return False
+        if drained:
+            self._retiring_song_matcher = None
+        return bool(drained)
+
     def _make_song_annotator(self):
         """构造 legacy 路径用的歌曲注解回调(event → 注解文本)。
 
@@ -735,18 +742,11 @@ class MohobotApplication:
 
         # 歌曲索引后台构建是 daemon 线程: 先请求取消并等待退出,
         # 避免面板内重启/再次 startup 时出现两个构建线程。
-        if getattr(self, "_song_matcher", None) is not None:
-            try:
-                drained = self._song_matcher.close(timeout=5.0)
-            except Exception as exc:
-                drained = False
-                logger.debug(f"song matcher close failed: {exc}")
-            if not drained:
-                # 线程未退出: 不丢弃引用, 面板内重启路径会再次 close 直到退出。
-                logger.warning(
-                    "歌曲索引构建线程未在 5.0s 内退出, "
-                    "保留 matcher 引用供重启前继续排空"
-                )
+        if not self._drain_song_matcher():
+            logger.warning(
+                "歌曲索引构建线程未在 5.0s 内退出, "
+                "保留 matcher 引用供重启前继续排空"
+            )
 
         # Stop web panel (await its server task so the port is freed
         # before a restart rebinds it — otherwise "Address already in use")
