@@ -51,8 +51,14 @@ def _client(root: Path, store: ReviewStore) -> TestClient:
     return client
 
 
-@pytest.mark.parametrize("failed_fp", ["mid:A", "mid:B"])
-def test_api_abnormal_failure_rolls_back_entire_submission_and_retries(tmp_path: Path, failed_fp: str):
+def test_api_abnormal_failure_rolls_back_entire_submission_and_retries(tmp_path: Path):
+    for failed_fp in ("mid:A", "mid:B"):
+        case_path = tmp_path / failed_fp.removeprefix("mid:")
+        case_path.mkdir()
+        _assert_api_abnormal_failure_rolls_back_entire_submission_and_retries(case_path, failed_fp)
+
+
+def _assert_api_abnormal_failure_rolls_back_entire_submission_and_retries(tmp_path: Path, failed_fp: str):
     db = tmp_path / "review.db"
     store = ReviewStore(db)
     try:
