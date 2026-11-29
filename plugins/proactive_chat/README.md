@@ -33,6 +33,8 @@ bot 在私聊中按随机窗口主动发起消息的插件。机制与默认提�
 
 ## 与被动回复的关系
 
+主动消息的 LLM 就绪检查与普通聊天共用 provider 解析，支持全局 provider、Bot 覆盖及旧配置回退。
+
 主动消息生成走 `llm_service.chat`(合成私聊事件, 人设/上下文/工具与被动回复一致);
 发送走 `MessageHandler.send_proactive_reply`, 分段、段间延迟、TTS 标注与语音合成
 完全跟随 bot 现有配置; 上下文回写只追加 assistant 一条, 主动提示词当轮生效、不落盘。
