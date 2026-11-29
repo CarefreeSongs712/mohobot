@@ -1253,6 +1253,11 @@ class WebPanel:
 
         # ── 4. Plugins (插件管理) ────────────────────────────
 
+        plugin_business_errors = (
+            PluginNotFound, MarketRecoveryError, MarketSourceChanged,
+            PluginNamespaceConflict, PluginSystemRetired, TimeoutError, InstallError, ValueError,
+        )
+
         @app.get("/api/plugins")
         async def list_plugins(request: Request):
             await _require_auth(request)
@@ -1267,8 +1272,8 @@ class WebPanel:
                 raise HTTPException(status_code=404, detail="插件系统未启用")
             try:
                 updated = await self._plugin_system.set_enabled(body.name, body.enabled)
-            except PluginNamespaceConflict as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except plugin_business_errors as exc:
+                raise _plugin_write_error(exc) from exc
             if not updated:
                 raise HTTPException(status_code=404, detail="插件不存在")
             logger.info(f"Web panel: plugin {body.name} {'enabled' if body.enabled else 'disabled'} (hot)")
@@ -1282,8 +1287,8 @@ class WebPanel:
                 raise HTTPException(status_code=500, detail="插件系统未启用")
             try:
                 count = await self._plugin_system.reload_plugins()
-            except PluginNamespaceConflict as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except plugin_business_errors as exc:
+                raise _plugin_write_error(exc) from exc
             logger.info(f"Web panel: plugins hot-reloaded ({count} active)")
             return {"status": "ok", "count": count, "plugins": self._plugin_system.list_plugins()}
 
@@ -1332,20 +1337,25 @@ class WebPanel:
             return {"status": "ok", "count": len(self._plugin_market.entries()),
                     "sources": _market_sources_payload()}
 
-        def _plugin_write_error(exc: Exception) -> HTTPException:
+        def _plugin_write_error(
+            exc: Exception, *, unexpected_detail: str | None = None,
+        ) -> HTTPException:
+            if isinstance(exc, HTTPException):
+                return exc
             if isinstance(exc, PluginNotFound):
                 status = 404
             elif isinstance(exc, (
                 MarketRecoveryError, MarketSourceChanged,
-                PluginNamespaceConflict, PluginSystemRetired,
+                PluginNamespaceConflict, PluginSystemRetired, TimeoutError,
             )):
-                # 事务待恢复是可重试状态, 用 409 而非 500 (#172 审查 P3)。
+                # 事务待恢复/系统关闭/排空超时是可重试状态, 用 409 而非 500 (#172/#176 审查 P3)。
                 status = 409
             elif isinstance(exc, (InstallError, ValueError)):
                 status = 400
             else:
                 status = 500
-            return HTTPException(status_code=status, detail=str(exc))
+            detail = unexpected_detail if status == 500 and unexpected_detail is not None else str(exc)
+            return HTTPException(status_code=status, detail=detail)
 
         async def _audit_plugin_action(request, action, target, *, success, details) -> bool:
             """Best-effort domain audit: I/O failure must not change the business result."""
@@ -1397,7 +1407,7 @@ class WebPanel:
             name = self._safe_id(name, "插件名")
             try:
                 ok = await self._plugin_system.reload_plugin(name)
-            except (PluginNotFound, PluginSystemRetired, MarketRecoveryError) as exc:
+            except plugin_business_errors as exc:
                 raise _plugin_write_error(exc) from exc
             if not ok:
                 raise HTTPException(status_code=400, detail=f"插件 {name} 重载失败")
@@ -1499,7 +1509,10 @@ class WebPanel:
             await _require_auth(request)
             if not self._plugin_system:
                 raise HTTPException(status_code=404, detail="插件系统未启用")
-            view = await self._plugin_system.read_plugin_config(name)
+            try:
+                view = await self._plugin_system.read_plugin_config(name)
+            except plugin_business_errors as exc:
+                raise _plugin_write_error(exc) from exc
             if view is None:
                 raise HTTPException(status_code=404, detail=f"插件 {name} 无配置")
             return view
@@ -1512,12 +1525,9 @@ class WebPanel:
                 raise HTTPException(status_code=404, detail="插件系统未启用")
             try:
                 result = await self._plugin_system.commit_plugin_config(name, body.data)
-            except PluginSystemRetired:
-                raise HTTPException(status_code=409, detail="插件系统已停止接收配置保存") from None
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from None
-            except Exception:
-                raise HTTPException(status_code=500, detail="插件配置保存失败") from None
+            except Exception as exc:
+                # 已知业务异常统一映射；未知写入故障仍用固定文案，避免私有细节外泄。
+                raise _plugin_write_error(exc, unexpected_detail="插件配置保存失败") from exc
             if result is None:
                 raise HTTPException(status_code=404, detail=f"插件 {name} 无配置或不存在")
             return {"status": "ok", **result}

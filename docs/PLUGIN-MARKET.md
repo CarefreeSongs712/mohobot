@@ -33,6 +33,7 @@
 
 - 官方源固定为 `https://raw.githubusercontent.com/CarefreeSongs712/mohobot-plugin-index/main/index.json`，只读。
 - 自定义源保存在 `data/plugin_registries.json`，可增删，禁止覆盖或删除官方源。
+- 源新增/删除成功但领域审计无法写入时，接口仍返回成功并带 `audit: "not_written"`；面板显示“操作已完成，审计未记录”并刷新实际源列表。无需重复提交已完成的增删。业务校验失败仍返回 HTTP 400，失败审计记录认证账号、操作与目标；审计存储故障不覆盖原业务错误。
 - 索引请求优先走全局配置 `plugin_market_proxy` 指定的代理，默认 `https://v4.gh-proxy.org/`；设为空字符串即直连。该值在进程启动时读取，修改后需重启生效。代理只用于 raw、归档与 git，不用于 GitHub API。
 - 索引缓存写入 `data/cache/plugin_market/`，远端失败时回退最近缓存。
 - 信任模型：代理是为网络可达性加入的便利通道，不是信任锚。当前索引没有签名或独立哈希校验；代理被劫持时可以同时篡改索引与归档。需要更强保证时，应改为直连 GitHub、对索引做签名，或把索引哈希固定在主仓库。
@@ -79,6 +80,8 @@
 - `DELETE /api/plugins/{name}?delete_config=&delete_data=`
 - `GET/POST /api/plugin-sources`
 - `DELETE /api/plugin-sources/{id}`
+
+插件全量/单项重载、启停、配置 GET/POST 与市场安装/更新/卸载，遇 `MarketRecoveryError`、`MarketSourceChanged`、`PluginNamespaceConflict`、`PluginSystemRetired` 或排空 `TimeoutError` 时统一返回 HTTP 409。先处理恢复证据、重新读取来源或等待旧任务退出，再核对当前状态后重试；超时不保证操作完全没有发生。插件不存在保留 404，输入/安装校验错误保留 400，意外错误保留 500；通用配置写入故障只返回“插件配置保存失败”。认证与显式 HTTP 错误保持原状态。
 
 ## 外部仓库发布
 

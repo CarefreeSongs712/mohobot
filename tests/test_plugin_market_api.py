@@ -7,10 +7,17 @@ from textwrap import dedent
 from types import SimpleNamespace
 
 import httpx
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from mohobot.interceptors.plugin_system import PluginNamespaceConflict, PluginSystem
-from mohobot.plugin_market.service import MarketService
+from mohobot.interceptors.plugin_system import (
+    PluginNamespaceConflict,
+    PluginNotFound,
+    PluginSystem,
+    PluginSystemRetired,
+)
+from mohobot.plugin_market.journal import MarketRecoveryError
+from mohobot.plugin_market.service import MarketService, MarketSourceChanged
 from mohobot.web_panel.app import WebPanel
 
 
@@ -66,6 +73,9 @@ class _FakeMarket:
             await before_replace("demo")
         return "demo", Path("demo"), {"activation": "active"}
 
+    async def uninstall(self, name, **kwargs):
+        return Path("recycle") / name, {"activation": "removed"}
+
 
 class _FakePluginSystem:
     installed_dir = Path("plugins")
@@ -82,6 +92,12 @@ class _FakePluginSystem:
     async def reload_plugin(self, name: str) -> bool:
         return name == "demo"
 
+    async def read_plugin_config(self, name: str):
+        return {"schema": {}, "config": {}} if name == "demo" else None
+
+    async def commit_plugin_config(self, name: str, data: dict):
+        return {"config": {}, "application": "unchanged"} if name == "demo" else None
+
     def list_plugins(self):
         return [{"name": "demo", "source": "installed", "enabled": True, "loaded": True, "error": None}]
 
@@ -93,7 +109,7 @@ def _client(tmp_path: Path) -> tuple[TestClient, dict[str, str]]:
         plugin_system=_FakePluginSystem(),
         plugin_market=_FakeMarket(),
     )
-    client = TestClient(panel._app)
+    client = TestClient(panel._app, raise_server_exceptions=False)
     response = client.post("/api/login", json={"username": "admin", "password": "test-password"})
     assert response.status_code == 200
     return client, {"Authorization": f"Bearer {response.json()['token']}"}
@@ -136,6 +152,130 @@ def test_plugin_namespace_conflict_returns_409(tmp_path: Path) -> None:
             assert response.json()["detail"] == "fixture namespace conflict"
         finally:
             setattr(_FakePluginSystem, method, original)
+
+
+_PLUGIN_WRITE_CASES = (
+    (_FakePluginSystem, "set_enabled", "post", "/api/plugins/toggle", {"name": "demo", "enabled": True}),
+    (_FakePluginSystem, "reload_plugins", "post", "/api/plugins/reload", None),
+    (_FakePluginSystem, "reload_plugin", "post", "/api/plugins/demo/reload", None),
+    (_FakePluginSystem, "read_plugin_config", "get", "/api/plugins/demo/config", None),
+    (_FakePluginSystem, "commit_plugin_config", "post", "/api/plugins/demo/config", {"data": {"limit": 5}}),
+    (_FakeMarket, "install", "post", "/api/plugins/market/install", {"plugin_id": "TestFixture/demo"}),
+    (_FakeMarket, "update", "post", "/api/plugins/market/update", {"plugin_id": "TestFixture/demo"}),
+    (_FakeMarket, "uninstall", "delete", "/api/plugins/demo", None),
+)
+
+
+def _request_case(client, case, headers):
+    _, _, http_method, url, payload = case
+    kwargs = {"headers": headers}
+    if payload is not None:
+        kwargs["json"] = payload
+    return getattr(client, http_method)(url, **kwargs)
+
+
+def test_plugin_management_errors_map_to_409_for_all_endpoints(tmp_path: Path) -> None:
+    """All eight real routes map each recovery/lifecycle error to HTTP 409."""
+    from unittest.mock import patch
+
+    exceptions = (
+        MarketRecoveryError("fixture recovery"),
+        MarketSourceChanged("fixture source changed"),
+        PluginNamespaceConflict("fixture namespace conflict"),
+        PluginSystemRetired("fixture retired"),
+        TimeoutError("fixture drain timeout"),
+    )
+    client, headers = _client(tmp_path)
+    with client:
+        for case in _PLUGIN_WRITE_CASES:
+            cls, method, _, url, _ = case
+            for exc in exceptions:
+                with patch.object(cls, method, side_effect=exc):
+                    response = _request_case(client, case, headers)
+                assert response.status_code == 409, (url, type(exc).__name__, response.text)
+                assert response.json()["detail"] == str(exc)
+
+
+def test_plugin_management_endpoints_keep_auth_boundary(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    client, _ = _client(tmp_path)
+    with client:
+        for case in _PLUGIN_WRITE_CASES:
+            cls, method, _, url, _ = case
+            with patch.object(cls, method) as operation:
+                response = _request_case(client, case, {})
+            assert response.status_code == 401, (url, response.text)
+            operation.assert_not_called()
+
+
+def test_plugin_management_preserves_other_error_statuses(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from mohobot.plugins.installer import InstallError
+
+    cases = (
+        (PluginNotFound("fixture missing"), 404),
+        (ValueError("fixture invalid"), 400),
+        (InstallError("fixture invalid package"), 400),
+        (OSError("fixture-private-write-detail"), 500),
+        (HTTPException(status_code=403, detail="fixture forbidden", headers={"X-Fixture": "kept"}), 403),
+    )
+    client, headers = _client(tmp_path)
+    with client:
+        for case in _PLUGIN_WRITE_CASES:
+            cls, method, _, url, _ = case
+            for exc, expected in cases:
+                with patch.object(cls, method, side_effect=exc):
+                    response = _request_case(client, case, headers)
+                assert response.status_code == expected, (url, type(exc).__name__, response.text)
+                if isinstance(exc, HTTPException):
+                    assert response.json()["detail"] == "fixture forbidden"
+                    assert response.headers["X-Fixture"] == "kept"
+                if method == "commit_plugin_config" and expected == 500:
+                    assert response.json()["detail"] == "插件配置保存失败"
+                    assert "fixture-private-write-detail" not in response.text
+
+
+async def test_plugin_management_does_not_convert_cancellation(tmp_path: Path) -> None:
+    """Call actual route closures so ASGI middleware cannot obscure cancellation."""
+    import inspect
+    from typing import get_type_hints
+    from unittest.mock import patch
+
+    from starlette.requests import Request
+
+    panel = WebPanel(
+        password_hash=WebPanel._hash_password("test-password"), data_dir=str(tmp_path),
+        plugin_system=_FakePluginSystem(), plugin_market=_FakeMarket(),
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=panel._app), base_url="http://offline.test",
+        ) as client:
+            login = await client.post("/api/login", json={"username": "admin", "password": "test-password"})
+        assert login.status_code == 200
+        headers = [(b"authorization", f"Bearer {login.json()['token']}".encode())]
+        for cls, method, http_method, url, payload in _PLUGIN_WRITE_CASES:
+            route = next(route for route in panel._app.routes if (
+                hasattr(route, "methods") and http_method.upper() in route.methods
+                and route.path_regex.fullmatch(url)
+            ))
+            kwargs = {"request": Request({"type": "http", "headers": headers})}
+            if "name" in inspect.signature(route.endpoint).parameters:
+                kwargs["name"] = "demo"
+            if payload is not None:
+                kwargs["body"] = get_type_hints(route.endpoint)["body"](**payload)
+            cancelled = asyncio.CancelledError("fixture cancellation")
+            with patch.object(cls, method, side_effect=cancelled):
+                try:
+                    await route.endpoint(**kwargs)
+                except asyncio.CancelledError as exc:
+                    assert exc is cancelled
+                else:
+                    raise AssertionError(f"{url} swallowed cancellation")
+    finally:
+        await panel.stop()
 
 
 def test_market_endpoint_requires_auth(tmp_path: Path) -> None:
