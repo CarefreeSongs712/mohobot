@@ -283,8 +283,10 @@ async def _probe_source_business_failure_with_broken_audit(tmp_path, monkeypatch
     data.mkdir()
     market = _RejectingSourceMarket()
     panel = _panel(data, market=market)
+    attempts = []
 
     async def broken_write(**kwargs):
+        attempts.append(kwargs)
         raise OSError("fixture audit storage failure")
 
     monkeypatch.setattr(panel._audit, "write", broken_write)
@@ -302,7 +304,14 @@ async def _probe_source_business_failure_with_broken_audit(tmp_path, monkeypatch
             removed = await client.delete("/api/plugin-sources/missing", headers=headers)
             assert removed.status_code == 400, removed.text
             assert removed.json()["detail"] == "fixture source not found: missing"
-        # 审计写入失败不能覆盖业务失败，也不能改变源列表。
+        # 审计写入失败不能覆盖业务失败，也不能改变源列表或隐式重试。
+        assert len(attempts) == 2
+        assert [(entry["actor"], entry["action"], entry["target"], entry["success"]) for entry in attempts] == [
+            (USERNAME, "plugin_source_add", "bad", False),
+            (USERNAME, "plugin_source_remove", "missing", False),
+        ]
+        assert attempts[0]["details"] == {"error": "fixture source rejected: bad"}
+        assert attempts[1]["details"] == {"error": "fixture source not found: missing"}
         assert market.sources == []
         assert not [
             entry for entry in _audit_entries(data)
