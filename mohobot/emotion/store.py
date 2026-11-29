@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -115,6 +116,12 @@ class EmotionStore:
         for bot_id in dirty:
             try:
                 await self.save(bot_id)
+            except asyncio.CancelledError:
+                # Autosave may be cancelled mid-write during manager shutdown.
+                # Retain this snapshot (including bots not visited yet) for the
+                # final flush; re-saving an already completed bot is harmless.
+                self._dirty.update(dirty)
+                raise
             except Exception as e:
                 logger.warning(f"情感数据保存失败({bot_id}): {e}")
                 self._dirty.add(bot_id)
