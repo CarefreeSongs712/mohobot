@@ -1110,6 +1110,8 @@ async function knowledgeTestSearch() {
 }
 
 // ═══════════════ 1. Dashboard ═══════════════
+let dashboardRequestId = 0, usageRequestId = 0;
+
 function renderUsageHealth(id, health) {
   const el = document.getElementById(id);
   if (!el) return;
@@ -1134,12 +1136,14 @@ function renderUsageHealth(id, health) {
 }
 
 async function loadDashboard() {
+  const requestId = ++dashboardRequestId;
   // 先渲染占位提示, 统计聚合较慢时用户有感知
   document.getElementById('dash-system').innerHTML = '<div class="card"><div class="card-title">⏳ 正在加载系统与框架统计…</div><div class="stat-label">首次加载需要扫描历史消息与用量记录</div></div>';
   document.querySelector('#dash-bots-table tbody').innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--text-dim)">⏳ 加载中…</td></tr>';
   document.getElementById('dash-llm').innerHTML = '<div class="stat-label">⏳ 正在统计 LLM 用量…</div>';
   try {
     const d = await apiJSON('/api/dashboard');
+    if (requestId !== dashboardRequestId) return;
     renderUsageHealth('dash-usage-health', d.usage_health);
 
     // System stats
@@ -1215,6 +1219,7 @@ async function loadDashboard() {
       <table><thead><tr><th>模型</th><th>调用</th><th>输入</th><th>输出</th><th>总 Token</th></tr></thead>
       <tbody>${perModel}</tbody></table>`;
   } catch (e) {
+    if (requestId !== dashboardRequestId) return;
     renderUsageHealth('dash-usage-health', null);
     showToast('加载失败: ' + e.message, false);
   }
@@ -1278,18 +1283,23 @@ function usageSortBy(key) {
 }
 
 async function loadUsageStats() {
+  const requestId = ++usageRequestId;
+  const mode = usageMode;
   const tbody = document.querySelector('#usage-table tbody');
   tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--text-dim)">⏳ 正在统计用量…</td></tr>';
   document.getElementById('usage-totals').textContent = '统计中…';
-  const ep = usageMode === 'user' ? '/api/usage/users'
-    : usageMode === 'module' ? '/api/usage/modules' : '/api/usage/sessions';
+  const ep = mode === 'user' ? '/api/usage/users'
+    : mode === 'module' ? '/api/usage/modules' : '/api/usage/sessions';
   try {
-    usageData = await apiJSON(ep + '?range=' + usageRange);
+    const data = await apiJSON(ep + '?range=' + usageRange);
+    if (requestId !== usageRequestId) return;
+    usageData = data;
     renderUsageHealth('usage-health', usageData.usage_health);
-    if (usageMode === 'user') renderUsageUsers();
-    else if (usageMode === 'module') renderUsageModules();
+    if (mode === 'user') renderUsageUsers();
+    else if (mode === 'module') renderUsageModules();
     else renderUsageSessions();
   } catch (e) {
+    if (requestId !== usageRequestId) return;
     renderUsageHealth('usage-health', null);
     showToast('加载失败: ' + e.message, false);
   }
