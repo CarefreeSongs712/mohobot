@@ -1,5 +1,6 @@
 """Run the actual usage banner/load functions in Node; browser QA is separate."""
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -7,6 +8,23 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+_GUARD_RE = re.compile(r"let dashboardRequestId\s*=\s*0,\s*usageRequestId\s*=\s*0;")
+
+
+def _frontend():
+    """Return (inline script, real request-generation declaration).
+
+    The declaration is read from index.html rather than shimmed here, so deleting
+    the production guard cannot leave these tests passing.
+    """
+    script = (
+        Path(__file__).resolve().parent.parent
+        / "mohobot/web_panel/static/index.html"
+    ).read_text(encoding="utf-8").split("<script>", 1)[1].split("</script>", 1)[0]
+    match = _GUARD_RE.search(script)
+    assert match, "usage loaders must declare request-generation counters"
+    return script, match.group(0)
 
 
 class _IDs(HTMLParser):
@@ -27,7 +45,7 @@ def test_usage_banner_and_all_loaders_refresh_actual_health():
     ids = _IDs()
     ids.feed(html)
     assert {"usage-health", "dash-usage-health"} <= ids.ids
-    script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+    script, declaration = _frontend()
     syntax = subprocess.run([node, "--check"], input=script, text=True,
                             capture_output=True, timeout=15)
     assert syntax.returncode == 0, syntax.stderr
@@ -43,7 +61,7 @@ const document = {getElementById: id => {
   return nodes.get(id);
 }, querySelector: id => document.getElementById(id)};
 let usageRange='24h', usageMode='session', usageData;
-let dashboardRequestId=0, usageRequestId=0;
+__DECLARATION__
 const rendered=[]; const calls=[]; const errors=[];
 function renderUsageUsers() { rendered.push('user'); }
 function renderUsageModules() { rendered.push('module'); }
@@ -81,6 +99,8 @@ async function apiJSON(path) { calls.push(path); if(fail)throw Error('offline');
   console.log('usage WebUI behavior: all states, 3 modes, recovery and failed refresh passed');
 })().catch(e => { console.error(e); process.exit(1); });
 """
+    program = program.replace("__DECLARATION__", declaration)
+    assert declaration in program
     result = subprocess.run([node, "-e", program], text=True, capture_output=True, timeout=15)
     assert result.returncode == 0, json.dumps({"stdout": result.stdout, "stderr": result.stderr})
 
@@ -90,8 +110,7 @@ def test_old_usage_responses_and_errors_cannot_replace_latest_refresh():
     if node is None:
         print("SKIP usage WebUI concurrency: Node unavailable")
         return
-    html = (Path(__file__).resolve().parent.parent / "mohobot/web_panel/static/index.html").read_text()
-    script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+    script, declaration = _frontend()
     banner = "function renderUsageHealth" + script.split("function renderUsageHealth", 1)[1].split(
         "async function loadDashboard", 1)[0]
     usage = "async function loadUsageStats" + script.split("async function loadUsageStats", 1)[1].split(
@@ -107,7 +126,7 @@ const document = {getElementById: id => {
   return nodes.get(id);
 }, querySelector: id => document.getElementById(id)};
 let usageRange='24h', usageMode='session', usageData;
-let dashboardRequestId=0, usageRequestId=0;
+__DECLARATION__
 const rendered=[], errors=[], requests=[];
 function renderUsageUsers() { rendered.push('user'); }
 function renderUsageModules() { rendered.push('module'); }
@@ -145,5 +164,7 @@ function data(health) { return {usage_health:health,system:{platform:'Linux',pyt
   console.log('usage/dashboard stale success, stale failure and mode/range races passed');
 })().catch(e => {console.error(e);process.exit(1);});
 """
+    program = program.replace("__DECLARATION__", declaration)
+    assert declaration in program
     result = subprocess.run([node, "-e", program], text=True, capture_output=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
