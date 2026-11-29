@@ -35,6 +35,10 @@ def create_app(cfg: ReviewConfig, data: _loader.MohobotData, store: ReviewStore,
     app = FastAPI(title="Mohobot Review Panel", docs_url=None, redoc_url=None)
     static_dir = Path(__file__).resolve().parent / "static"
 
+    @app.exception_handler(_loader.InvalidSessionKey)
+    async def invalid_session_key(request: Request, exc: _loader.InvalidSessionKey):
+        return JSONResponse(status_code=400, content={"detail": "会话标识无效"})
+
     # 内存 token 表: {token: {user, expiry}}
     tokens: dict[str, dict[str, Any]] = {}
     # 登录串行锁(防爆破: 同一时刻只处理一个登录请求)
