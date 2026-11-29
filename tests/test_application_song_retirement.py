@@ -10,8 +10,10 @@ from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from main import MohobotApplication
+import main as application_main
 from mohobot.models.config import GlobalConfig
+
+MohobotApplication = application_main.MohobotApplication
 
 
 class _AfterSongSetup(Exception):
@@ -24,13 +26,14 @@ def _startup_patches(tmp_path, factory, service=None, *, enabled=True):
     cfg.plugins_dir = str(tmp_path / "plugins")
     cfg.music_knowledge = {"enabled": enabled}
     stack = ExitStack()
-    stack.enter_context(patch("main.GlobalConfig.load", return_value=cfg))
-    stack.enter_context(patch("main.MarketJournal.recover", new=AsyncMock()))
-    stack.enter_context(patch("main.BotManager"))
-    stack.enter_context(patch("main.ContextManager"))
-    stack.enter_context(patch("main.PersonaService", return_value=SimpleNamespace(startup=AsyncMock())))
-    stack.enter_context(patch("main.UsageRecorder", return_value=SimpleNamespace(close=AsyncMock())))
-    stack.enter_context(patch("main.ImageCache", side_effect=_AfterSongSetup))
+    # Plugin tests may replace sys.modules["main"]; patch the captured application.
+    stack.enter_context(patch.object(application_main.GlobalConfig, "load", return_value=cfg))
+    stack.enter_context(patch.object(application_main.MarketJournal, "recover", new=AsyncMock()))
+    stack.enter_context(patch.object(application_main, "BotManager"))
+    stack.enter_context(patch.object(application_main, "ContextManager"))
+    stack.enter_context(patch.object(application_main, "PersonaService", return_value=SimpleNamespace(startup=AsyncMock())))
+    stack.enter_context(patch.object(application_main, "UsageRecorder", return_value=SimpleNamespace(close=AsyncMock())))
+    stack.enter_context(patch.object(application_main, "ImageCache", side_effect=_AfterSongSetup))
     stack.enter_context(patch("mohobot.music_knowledge.SongInfoMatcher", factory))
     stack.enter_context(patch("mohobot.music_knowledge.SongInfoService", service or Mock()))
     return stack, cfg
@@ -48,6 +51,20 @@ def _matcher():
     return SimpleNamespace(
         close=Mock(return_value=True), index_source="cache", song_count=lambda: 0,
     )
+
+
+def test_startup_patches_keep_application_target_after_plugin_rebind(tmp_path: Path) -> None:
+    """Replacing the generic plugin module alias must not redirect startup mocks."""
+    plugin_main = SimpleNamespace()
+    factory = Mock(return_value=_matcher())
+    app = MohobotApplication()
+    with patch.dict(sys.modules, {"main": plugin_main}):
+        stack, _ = _startup_patches(tmp_path, factory)
+        with stack:
+            asyncio.run(_start_through_song_setup(app))
+        assert sys.modules["main"] is plugin_main
+    assert app._song_matcher is factory.return_value
+    factory.assert_called_once()
 
 
 def test_startup_keeps_blocked_song_builder_until_thread_exits(tmp_path: Path) -> None:
