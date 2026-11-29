@@ -49,7 +49,7 @@ SCAN_TTL = 5.0  # 会话列表扫描的短 TTL(秒)
 MERGED_BOT_ID = "_merged"
 
 _ROW_FIELDS = ("kind", "mid", "uid", "nick", "text", "image_url", "time", "bot",
-               "source")
+               "source", "_position")
 
 
 def session_key(bot_id: str, chat_type: str, chat_id: str) -> str:
@@ -214,8 +214,10 @@ class _FileIndex:
     __slots__ = ("mtime", "mtime_ns", "ctime_ns", "change_ns", "generation",
                  "tail_anchor", "head_anchor", "verified_identity", "size",
                  "offset", "inode", "prefix_digest", "prefix_hasher",
-                 "rows", "bot_mids", "seen_mids",
-                 "bot_mids_by_bot", "bot_self_ids", "bots")
+                 "rows", "bot_mids", "seen_mids", "mid_positions", "row_slots",
+                 "bot_mids_by_bot", "bot_self_ids", "bots",
+                 "reference_rows", "reference_targets", "reference_lookup",
+                 "pending_references")
 
     def __init__(self) -> None:
         self.mtime: float = -1.0
@@ -254,12 +256,22 @@ class _FileIndex:
         self.bot_mids: set[str] = set()
         # 已见 message_id(去重用; 与 rows 同生命周期)
         self.seen_mids: set[str] = set()
+        # Accepted identities -> archive positions -> list slots. Late candidates
+        # may replace a later copy; owner-only updates need no history scan.
+        self.mid_positions: dict[str, int] = {}
+        self.row_slots: dict[int, int] = {}
         # 群合并文件专用: {bot_id: 该 bot 发言的 mid 集合}(引用过滤按 bot 归属判定)
         self.bot_mids_by_bot: dict[str, set[str]] = {}
         # 群合并文件专用: {bot_id: self_id(QQ)}(来自 message_sent 行, @ 过滤兜底)
         self.bot_self_ids: dict[str, str] = {}
         # 群合并文件专用: 出现过的 bot_id(会话列表的 bots 字段)
         self.bots: list[str] = []
+        # Keep rendered candidates and reference IDs, never raw message segments.
+        # A reverse index limits late-echo work to rows mentioning that identity.
+        self.reference_rows: dict[int, dict[str, Any]] = {}
+        self.reference_targets: dict[int, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+        self.reference_lookup: dict[tuple[str, str], set[int]] = {}
+        self.pending_references: set[int] = set()
 
     # ── sidecar 缓存反序列化(rows 为紧凑列表, 字段见 _ROW_FIELDS) ─────
 
@@ -295,8 +307,74 @@ class _FileIndex:
         except UnicodeEncodeError:
             idx.head_anchor = b""
         idx.rows = [dict(zip(_ROW_FIELDS, r)) for r in (d.get("rows") or [])]
-        idx.seen_mids = {r["mid"] for r in idx.rows if r["mid"]}
+        idx.reindex_rows()
+        rows = {r["_position"]: r for r in idx.rows}
+        pending = [dict(zip(_ROW_FIELDS, r)) for r in d.get("pending_rows", [])]
+        rows.update((r["_position"], r) for r in pending)
+        pending_positions = {r["_position"] for r in pending}
+        for position, ats, replies in d.get("references", []):
+            if position in rows:
+                idx.track_reference(rows[position], tuple(ats), tuple(replies),
+                                    pending=position in pending_positions)
         return idx
+
+    def reindex_rows(self) -> None:
+        self.row_slots = {row["_position"]: slot for slot, row in enumerate(self.rows)}
+        self.mid_positions = {row["mid"]: row["_position"] for row in self.rows if row["mid"]}
+        self.seen_mids = set(self.mid_positions)
+
+    def accept_row(self, row: dict[str, Any]) -> bool:
+        """Keep the earliest currently valid archive position for each mid."""
+        position, mid = row["_position"], row["mid"]
+        previous = self.mid_positions.get(mid) if mid else None
+        if previous is not None:
+            if previous < position:
+                self.discard_reference(position)
+                return False
+            slot = self.row_slots.pop(previous)
+            if previous != position:
+                self.discard_reference(previous)
+        else:
+            slot = self.row_slots.get(position)
+        if slot is None:
+            slot = len(self.rows)
+            self.rows.append(row)
+        else:
+            self.rows[slot] = row
+        self.row_slots[position] = slot
+        if mid:
+            self.mid_positions[mid] = position
+            self.seen_mids.add(mid)
+        if position in self.reference_rows:
+            self.reference_rows[position] = row
+            self.pending_references.discard(position)
+        return True
+
+    def track_reference(self, row, ats, replies, *, pending: bool) -> None:
+        position = row["_position"]
+        previous = self.mid_positions.get(row["mid"]) if row["mid"] else None
+        if previous is not None and previous < position:
+            return
+        ats, replies = tuple(dict.fromkeys(ats)), tuple(dict.fromkeys(replies))
+        self.reference_rows[position] = row
+        self.reference_targets[position] = (ats, replies)
+        for kind, values in (("at", ats), ("reply", replies)):
+            for value in values:
+                self.reference_lookup.setdefault((kind, value), set()).add(position)
+        if pending:
+            self.pending_references.add(position)
+
+    def discard_reference(self, position: int) -> None:
+        ats, replies = self.reference_targets.pop(position, ((), ()))
+        for kind, values in (("at", ats), ("reply", replies)):
+            for value in values:
+                key = (kind, value)
+                positions = self.reference_lookup[key]
+                positions.discard(position)
+                if not positions:
+                    self.reference_lookup.pop(key)
+        self.reference_rows.pop(position, None)
+        self.pending_references.discard(position)
 
     def identity(self) -> tuple[int, int, int, int, int]:
         """文件身份: (mtime_ns, size, inode, ctime_ns, change_ns)。
@@ -315,9 +393,15 @@ class _FileIndex:
         self.rows = []
         self.bot_mids = set()
         self.seen_mids = set()
+        self.mid_positions.clear()
+        self.row_slots.clear()
         self.bot_mids_by_bot = {}
         self.bot_self_ids = {}
         self.bots = []
+        self.reference_rows.clear()
+        self.reference_targets.clear()
+        self.reference_lookup.clear()
+        self.pending_references.clear()
         self.offset = 0
         self.prefix_hasher = hashlib.sha256()
         self.prefix_digest = self.prefix_hasher.hexdigest()
@@ -338,7 +422,8 @@ class MohobotData:
     # v8: offset 改为字节偏移; v7 缓存里存的是字符偏移(含中文时错位), 必须作废
     # v9: 文件身份加入高精度 mtime_ns/ctime_ns + 尾部锚点(issue #133 缓存失效)
     # v10: 已消费前缀完整 SHA-256, 不再把旧尾部 64B 相同当作纯追加证明。
-    _CACHE_VERSION = 10
+    # v12: v11 may have permanently cached a later duplicate of a late reference.
+    _CACHE_VERSION = 12
     _PREFIX_READ_CHUNK = 1 << 20  # 增长时流式校验前缀, 不复制整个旧文件
     _SAVE_MIN_INTERVAL = 30.0  # sidecar 保存节流(秒)
     _TAIL_ANCHOR_BYTES = 64    # 已消费字节的尾部锚点长度(非追加更新探测)
@@ -368,9 +453,9 @@ class MohobotData:
         # 群聊合并行缓存: group_id -> ((文件, 身份, 代次), 排序去重后的行)
         # 身份包含 inode/ctime(issue #133), 等长替换也能让缓存失效。
         self._merged_cache: dict[str, tuple[tuple, list[dict[str, Any]]]] = {}
-        # 待审计数缓存: 键 = (文件身份快照, 审核状态快照, store 修订号) ->
-        # {session_key: 待审条数}。避免每次列表请求都逐条扫描全部历史行。
-        self._pending_cache: tuple[tuple, dict[str, int]] | None = None
+        # Classification cache: file generations + statuses + store revision ->
+        # {session_key: (normal, abnormal, unreviewed)}; one pass per snapshot.
+        self._pending_cache: tuple[tuple, dict[str, tuple[int, int, int]]] | None = None
 
     @property
     def exempt_uids(self) -> set[str]:
@@ -456,7 +541,10 @@ class MohobotData:
                  idx.prefix_digest,
                  sorted(idx.bot_mids), list(idx.rows),
                  {k: sorted(v) for k, v in idx.bot_mids_by_bot.items()},
-                 dict(idx.bot_self_ids), list(idx.bots))
+                 dict(idx.bot_self_ids), list(idx.bots),
+                 [(pos, list(ats), list(replies))
+                  for pos, (ats, replies) in idx.reference_targets.items()],
+                 [idx.reference_rows[pos] for pos in sorted(idx.pending_references)])
                 for path, idx in self._file_cache.items()
             ]
             self._dirty = False
@@ -465,7 +553,7 @@ class MohobotData:
         files: dict[str, Any] = {}
         for (path, mtime, mtime_ns, ctime_ns, change_ns, size, offset, inode,
              tail_anchor, head_anchor, prefix_digest, bot_mids, rows, bot_mids_by_bot,
-             bot_self_ids, bots) in snapshot:
+             bot_self_ids, bots, references, pending_rows) in snapshot:
             try:
                 if not Path(path).exists():
                     continue  # 文件已删除 → 不再缓存
@@ -488,6 +576,8 @@ class MohobotData:
                 "bot_self_ids": bot_self_ids,
                 "bots": bots,
                 "rows": [[r[f] for f in _ROW_FIELDS] for r in rows],
+                "references": references,
+                "pending_rows": [[r[f] for f in _ROW_FIELDS] for r in pending_rows],
             }
         payload = {"version": self._CACHE_VERSION, "files": files}
         tmp = self._cache_path.with_suffix(".json.tmp")
@@ -704,7 +794,6 @@ class MohobotData:
             if rewrite:
                 # 文件被截断/替换/就地改写 → 旧解析结果作废, 全量重读
                 idx.reset()
-            new_rows: list[dict[str, Any]] = []
             try:
                 # offset 是字节偏移: 必须二进制读、按字节切分再解码。文本模式下
                 # 用字符下标累加 offset 会在含中文(多字节 UTF-8)的文件上 seek
@@ -744,7 +833,6 @@ class MohobotData:
                 return None
             # 换行符在 UTF-8 中不会出现在多字节序列内, 切分点总在字符边界;
             # 个别坏字节只影响所在行(替换后该行 JSON 解析失败被跳过)。
-            new_text = new_bytes.decode("utf-8", errors="replace")
             # 布局判定: history/group/{群号}.jsonl 为群合并文件(倒数第三段是
             # "history"); 其余为 per-bot 文件 {bot_id}/{private|group}/{id}.jsonl
             merged_group = (
@@ -756,26 +844,47 @@ class MohobotData:
             else:
                 chat_type = path.parts[-2]
                 self_id = self.bot_self_id(path.parts[-3])
-            for line in new_text.splitlines():
-                line = line.strip()
+            reference_keys: set[tuple[str, str]] = set()
+            position = start_offset
+            for raw_line in new_bytes.splitlines(keepends=True):
+                line_position = position
+                position += len(raw_line)
+                line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("post_type") == "message_sent":
+                    mid = str(event.get("message_id") or "").strip()
+                    if mid:
+                        reference_keys.add(("reply", mid))
+                    if merged_group and event.get("self_id"):
+                        bot = str(event.get("bot_id") or "").strip()
+                        if not bot:
+                            bot = self._bot_by_self_id(str(event["self_id"])) or "bot"
+                        if bot not in idx.bot_self_ids:
+                            reference_keys.add(("at", str(event["self_id"])))
                 if merged_group:
-                    row = self._parse_merged_line(line, idx)
+                    row = self._parse_merged_line(event, idx, position=line_position)
                 else:
                     row = self._parse_line(
-                        line, chat_type, self_id, idx.bot_mids, path.parts[-3],
+                        event, chat_type, self_id, idx.bot_mids, path.parts[-3],
+                        index=idx, position=line_position,
                     )
                 if row is None:
                     continue
-                if row["mid"] and row["mid"] in idx.seen_mids:
-                    continue  # 同一消息重复推送(重连重推/好友请求重发) → 只留首条
-                if row["mid"]:
-                    idx.seen_mids.add(row["mid"])
-                new_rows.append(row)
-            if new_rows:
-                idx.rows.extend(new_rows)
-            if new_rows or rewrite:
+                row["_position"] = line_position
+                idx.accept_row(row)
+            resolved = self._resolve_references(
+                idx, reference_keys, merged_group,
+                "" if merged_group else path.parts[-3],
+                "" if merged_group else self_id,
+            )
+            if new_bytes or resolved or rewrite:
                 idx.generation += 1
                 self._mark_dirty()
             # 刚读过内容, 当前身份下的锚点复核必然成立 → 记录, 下次请求免复核。
@@ -783,12 +892,13 @@ class MohobotData:
             return idx
 
     def _parse_line(
-        self, line: str, chat_type: str, self_id: str, bot_mids: set[str],
-        bot_id: str = "",
+        self, line: str | dict[str, Any], chat_type: str, self_id: str,
+        bot_mids: set[str], bot_id: str = "", *,
+        index: _FileIndex | None = None, position: int = 0,
     ) -> dict[str, Any] | None:
         """解析一行历史事件 → 过滤后的行(群聊只留 bot 相关); 不入审返回 None。"""
         try:
-            d = json.loads(line)
+            d = line if isinstance(line, dict) else json.loads(line)
         except json.JSONDecodeError:
             return None
         if not isinstance(d, dict):
@@ -828,18 +938,21 @@ class MohobotData:
         t = text.strip()
         if t.startswith("/") or t.lower() == "ping":
             return None
-        # 用户消息 — 群聊需命中 @ 本 bot 或引用本 bot 发言
-        if chat_type == "group":
-            if not self._user_hits_bot(d.get("message"), self_id, bot_mids):
-                return None
         sender = d.get("sender") or {}
         uid = str(d.get("user_id") or sender.get("user_id") or "")
         nick = str(sender.get("card") or sender.get("nickname") or "").strip() or uid
-        return {
+        row = {
             "kind": "user", "mid": mid, "uid": uid,
             "nick": nick, "text": text, "image_url": image_url, "time": ts,
-            "bot": bot_id, "source": "",
+            "bot": bot_id, "source": "", "_position": position,
         }
+        if chat_type == "group":
+            hit = self._user_hits_bot(d.get("message"), self_id, bot_mids)
+            if index is not None:
+                self._remember_reference(index, row, d.get("message"), pending=not hit)
+            if not hit:
+                return None
+        return row
 
     @staticmethod
     def _user_hits_bot(message: Any, self_id: str, bot_mids: set[str]) -> bool:
@@ -860,7 +973,9 @@ class MohobotData:
 
     # ── 群合并文件解析(history/group/{群号}.jsonl) ────────────
 
-    def _parse_merged_line(self, line: str, idx: "_FileIndex") -> dict[str, Any] | None:
+    def _parse_merged_line(
+        self, line: str | dict[str, Any], idx: "_FileIndex", *, position: int = 0,
+    ) -> dict[str, Any] | None:
         """解析群合并文件一行 → 过滤后的行(只留 bot 相关); 不入审返回 None。
 
         bot 归属: message_sent 行取行内 bot_id(旧数据无该字段时按 self_id
@@ -868,7 +983,7 @@ class MohobotData:
         最靠前者。
         """
         try:
-            d = json.loads(line)
+            d = line if isinstance(line, dict) else json.loads(line)
         except json.JSONDecodeError:
             return None
         if not isinstance(d, dict):
@@ -923,16 +1038,67 @@ class MohobotData:
             return None
         # 用户消息 — 群聊需 @ 某只 bot 或引用某只 bot 的发言
         hit_bot = self._user_hits_any_bot(d.get("message"), idx)
-        if hit_bot is None:
-            return None
         sender = d.get("sender") or {}
         uid = str(d.get("user_id") or sender.get("user_id") or "")
         nick = str(sender.get("card") or sender.get("nickname") or "").strip() or uid
-        return {
+        row = {
             "kind": "user", "mid": mid, "uid": uid,
             "nick": nick, "text": text, "image_url": image_url, "time": ts,
-            "bot": hit_bot, "source": "",
+            "bot": hit_bot or "", "source": "", "_position": position,
         }
+        self._remember_reference(idx, row, d.get("message"), pending=hit_bot is None)
+        return row if hit_bot is not None else None
+
+    @staticmethod
+    def _remember_reference(idx: _FileIndex, row, message, *, pending: bool) -> None:
+        if not isinstance(message, list):
+            return
+        ats, replies = [], []
+        for segment in message:
+            if not isinstance(segment, dict):
+                continue
+            data = segment.get("data") or {}
+            if segment.get("type") == "at" and data.get("qq"):
+                ats.append(str(data["qq"]))
+            elif segment.get("type") == "reply" and data.get("id"):
+                replies.append(str(data["id"]))
+        if ats or replies:
+            idx.track_reference(row, tuple(ats), tuple(replies), pending=pending)
+
+    def _resolve_references(self, idx, keys, merged: bool, bot_id: str, self_id: str) -> bool:
+        positions: set[int] = set()
+        for key in keys:
+            positions.update(idx.reference_lookup.get(key, ()))
+        changed = False
+        added = False
+        for position in sorted(positions):
+            old = idx.reference_rows.get(position)
+            if old is None:  # An earlier candidate may have displaced this copy.
+                continue
+            ats, replies = idx.reference_targets[position]
+            message = ([{"type": "at", "data": {"qq": x}} for x in ats]
+                       + [{"type": "reply", "data": {"id": x}} for x in replies])
+            if merged:
+                owner = self._user_hits_any_bot(message, idx)
+            else:
+                owner = bot_id if self._user_hits_bot(message, self_id, idx.bot_mids) else None
+            if owner is None:
+                continue
+            row = {**old, "bot": owner}
+            if position in idx.pending_references:
+                if not idx.accept_row(row):
+                    continue
+                added = True
+            elif owner != old["bot"]:
+                # Copy on reassignment: published rows and sidecar snapshots stay immutable.
+                idx.accept_row(row)
+            else:
+                continue
+            changed = True
+        if added:
+            idx.rows.sort(key=lambda row: row["_position"])
+            idx.reindex_rows()
+        return changed
 
     def _user_hits_any_bot(self, message: Any, idx: "_FileIndex") -> str | None:
         """群消息命中的 bot(未命中返回 None)。
@@ -1070,6 +1236,11 @@ class MohobotData:
         idx = self._read_file_index(path)
         if not idx:
             return []
+        return self._merged_index_rows(group_id, idx)
+
+    def _merged_index_rows(self, group_id: str, idx: _FileIndex) -> list[dict[str, Any]]:
+        """Sort/dedupe an already captured index without polling the file again."""
+        path = self._group_file(group_id)
         # 派生缓存签名包含文件身份与内容代次: 等长替换/inode 变化/就地重写
         # 都会让 merged 行缓存失效(issue #133, 旧签名只有 path/mtime/size)。
         sig = ((str(path), idx.identity(), idx.generation),)
@@ -1109,70 +1280,85 @@ class MohobotData:
         with self._lock:
             return list(idx.rows)
 
-    def unreviewed_counts(
+    def classification_counts(
         self, statuses: dict[str, dict[str, Any]], revision: int | None = None,
-    ) -> dict[str, int]:
-        """{session_key: 待审条数} —— 对**当前文件里的有效消息集合**求交。
+    ) -> dict[str, tuple[int, int, int]]:
+        """Current identities -> (normal, abnormal, unreviewed), from one snapshot.
 
-        旧实现用 ``total - 已判定数``, 恢复较短备份后 total 变小而 DB 里仍有
-        旧判定记录, 相减会得到负数/0, 与明细里的待审条目矛盾(issue #8 第 4 点)。
-        这里改为逐条枚举当前索引里的消息, 只要其 fingerprint 不在已判定集合中
-        就计为待审, 因此与明细口径一致。
-
-        issue #136: 50k 行规模下逐条求交会拖慢会话列表。传入 ``revision``
-        (ReviewStore.revision) 时按「文件身份快照 + 审核状态快照 + revision」
-        缓存结果; 文件变化/判定/撤销都会让快照变化。revision=None 时禁用缓存,
-        保持旧调用方的实时语义。
+        The cache binds file generations and the status values as well as the
+        store revision. Restored-away judgments never contribute to any bucket.
         """
-        self.list_sessions()  # 确保文件索引已加载(幂等)
+        with self._lock:
+            self.list_sessions(True)
+            return self._classification_counts(statuses, revision)
+
+    def session_classifications(self, statuses, revision=None):
+        """Capture list summaries and classification buckets from the same generation."""
+        with self._lock:
+            sessions = self.list_sessions(True)
+            return sessions, self._classification_counts(statuses, revision)
+
+    def _classification_counts(self, statuses, revision):
         with self._lock:
             files = list(self._file_cache.items())
             files_sig = tuple(
                 (path, idx.identity(), idx.generation)
                 for path, idx in sorted(files)
             )
-        sig: tuple | None = None
-        if revision is not None:
-            st_sig = tuple(
-                (sk, frozenset(st)) for sk, st in sorted(statuses.items()) if st
-            )
-            sig = (files_sig, st_sig, int(revision))
-            with self._lock:
+            sig: tuple | None = None
+            if revision is not None:
+                st_sig = tuple(
+                    (sk, frozenset((fp, st.get("status", "")) for fp, st in states.items()))
+                    for sk, states in sorted(statuses.items()) if states
+                )
+                sig = (files_sig, st_sig, int(revision))
                 cached = self._pending_cache
                 if cached is not None and cached[0] == sig:
                     return dict(cached[1])
-        out: dict[str, int] = {}
-        for path_str, idx in files:
-            path = Path(path_str)
-            merged_group = (
-                len(path.parts) >= 3
-                and path.parts[-3] == "history" and path.parts[-2] == "group"
-            )
-            if merged_group:
-                sk = session_key(MERGED_BOT_ID, "group", path.stem)
-                rows = self._merged_rows(path.stem)
-            else:
-                if len(path.parts) < 3:
-                    continue
-                sk = session_key(path.parts[-3], path.parts[-2], path.stem)
-                rows = list(idx.rows)
-            st = statuses.get(sk, {})
-            n = 0
-            for row in rows:
-                if row["kind"] == "user" and row["uid"] in self._exempt_uids:
-                    continue  # 管理员免检消息不计入待审
-                ident = entry_identity(
-                    row["mid"],
-                    content_fingerprint(sk, row["kind"], row["time"], row["text"]),
+            out: dict[str, tuple[int, int, int]] = {}
+            for path_str, idx in files:
+                path = Path(path_str)
+                merged_group = (
+                    len(path.parts) >= 3
+                    and path.parts[-3] == "history" and path.parts[-2] == "group"
                 )
-                if ident not in st:
-                    n += 1
-            if n:
-                out[sk] = n
-        if sig is not None:
-            with self._lock:
+                if merged_group:
+                    sk = session_key(MERGED_BOT_ID, "group", path.stem)
+                    rows = self._merged_index_rows(path.stem, idx)
+                else:
+                    if len(path.parts) < 3:
+                        continue
+                    sk = session_key(path.parts[-3], path.parts[-2], path.stem)
+                    rows = list(idx.rows)
+                states = statuses.get(sk, {})
+                normal = abnormal = pending = 0
+                seen: set[str] = set()
+                for row in rows:
+                    identity = self._row_identity(sk, row)
+                    if identity in seen:
+                        continue
+                    seen.add(identity)
+                    status = self._row_status(row, identity, states)
+                    if status == "normal":
+                        normal += 1
+                    elif status == "abnormal":
+                        abnormal += 1
+                    elif status == "unreviewed":
+                        pending += 1
+                out[sk] = (normal, abnormal, pending)
+            if sig is not None:
                 self._pending_cache = (sig, dict(out))
-        return out
+            return out
+
+    def unreviewed_counts(
+        self, statuses: dict[str, dict[str, Any]], revision: int | None = None,
+    ) -> dict[str, int]:
+        """Compatibility projection of the shared current-identity count cache."""
+        return {
+            sk: counts[2]
+            for sk, counts in self.classification_counts(statuses, revision).items()
+            if counts[2]
+        }
 
     def exempt_pending_counts(self, statuses: dict[str, dict[str, Any]]) -> dict[str, int]:
         """{session_key: 管理员免检且未判定的条数} — 供待审计数扣除。
