@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -661,6 +662,157 @@ async def test_retired_client_not_closed_while_in_use(tmp_path):
         await asyncio.wait_for(task, 1)
         assert provider.closed is True
     finally:
+        await svc.close()
+
+
+async def test_reindex_retains_provider_during_metadata_read(tmp_path):
+    """#180: 重建捕获 provider 后, 元数据读取的 await 也属于在途使用。"""
+    svc, provider, _rerank = await _prepared_service(tmp_path)
+    provider.closed = False
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    read_states = svc._store.list_file_states
+
+    def gated_read():
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(5):
+            raise TimeoutError("metadata gate did not release")
+        return read_states()
+
+    async def close_provider():
+        provider.closed = True
+
+    provider.close = close_provider
+    svc._store.list_file_states = gated_read
+    reindex_task = asyncio.create_task(svc.reindex(force=True))
+    close_task = None
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert svc._provider_inflight.get(provider) == 1
+        # 热更换代后旧实例可以进入退休队列, 但不得在元数据读取期间关闭。
+        svc._embedding = FakeEmbedding()
+        svc._bump_generation()
+        close_task = asyncio.create_task(
+            svc._close_retired_when_idle(provider, delay=0.01))
+        await asyncio.sleep(0.04)
+        assert not provider.closed
+        release.set()
+        result = await asyncio.wait_for(reindex_task, 2)
+        assert "error" not in result, result
+        assert result["embedded_chunks"] > 0
+        assert not svc._provider_inflight
+        assert await asyncio.wait_for(close_task, 2)
+        assert provider.closed
+    finally:
+        release.set()
+        await asyncio.gather(reindex_task, return_exceptions=True)
+        if close_task is not None:
+            await asyncio.gather(close_task, return_exceptions=True)
+        await svc.close()
+
+
+async def test_reindex_provider_lease_released_on_metadata_failure(tmp_path):
+    """元数据读取失败必须释放快照 provider, 不能阻止退休客户端回收。"""
+    svc, provider, _rerank = await _prepared_service(tmp_path)
+
+    def fail_read():
+        assert svc._provider_inflight.get(provider) == 1
+        raise RuntimeError("metadata read failed")
+
+    svc._store.list_file_states = fail_read
+    try:
+        result = await svc.reindex(force=True)
+        assert result == {"error": "metadata read failed"}, result
+        assert not svc._provider_inflight
+        assert not svc._state["indexing"]
+    finally:
+        await svc.close()
+
+
+async def test_reindex_provider_lease_released_on_cancellation(tmp_path):
+    """取消元数据 await 后释放租约; 被取消的重建不得继续使用捕获客户端。"""
+    svc, provider, _rerank = await _prepared_service(tmp_path)
+    entered, release = asyncio.Event(), threading.Event()
+    read_done = threading.Event()
+    loop = asyncio.get_running_loop()
+    read_states = svc._store.list_file_states
+
+    def gated_read():
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            if not release.wait(5):
+                raise TimeoutError("metadata gate did not release")
+            return read_states()
+        finally:
+            read_done.set()
+
+    svc._store.list_file_states = gated_read
+    task = asyncio.create_task(svc.reindex(force=True))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert svc._provider_inflight.get(provider) == 1
+        task.cancel()
+        result = await asyncio.gather(task, return_exceptions=True)
+        assert isinstance(result[0], asyncio.CancelledError), result
+        assert not svc._provider_inflight
+        assert not svc._state["indexing"]
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        assert await asyncio.to_thread(read_done.wait, 2)
+        await svc.close()
+
+
+async def test_reindex_provider_lease_released_without_embedding(tmp_path):
+    """无变更的重建不会调用 embed, 仍须在结束时释放捕获的 provider。"""
+    svc, provider, _rerank = await _prepared_service(tmp_path)
+    calls = provider.calls
+    try:
+        result = await svc.reindex()
+        assert "error" not in result, result
+        assert result["embedded_chunks"] == 0
+        assert provider.calls == calls
+        assert not svc._provider_inflight
+    finally:
+        await svc.close()
+
+
+async def test_reindex_captures_provider_identity_before_scan(tmp_path):
+    """空 model 的注入 provider 回退入场配置, 不读扫描中热更后的模型标签。"""
+    import mohobot.knowledge.service as service_mod
+
+    svc, provider, _rerank = await _prepared_service(tmp_path)
+    provider.model = provider.base_url = ""
+    expected_identity = svc._embedding_identity(provider)
+    assert expected_identity[0] == svc._cfg.embedding_model
+    assert expected_identity[0]
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    scan = service_mod.scan_source_dir
+
+    def gated_scan(source_dir):
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(5):
+            raise TimeoutError("source scan gate did not release")
+        return scan(source_dir)
+
+    service_mod.scan_source_dir = gated_scan
+    task = asyncio.create_task(svc.reindex(force=True))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert svc._provider_inflight.get(provider) == 1
+        svc._cfg.embedding_model = "next-model"
+        svc._embedding = FakeEmbedding()
+        release.set()
+        result = await asyncio.wait_for(task, 2)
+        assert "error" not in result, result
+        assert svc._index_identity == expected_identity
+        assert await asyncio.to_thread(svc._store.get_meta, "embedding_model") == expected_identity[0]
+        assert not svc._provider_inflight
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        service_mod.scan_source_dir = scan
         await svc.close()
 
 
