@@ -142,23 +142,27 @@ python tests/mock_persona_ab_panel.py --port 19091  # 临时模拟 WebPanel，�
 
 ### GitHub Actions CI
 
-`.github/workflows/ci.yml` 在 PR、`push main` / `push dev` 和手工触发时执行。只读仓库权限，不使用生产密钥；仅 PR 上同一分支的新运行会取消旧运行。pytest、插件重载、并发专项随 workflow 执行；legacy `tests/_run_all.py` 仅在 `push main` 时额外运行。
+`.github/workflows/ci.yml` 在 PR、`push main` / `push dev` 和手工触发时执行。只读仓库权限，不使用生产密钥；同一 PR 或 `dev` 分支的新运行会取消旧运行，`push main` 不取消旧运行。pytest、插件重载、并发专项随 workflow 执行；legacy `tests/_run_all.py` 仅在 `push main` 时额外运行。
 
 | job | 范围 | 是否阻塞 PR |
 |---|---|---|
-| Tests (Python 3.12) | compileall、逐用例 pytest（排除并发文件）、插件热重载专项、并发专项；legacy runner 仅在 `push main` 运行 | 是 |
+| Tests (Python 3.12) | compileall、逐用例 pytest（排除并发文件）、插件热重载专项、mock 启停、并发专项；legacy runner 仅在 `push main` 运行 | 是 |
 | Panel DOM tests (Windows venv) | Windows 标准 `.venv/Scripts/python.exe` 与 Node 22 执行 `tests/test_plugin_config_webui.py`；仅需 pytest，无业务配置 | 是 |
+| Minimum dependency floor (websockets 13.0) | 固定声明的最低 websockets 版本，执行 `pip check` 及导入/构造回归 | 是 |
+| Lint changed Python files (new code) | 相对本次 base 的改动 Python 文件执行 Ruff `E4,E7,E9,F`（忽略 `E402`），并检查 diff 空白错误；无 base 的手动运行跳过改动文件检查 | 是 |
 | Syntax and control-flow checks | 全仓 Ruff `E9,F63,F7` | 是 |
 | Meme plugin regression | 插件自己的 pytest 和现有 lint 规则 | 是 |
 | Ruff debt report | Ruff `E4,E7,E9,F`（忽略 `E402`）的既有告警，写入 step summary 并上传 artifact | 否（job 保持绿色，见下） |
 
 阻塞 job 是 PR 的合并信号；它们失败就是真的失败。pytest 进程带 `timeout` 与 `faulthandler_timeout`；其他步骤分别使用 workflow 中配置的命令/超时。
 
-`Ruff debt report` 是**信息性**的：它报告较宽规则集（忽略 `E402`）下的 lint 结果，但不阻塞 PR；报告写入 step summary，并作为 `ruff-debt-report` artifact 上传。具体条目数随代码变化，应查看对应 Actions 运行，不在此固定数字。阻塞门禁仍是上表列出的 `E9,F63,F7` 规则。
+`Ruff debt report` 是**信息性**的：它报告较宽规则集（忽略 `E402`）下的 lint 结果，但不阻塞 PR；报告写入 step summary，并作为 `ruff-debt-report` artifact 上传。具体条目数随代码变化，应查看对应 Actions 运行，不在此固定数字。全仓语法门禁使用 `E9,F63,F7`，改动 Python 文件另受上表较宽规则集约束。
 
 **Python 兼容性策略：只支持 3.12+。** 当前 CI 使用 Python 3.12；仓库未承诺 3.10/3.11 兼容。过去版本的兼容测试记录仅适用于当时提交，不代表当前支持范围。
 
-仓库管理员还需设置分支保护并选择上面三个阻塞检查，workflow 本身不会修改保护设置。
+仓库管理员还需在分支保护或规则集中逐项选择当前 workflow 的阻塞 job；新增或重命名 job 后同步规则，不能只固定最早的三个检查。workflow 本身不会修改保护设置，也不能仅凭全部 job 绿色断言分支保护已启用。
+
+发布前先固定候选提交 SHA，再对同一合成版本执行完整验收：根 pytest、legacy runner、并发、封禁链、插件重载、mock 启停、独立 meme 套件及其 lint、全仓语法与改动文件 lint、编译、涉及页面的行为回归，以及临时数据上的升级/恢复检查。单个 PR 的绿色结果不能替代最终候选的验收；候选内容发生变化后，重跑受影响的检查并记录新 SHA。CI 不包含的专项仍由维护者执行，命令和覆盖边界见上文。验收后通过 `dev → main` 的 release PR 发布。
 
 meme 插件应在独立目录执行，避免与根测试命名空间混用：
 
