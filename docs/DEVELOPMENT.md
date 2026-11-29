@@ -254,6 +254,8 @@ interceptors = [ban_filter, plugin_system, command_handler, keyword_filter]
 
 **优雅关闭**：`shutdown()` 顺序为 WebPanel → 插件 `on_shutdown` + 取消 owner `plugins` → 取消 `context-sweep` → 情感 flush → TTS stop → WS stop → LLM close → ImageCache close → MessageHandler.close()（刷文件 writer）→ UsageRecorder close → supervisor shutdown。
 
+`WSServer.stop()` 先关闭新事件/消息准入并排空出站队列，再结清在途发送和归档，最后关闭 WebSocket 与归档 writer。已派发消息的归档由传输层持有，supervisor 取消发送调用方时不取消归档；关闭期间仍接收已有发送的 echo，超时才使用 `local:` 身份。私聊合并转发与普通消息走同一禁用检查、队列、追踪和归档路径。
+
 应用进入关闭时先同步退休当前插件代，封闭事件、配置变更和工具准入；工具排空超时、调用方取消或在途激活/回滚都不能重新开放该代。旧实例与任务仍保留供重试，成功退休后重新装配的新代可正常启用。普通热重载在退休前排空失败时仍恢复旧代准入。
 
 > **关键约束（`main.py:551-557` 有注释警告）**：`startup()` 和 `run_forever()` 必须共享**同一个 event loop**。曾用两次 `asyncio.run()` 导致服务器全部死亡。
@@ -1050,7 +1052,7 @@ Anysearch MCP JSON-RPC over httpx。`safe_search()` 失败返回 `""`（不阻�
 10. **`plugins/feed/` 是已移除插件的空目录**：只存在于工作区、不入库，可直接删除。
 11. **插件工具 owner/stage 生命周期**：预加载的内置插件工具在入口执行前被接管进当前加载 attempt 的 stage；禁用、卸载、关闭与失败重载必须清理 stage、import 工具快照与绑定实例，否则会出现工具残留、旧 handler 被复用或插件实例无法回收（见 `llm_tools.py`、`plugin_system.py` 的统一卸载路径）。
 12. **出站最终门控**：TTS、主动聊天等排队操作不仅要在 scheduler 派发前重验 `enabled`/generation，还要在实际 socket 发送取得连接发送锁后再次校验；已进入 socket 写入的消息不可撤回，取消只应影响尚未开始写入的消息，且不能产生幽灵归档或残留发送指纹。
-13. **审核缓存身份是完整前缀 SHA-256**：增长时逐块校验已消费前缀（`review/loader.py`，`_CACHE_VERSION=10`），旧 sidecar 会作废；不要再用“尾部 64B 相同”推断纯追加。等长且同一时间戳粒度内的就地改写仍是已披露边界。
+13. **审核缓存身份是完整前缀 SHA-256**：增长时逐块校验已消费前缀（`review/loader.py`，`_CACHE_VERSION=12`），旧 sidecar 会作废；v12 同时重建 v11 可能错误保留的晚到引用重复行，按最早有效归档位置去重；不要再用“尾部 64B 相同”推断纯追加。等长且同一时间戳粒度内的就地改写仍是已披露边界。
 
 源码与配置会持续演进；本节仅保留稳定约束，具体行为以相应实现为准。
 
