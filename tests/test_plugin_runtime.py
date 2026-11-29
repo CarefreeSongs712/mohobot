@@ -1065,7 +1065,12 @@ def test_one_shutdown_timeout_does_not_skip_other_plugins(tmp_path: Path) -> Non
         assert await ps.load_plugins() == 2
         classes = {meta["name"]: meta["instance"].__class__ for meta in ps._plugins}
         try:
-            await asyncio.wait_for(ps.shutdown_plugins(), timeout=5)
+            try:
+                await asyncio.wait_for(ps.shutdown_plugins(), timeout=5)
+            except RuntimeError as exc:
+                assert "hangplug" in str(exc)
+            else:
+                raise AssertionError("incomplete shutdown must block replacement")
             # 先关闭的是 hangplug(列表逆序), 超时后 goodplug 仍必须收到 on_shutdown。
             assert classes["goodplug"].calls == ["good"]
             assert classes["hangplug"].calls == ["hang"]

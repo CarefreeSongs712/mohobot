@@ -39,14 +39,17 @@ class _Usage:
 
 
 class _OkCompletions:
+    def __init__(self, text="今天也很开心哦。"):
+        self.text = text
+
     async def create(self, **kwargs):
         if kwargs.get("stream"):
             async def chunks():
                 yield SimpleNamespace(usage=None, choices=[SimpleNamespace(
-                    delta=SimpleNamespace(content="今天也很开心哦。", tool_calls=None))])
+                    delta=SimpleNamespace(content=self.text, tool_calls=None))])
             return chunks()
         return SimpleNamespace(usage=None, choices=[SimpleNamespace(
-            message=SimpleNamespace(content="今天也很开心哦。", tool_calls=None))])
+            message=SimpleNamespace(content=self.text, tool_calls=None))])
 
 
 class _StatusWS:
@@ -100,7 +103,8 @@ def _event(mid=1):
     )
 
 
-async def _setup(td, *, stream, segment, status="sent", confirmed=True):
+async def _setup(td, *, stream, segment, status="sent", confirmed=True,
+                 text="今天也很开心哦。"):
     manager = BotManager(data_dir=td)
     cfg = manager.create_bot(nickname="测试bot", qq=1001)
     manager._bots[cfg.bot_id] = BotInstance(cfg.bot_id, None, cfg)
@@ -108,7 +112,7 @@ async def _setup(td, *, stream, segment, status="sent", confirmed=True):
     llm = LLMService(GlobalConfig(), usage_recorder=_Usage())
     llm._available = True
     llm._chat_client = SimpleNamespace(
-        chat=SimpleNamespace(completions=_OkCompletions()))
+        chat=SimpleNamespace(completions=_OkCompletions(text)))
 
     async def build_messages(*args, **kwargs):
         return [{"role": "user", "content": "你好"}]
@@ -166,6 +170,48 @@ async def test_successful_delivery_is_persisted():
             await handler.close()
 
 
+async def test_ooc_drop_is_not_persisted():
+    """四种回复模式: 所有正文被 OOC 丢弃时, 不写上下文/DB/情感。"""
+    for text in [
+        "The weather is beautiful today.",
+        "检查约束：\n- 简短\n\n编写回复：\nThe weather is beautiful today.",
+    ]:
+        for stream, segment in [(True, True), (True, False), (False, True), (False, False)]:
+            with tempfile.TemporaryDirectory() as td:
+                handler, context, ws, db, emotion, bot = await _setup(
+                    td, stream=stream, segment=segment, text=text)
+                try:
+                    await handler._handle_message(bot, _event(), {})
+                    mode = f"stream={stream} segment={segment}"
+                    assert ws.sent == [], mode
+                    saved = await context.load_context(bot, "private", "3001")
+                    assert saved == [], (mode, saved)
+                    assert db.rows == [], (mode, db.rows)
+                    assert emotion.turns == [], (mode, emotion.turns)
+                finally:
+                    await handler.close()
+
+
+async def test_disabled_ooc_guard_keeps_reply_in_all_modes():
+    """关闭治理后, 四种回复模式均发送并保存同一英文正文。"""
+    text = "The weather is beautiful today."
+    for stream, segment in [(True, True), (True, False), (False, True), (False, False)]:
+        with tempfile.TemporaryDirectory() as td:
+            handler, context, ws, db, emotion, bot = await _setup(
+                td, stream=stream, segment=segment, text=text)
+            handler._ooc_guard = False
+            try:
+                await handler._handle_message(bot, _event(), {})
+                mode = f"stream={stream} segment={segment}"
+                assert len(ws.sent) == 1, (mode, ws.sent)
+                saved = await context.load_context(bot, "private", "3001")
+                assert saved[-1]["content"] == text, (mode, saved)
+                assert len(db.rows) == 2, (mode, db.rows)
+                assert emotion.turns == [text], (mode, emotion.turns)
+            finally:
+                await handler.close()
+
+
 def _bare_handler(statuses):
     h = MessageHandler.__new__(MessageHandler)
     h._segment_reply = True
@@ -185,6 +231,17 @@ def _bare_handler(statuses):
 
     h._send_message = _send_message
     return h, calls
+
+
+async def test_disabled_ooc_guard_keeps_proactive_segmented_reply():
+    """主动分段复用整条判定, 关闭开关后不能悄悄丢弃英文正文。"""
+    handler, calls = _bare_handler(["sent"])
+    handler._ooc_guard = False
+    handler._submit_tts = lambda *a, **k: None
+    text = "The weather is beautiful today."
+    result = await handler.send_proactive_reply("bot_001", _event(), text)
+    assert calls == [text], calls
+    assert result == text
 
 
 async def test_partial_delivery_keeps_only_sent_segments():
