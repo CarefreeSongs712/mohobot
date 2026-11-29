@@ -77,6 +77,9 @@ body {
 .card .card-title { font-size: 13px; color: var(--text-dim); margin-bottom: 12px; text-transform: uppercase; letter-spacing: .5px; }
 .stat-value { font-size: 26px; font-weight: 700; }
 .stat-label { color: var(--text-dim); font-size: 12px; margin-top: 4px; }
+.usage-health { padding: 10px 12px; margin: 0 0 12px; border: 1px solid var(--border); border-radius: 6px; color: var(--text-dim); font-size: 13px; }
+.usage-health[data-state="degraded"] { border-color: var(--red); color: var(--red); }
+.usage-health[data-state="recovered"] { border-color: var(--yellow); color: var(--yellow); }
 .stat-bar { height: 6px; background: var(--bg-input); border-radius: 3px; margin-top: 10px; overflow: hidden; }
 .stat-bar .fill { height: 100%; background: var(--accent); border-radius: 3px; transition: width .4s; }
 .stat-bar .fill.warn { background: var(--yellow); }
@@ -265,6 +268,7 @@ tbody tr:hover { background: rgba(255,255,255,.02); }
       </div>
       <div class="card">
         <div class="card-title">🧠 LLM Token 消耗</div>
+        <div id="dash-usage-health" class="usage-health" role="status" aria-live="polite">正在获取用量记录状态…</div>
         <div id="dash-llm"></div>
       </div>
     </div>
@@ -317,6 +321,7 @@ tbody tr:hover { background: rgba(255,255,255,.02); }
   <div class="page" id="page-usage">
     <h2>📈 用量统计</h2>
     <div class="subtitle">LLM Token 消耗 — 按会话 / 按发起用户 / 按用途三种视角（点击表头切换排序，点击行展开明细）</div>
+    <div id="usage-health" class="usage-health" role="status" aria-live="polite">正在获取用量记录状态…</div>
     <div style="margin-bottom:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <button class="btn small" id="usage-mode-session" onclick="usageSetMode('session')">按会话</button>
       <button class="btn small secondary" id="usage-mode-user" onclick="usageSetMode('user')">按用户</button>
@@ -1105,13 +1110,41 @@ async function knowledgeTestSearch() {
 }
 
 // ═══════════════ 1. Dashboard ═══════════════
+let dashboardRequestId = 0, usageRequestId = 0;
+
+function renderUsageHealth(id, health) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const scope = '健康计数仅覆盖本进程。';
+  const failures = Number(health?.failure_count) || 0;
+  el.dataset.state = health?.status || 'unknown';
+  if (health?.status === 'degraded') {
+    const last = health.last_failure_at ? new Date(health.last_failure_at * 1000).toLocaleString() : '未知';
+    el.textContent = `用量记录异常：连续失败 ${Number(health.consecutive_failures) || 0} 次，累计 ${failures} 次；最近失败 ${last}（${health.last_error_type || '未知类型'}）。统计可能缺失，不代表零消耗。${scope}`;
+  } else if (health?.status === 'ok' && failures > 0) {
+    el.dataset.state = 'recovered';
+    el.textContent = `用量记录已恢复，本进程累计失败 ${failures} 次；故障期间统计可能缺失。${scope}`;
+  } else if (health?.status === 'ok') {
+    el.textContent = `用量记录正常，成功 ${Number(health.success_count) || 0} 次。${scope}`;
+  } else if (health?.status === 'idle') {
+    el.textContent = `本进程尚无用量写入记录，存储状态尚未验证；没有记录不代表零消耗。${scope}`;
+  } else if (health?.status === 'not_configured') {
+    el.textContent = '未接入用量记录器，无法确认统计是否完整。';
+  } else {
+    el.textContent = '用量记录状态不可用，统计完整性尚未确认。';
+  }
+}
+
 async function loadDashboard() {
+  const requestId = ++dashboardRequestId;
   // 先渲染占位提示, 统计聚合较慢时用户有感知
   document.getElementById('dash-system').innerHTML = '<div class="card"><div class="card-title">⏳ 正在加载系统与框架统计…</div><div class="stat-label">首次加载需要扫描历史消息与用量记录</div></div>';
   document.querySelector('#dash-bots-table tbody').innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--text-dim)">⏳ 加载中…</td></tr>';
   document.getElementById('dash-llm').innerHTML = '<div class="stat-label">⏳ 正在统计 LLM 用量…</div>';
   try {
     const d = await apiJSON('/api/dashboard');
+    if (requestId !== dashboardRequestId) return;
+    renderUsageHealth('dash-usage-health', d.usage_health);
 
     // System stats
     const sys = d.system;
@@ -1185,7 +1218,11 @@ async function loadDashboard() {
       </div>
       <table><thead><tr><th>模型</th><th>调用</th><th>输入</th><th>输出</th><th>总 Token</th></tr></thead>
       <tbody>${perModel}</tbody></table>`;
-  } catch (e) { showToast('加载失败: ' + e.message, false); }
+  } catch (e) {
+    if (requestId !== dashboardRequestId) return;
+    renderUsageHealth('dash-usage-health', null);
+    showToast('加载失败: ' + e.message, false);
+  }
 }
 
 // ═══════════════ 2. Usage statistics ═══════════════
@@ -1246,17 +1283,26 @@ function usageSortBy(key) {
 }
 
 async function loadUsageStats() {
+  const requestId = ++usageRequestId;
+  const mode = usageMode;
   const tbody = document.querySelector('#usage-table tbody');
   tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--text-dim)">⏳ 正在统计用量…</td></tr>';
   document.getElementById('usage-totals').textContent = '统计中…';
-  const ep = usageMode === 'user' ? '/api/usage/users'
-    : usageMode === 'module' ? '/api/usage/modules' : '/api/usage/sessions';
+  const ep = mode === 'user' ? '/api/usage/users'
+    : mode === 'module' ? '/api/usage/modules' : '/api/usage/sessions';
   try {
-    usageData = await apiJSON(ep + '?range=' + usageRange);
-    if (usageMode === 'user') renderUsageUsers();
-    else if (usageMode === 'module') renderUsageModules();
+    const data = await apiJSON(ep + '?range=' + usageRange);
+    if (requestId !== usageRequestId) return;
+    usageData = data;
+    renderUsageHealth('usage-health', usageData.usage_health);
+    if (mode === 'user') renderUsageUsers();
+    else if (mode === 'module') renderUsageModules();
     else renderUsageSessions();
-  } catch (e) { showToast('加载失败: ' + e.message, false); }
+  } catch (e) {
+    if (requestId !== usageRequestId) return;
+    renderUsageHealth('usage-health', null);
+    showToast('加载失败: ' + e.message, false);
+  }
 }
 
 // ── 模式一: 按会话 ─────────────────────────────────────────
@@ -2424,9 +2470,9 @@ async function savePluginSource() {
   const url = document.getElementById('plugin-source-url').value.trim();
   if (!id || !name || !url) { showToast('请填写完整信息', false); return; }
   try {
-    await apiJSON('/api/plugin-sources', { method: 'POST', body: { id, name, url } });
+    const r = await apiJSON('/api/plugin-sources', { method: 'POST', body: { id, name, url } });
     closePluginSourceModal();
-    showToast('插件源已添加');
+    showToast(r.audit === 'not_written' ? '插件源已添加；操作已完成，审计未记录（审计存储不可用）' : '插件源已添加', r.audit !== 'not_written');
     await loadMarket(true);
   } catch (e) { showToast('添加失败: ' + e.message, false); }
 }
@@ -2434,8 +2480,8 @@ async function savePluginSource() {
 async function removePluginSource(id) {
   if (!confirm(`删除插件源 ${id}？`)) return;
   try {
-    await apiJSON('/api/plugin-sources/' + encodeURIComponent(id), { method: 'DELETE' });
-    showToast('插件源已删除');
+    const r = await apiJSON('/api/plugin-sources/' + encodeURIComponent(id), { method: 'DELETE' });
+    showToast(r.audit === 'not_written' ? '插件源已删除；操作已完成，审计未记录（审计存储不可用）' : '插件源已删除', r.audit !== 'not_written');
     await loadMarket(true);
   } catch (e) { showToast('删除失败: ' + e.message, false); }
 }
@@ -2473,38 +2519,67 @@ async function uninstallPlugin(name) {
 // ── 插件配置 (schema 驱动表单) ────────────────────────────────
 let pluginConfigCache = { name: '', schema: {}, initial: {} };
 
+// object 是否存在可编辑后代：空 items、全部 invisible、仅嵌套只读分组都视为无控件。
+function schemaHasEditableFields(items) {
+  for (const spec of Object.values(items || {})) {
+    if (!spec || typeof spec !== 'object' || spec.invisible) continue;
+    if (spec.type !== 'object') return true;
+    if (schemaHasEditableFields(spec.items)) return true;
+  }
+  return false;
+}
+
+// 未提交的只读分组路径；只用于保存反馈，不读取或展示字段值。
+function readOnlySchemaPaths(schema, prefix = '') {
+  const paths = [];
+  for (const [key, spec] of Object.entries(schema || {})) {
+    if (!spec || typeof spec !== 'object' || spec.invisible || spec.type !== 'object') continue;
+    const path = prefix + key;
+    if (schemaHasEditableFields(spec.items)) {
+      paths.push(...readOnlySchemaPaths(spec.items, path + '.'));
+    } else {
+      paths.push(path);
+    }
+  }
+  return paths;
+}
+
 // 递归渲染 schema 字段
 function renderSchemaFields(schema, config, prefix = '') {
   let html = '';
   for (const [key, spec] of Object.entries(schema || {})) {
     if (!spec || typeof spec !== 'object') continue;
     if (spec.invisible) continue;
-    const id = prefix + key;
+    const path = prefix + key;
+    const id = escapeHtml(path);
     const label = spec.description || key;
-    const hint = spec.hint ? `<div class="hint">${spec.hint}</div>` : '';
+    const hint = spec.hint ? `<div class="hint">${escapeHtml(spec.hint)}</div>` : '';
     const value = config[key];
 
     if (spec.type === 'object') {
-      html += `<div class="card-title" style="font-size:13px;margin-top:8px">📂 ${label}</div>`;
-      html += renderSchemaFields(spec.items || {}, value || {}, id + '.');
+      html += `<div class="card-title" style="font-size:13px;margin-top:8px">📂 ${escapeHtml(label)}</div>${hint}`;
+      if (schemaHasEditableFields(spec.items)) {
+        html += renderSchemaFields(spec.items || {}, value || {}, path + '.');
+      } else {
+        html += `<div class="hint" data-readonly-field="${id}">该分组没有可编辑字段（只读），保存时不会提交，原值保持不变。</div>`;
+      }
     } else if (spec.type === 'bool') {
-      html += `<div class="form-row"><label style="display:inline-block;margin-right:10px">${label}</label>
+      html += `<div class="form-row"><label style="display:inline-block;margin-right:10px">${escapeHtml(label)}</label>
         <label class="switch"><input type="checkbox" id="pcf-${id}" ${value ? 'checked' : ''}><span class="slider"></span></label>${hint}</div>`;
     } else if (spec.type === 'list') {
-      html += `<div class="form-row"><label>${label}</label>
-        <input type="text" id="pcf-${id}" value="${(value || []).join(',')}" placeholder="逗号分隔多个值">${hint}</div>`;
+      html += `<div class="form-row"><label>${escapeHtml(label)}</label>
+        <input type="text" id="pcf-${id}" value="${escapeHtml((value || []).join(','))}" placeholder="逗号分隔多个值">${hint}</div>`;
     } else if (spec.type === 'int' || spec.type === 'float') {
-      const slider = spec.slider ? ` min="${spec.slider.min}" max="${spec.slider.max}" step="${spec.slider.step || (spec.type === 'float' ? 0.1 : 1)}"` : '';
-      html += `<div class="form-row"><label>${label}</label>
-        <input type="number" id="pcf-${id}" value="${value == null ? '' : value}"${slider}>${hint}</div>`;
+      const slider = spec.slider ? ` min="${escapeHtml(spec.slider.min)}" max="${escapeHtml(spec.slider.max)}" step="${escapeHtml(spec.slider.step || (spec.type === 'float' ? 0.1 : 1))}"` : '';
+      html += `<div class="form-row"><label>${escapeHtml(label)}</label>
+        <input type="number" id="pcf-${id}" value="${escapeHtml(value)}"${slider}>${hint}</div>`;
     } else if (spec.type === 'text') {
       // 多行文本(欢迎消息等): textarea
-      const v = String(value == null ? '' : value).replace(/</g, '&lt;');
-      html += `<div class="form-row"><label>${label}</label>
-        <textarea id="pcf-${id}" rows="6" style="font-family:inherit">${v}</textarea>${hint}</div>`;
+      html += `<div class="form-row"><label>${escapeHtml(label)}</label>
+        <textarea id="pcf-${id}" rows="6" style="font-family:inherit">${escapeHtml(value)}</textarea>${hint}</div>`;
     } else {
-      html += `<div class="form-row"><label>${label}</label>
-        <input type="text" id="pcf-${id}" value="${String(value == null ? '' : value).replace(/"/g, '&quot;')}">${hint}</div>`;
+      html += `<div class="form-row"><label>${escapeHtml(label)}</label>
+        <input type="text" id="pcf-${id}" value="${escapeHtml(value)}">${hint}</div>`;
     }
   }
   return html;
@@ -2517,6 +2592,8 @@ function collectSchemaFields(schema, prefix = '') {
     if (!spec || typeof spec !== 'object' || spec.invisible) continue;
     const id = prefix + key;
     if (spec.type === 'object') {
+      // 无可编辑后代时不收集，避免用空对象覆盖磁盘上的原值。
+      if (!schemaHasEditableFields(spec.items)) continue;
       const branch = collectSchemaFields(spec.items || {}, id + '.');
       if (Object.keys(branch).length) out[key] = branch;
       continue;
@@ -2571,19 +2648,21 @@ function closePluginConfig() {
 
 async function savePluginConfig() {
   const { name, schema, initial } = pluginConfigCache;
+  const readOnly = readOnlySchemaPaths(schema);
+  const readOnlyHint = readOnly.length ? `；只读字段未提交：${readOnly.join('、')}` : '';
   const data = diffPluginConfigFields(collectSchemaFields(schema), initial);
   if (!Object.keys(data).length) {
-    showToast('配置无改动');
+    showToast('配置无改动' + readOnlyHint);
     closePluginConfig();
     return;
   }
   try {
     const result = await apiJSON(`/api/plugins/${encodeURIComponent(name)}/config`, { method: 'POST', body: { data } });
-    if (result.application === 'applied') showToast('配置已保存（热生效）');
-    else if (result.application === 'not_running') showToast('配置已保存（未热应用）');
-    else if (result.application === 'apply_failed') showToast('配置已保存，但热应用失败', false);
-    else if (result.application === 'unchanged') showToast('配置无改动');
-    else showToast('配置已保存');
+    if (result.application === 'applied') showToast('配置已保存（热生效）' + readOnlyHint);
+    else if (result.application === 'not_running') showToast('配置已保存（未热应用）' + readOnlyHint);
+    else if (result.application === 'apply_failed') showToast('配置已保存，但热应用失败' + readOnlyHint, false);
+    else if (result.application === 'unchanged') showToast('配置无改动' + readOnlyHint);
+    else showToast('配置已保存' + readOnlyHint);
     closePluginConfig();
     loadPlugins();
   } catch (e) { showToast('保存失败: ' + e.message, false); }

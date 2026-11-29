@@ -205,6 +205,9 @@ async def test_proactive_chat_never_sends_llm_failure_text():
     class _Llm:
         _chat_client = object()
 
+        def is_chat_available(self, bot_config=None):
+            return True
+
         async def chat(self, **kwargs):
             return LLMDiagnostic("[LLM 调用失败: HTTP 429 rate limited]"), None
 

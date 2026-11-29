@@ -25,6 +25,7 @@ from .smart import SmartUpdateManager
 from .store import EmotionStore
 
 AUTOSAVE_INTERVAL = 60.0
+SHUTDOWN_TIMEOUT = 5.0
 
 
 class EmotionManager:
@@ -52,6 +53,9 @@ class EmotionManager:
         )
         self._admins: set[int] = {int(a) for a in (admins or [])}
         self._save_task: asyncio.Task | None = None
+        self._turn_tasks: set[asyncio.Task] = set()
+        self._closing = False
+        self._shutdown_task: asyncio.Task | None = None
         # 多并发信号量: 同一时刻最多 max_concurrent 次情感分析 LLM 调用
         # (旧网关时代单并发串行的遗留限制, 现走 new-api 可承受并发; 上限
         # 仍保留, 防止峰值把网关打满), 排队任务由 burst 机制削峰。
@@ -67,6 +71,10 @@ class EmotionManager:
     # ── 生命周期 ─────────────────────────────────────────────
 
     async def startup(self) -> None:
+        if self._closing:
+            raise RuntimeError("emotion manager is retired; create a new instance")
+        if self._save_task is not None and not self._save_task.done():
+            return
         if self._supervisor is not None:
             self._save_task = self._supervisor.create_task(
                 self._save_loop(), name="emotion-autosave", owner="emotion"
@@ -76,14 +84,45 @@ class EmotionManager:
         logger.info("情感系统已启动(EmotionManager)")
 
     async def shutdown(self) -> None:
-        if self._save_task is not None:
-            self._save_task.cancel()
+        # Fence submission before yielding; a late message must not enqueue work
+        # after the snapshot below, including tasks waiting for their first step.
+        self._closing = True
+        task = self._shutdown_task
+        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
+            task = asyncio.create_task(self._shutdown(), name="emotion-shutdown")
+            self._shutdown_task = task
+        cancelled = False
+        while not task.done():
             try:
-                await self._save_task
+                await asyncio.shield(task)
             except asyncio.CancelledError:
-                pass
-            self._save_task = None
+                cancelled = True
+            except Exception:
+                break
+        try:
+            task.result()
+        finally:
+            if cancelled:
+                raise asyncio.CancelledError()
+
+    async def _shutdown(self) -> None:
+        tasks = set(self._turn_tasks)
+        if self._save_task is not None:
+            tasks.add(self._save_task)
+        pending = {task for task in tasks if not task.done()}
+        for task in pending:
+            if not task.cancelling():
+                task.cancel()
+        if pending:
+            _, pending = await asyncio.wait(pending, timeout=SHUTDOWN_TIMEOUT)
+        if pending:
+            # Keep references and admission closed, so retry can finish the same
+            # generation instead of flushing while cancellation cleanup is live.
+            raise TimeoutError("emotion analyses did not stop; retry shutdown")
+        self._save_task = None
         await self._store.flush()
+        if self._store.stats()["dirty_bots"]:
+            raise RuntimeError("emotion data could not be saved; retry shutdown")
         logger.info("情感系统已关闭(数据已落盘)")
 
     async def _save_loop(self) -> None:
@@ -121,7 +160,7 @@ class EmotionManager:
 
     @property
     def enabled(self) -> bool:
-        return bool(self._cfg.enabled)
+        return bool(self._cfg.enabled) and not self._closing
 
     # ── pre-LLM 注入 ─────────────────────────────────────────
 
@@ -150,9 +189,11 @@ class EmotionManager:
             return
         coro = self._safe_process_turn(bot_id, user_id, user_text, ai_reply)
         if self._supervisor is not None:
-            self._supervisor.create_task(coro, name="emotion-turn", owner="emotion")
+            task = self._supervisor.create_task(coro, name="emotion-turn", owner="emotion")
         else:
-            asyncio.create_task(coro)
+            task = asyncio.create_task(coro, name="emotion-turn")
+        self._turn_tasks.add(task)
+        task.add_done_callback(self._turn_tasks.discard)
 
     @staticmethod
     def _is_error_placeholder(text: str) -> bool:
@@ -173,10 +214,23 @@ class EmotionManager:
         """一轮对话的情感更新(在后台任务中执行)。"""
         if not self.enabled:
             return
+        task = asyncio.current_task()
+        self._turn_tasks.add(task)
+        try:
+            await self._process_turn(bot_id, user_id, user_text, ai_reply)
+        finally:
+            self._turn_tasks.discard(task)
+
+    async def _process_turn(
+        self, bot_id: str, user_id: str, user_text: str, ai_reply: str
+    ) -> None:
         await self._store.ensure_loaded(bot_id)
+        if self._closing:
+            return
         user_key = str(user_id)
         state = self._get_or_create_state(bot_id, user_key)
         state.force_update_counter += 1
+        self._store.set_state(bot_id, user_key, state)
 
         # 冷却门控(热生效, 频率硬上限; last_force_update==0 表示从未分析过 → 不适用):
         if state.last_force_update > 0:
@@ -210,6 +264,9 @@ class EmotionManager:
         self._pending_analysis += 1
         try:
             async with self._analysis_sem:
+                if self._closing:
+                    return
+                self._running_analysis += 1
                 try:
                     # 此刻其余已进入分析段的任务数(排队+进行中) = 积压深度。
                     # 积压超过阈值 → 用快速模型 burst 若干次, 尽快消化队列。
@@ -217,6 +274,8 @@ class EmotionManager:
                     updates = await self._expert.analyze(
                         user_text, ai_reply, state, bot_name, model=model,
                     )
+                    if self._closing:
+                        return
                     self.apply_expert_updates(state, updates)
 
                     significance = self._calculate_significance(updates)
@@ -353,6 +412,7 @@ class EmotionManager:
 
     async def set_favor(self, bot_id: str, user_id, value: int) -> EmotionalState:
         state = await self.get_state(bot_id, user_id)
+        self._check_write_admission()
         state.favor = max(int(self._cfg.favour_min),
                           min(int(self._cfg.favour_max), int(value)))
         StageManager.get_stage_info(state)
@@ -361,6 +421,7 @@ class EmotionManager:
 
     async def set_intimacy(self, bot_id: str, user_id, value: int) -> EmotionalState:
         state = await self.get_state(bot_id, user_id)
+        self._check_write_admission()
         state.intimacy = max(int(self._cfg.intimacy_min),
                              min(int(self._cfg.intimacy_max), int(value)))
         StageManager.get_stage_info(state)
@@ -369,20 +430,27 @@ class EmotionManager:
 
     async def set_attitude(self, bot_id: str, user_id, text: str) -> tuple[EmotionalState, bool]:
         state = await self.get_state(bot_id, user_id)
+        self._check_write_admission()
         ok = state.descriptions.update_attitude(text[:ATTITUDE_TEXT_MAX])
         if ok:
             self._store.set_state(bot_id, state.user_key, state)
         return state, ok
 
     async def reset_user(self, bot_id: str, user_id) -> EmotionalState:
+        self._check_write_admission()
         state = EmotionalState(user_key=str(user_id))
         StageManager.get_stage_info(state)
         self._store.set_state(bot_id, state.user_key, state)
         return state
 
     async def clear_bot(self, bot_id: str) -> None:
+        self._check_write_admission()
         self._store.clear_bot(bot_id)
         await self._store.save(bot_id)
+
+    def _check_write_admission(self) -> None:
+        if self._closing:
+            raise RuntimeError("emotion manager is retired; retry after restart")
 
     async def flush(self) -> None:
         await self._store.flush()

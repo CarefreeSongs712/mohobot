@@ -129,17 +129,9 @@ class CommandHandler(Interceptor):
         """Check if the message is a command; if so, execute and return."""
         prefix = "/"  # Could be per-bot configurable
 
-        # Extract plain text from message
-        if isinstance(event.message, str):
-            text = event.message.strip()
-        elif isinstance(event.message, list):
-            text = ""
-            for seg in event.message:
-                if isinstance(seg, dict) and seg.get("type") == "text":
-                    text += seg.get("data", {}).get("text", "")
-            text = text.strip()
-        else:
-            text = ""
+        from mohobot.utils.cq_code import extract_plain_text
+
+        text = extract_plain_text(event.message)
 
         if not text.startswith(prefix):
             return (False, None)

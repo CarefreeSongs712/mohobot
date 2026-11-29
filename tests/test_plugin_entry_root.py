@@ -108,16 +108,113 @@ async def test_nested_manifest_name_must_match_package_directory_before_executio
         "class Plugin: pass\n"
     )
     _, installed = _install(tmp_path, system, name, "src/worker.py", ROOT_SCHEMA, code=code)
-    installed.rename(installed.parent / "wrong_package_name")
+    renamed = installed.parent / "wrong_package_name"
+    installed.rename(renamed)
+    panel = WebPanel(
+        data_dir=str(tmp_path / "runtime"),
+        password_hash=WebPanel._hash_password("test-password"), plugin_system=system,
+    )
     try:
         assert await system.load_plugins() == 0
-        meta = _meta(system, name)
+        # 错误条目按安装目录名登记；清单名只出现在诊断信息里。
+        meta = _meta(system, "wrong_package_name")
         assert meta["source"] == "installed"
         assert not meta["loaded"]
         assert meta["error"] == f"metadata name={name} 与安装目录 wrong_package_name 不一致"
+        assert all(item["name"] != name for item in system._plugins)
         assert not marker.exists()
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=panel._app), base_url="http://offline.test",
+        ) as client:
+            login = await client.post("/api/login", json={"username": "admin", "password": "test-password"})
+            assert login.status_code == 200, login.text
+            headers = {"Authorization": f"Bearer {login.json()['token']}"}
+            listing = await client.get("/api/plugins", headers=headers)
+            assert listing.status_code == 200, listing.text
+            entry = next(item for item in listing.json() if item["name"] == "wrong_package_name")
+            assert name in entry["error"]
+            assert entry["entry_dir"] == str(renamed)
+
+            # 目录身份命中同一条目；清单名不一致的条目重载仍失败，但不再是 404。
+            reloaded = await client.post("/api/plugins/wrong_package_name/reload", headers=headers)
+            assert reloaded.status_code == 400, reloaded.text
+            assert not marker.exists()
+
+            config = await client.get("/api/plugins/wrong_package_name/config", headers=headers)
+            assert config.status_code == 200, config.text
+            assert config.json() == {"schema": ROOT_SCHEMA, "config": {"choices": []}}
+            saved = await client.post(
+                "/api/plugins/wrong_package_name/config", headers=headers,
+                json={"data": {"choices": ["red", "blue"]}},
+            )
+            assert saved.status_code == 200, saved.text
+            assert saved.json()["application"] == "not_running"
+            assert saved.json()["config"] == {"choices": ["red", "blue"]}
+            assert not marker.exists()
+
+            removed = await client.delete("/api/plugins/wrong_package_name", headers=headers)
+            assert removed.status_code == 200, removed.text
+            assert not renamed.exists()
+            assert not marker.exists()
     finally:
         await system.shutdown_plugins()
+        await panel.stop()
+
+
+@pytest.mark.asyncio
+async def test_readonly_object_archives_survive_partial_panel_saves(tmp_path):
+    name = "readonly_archive_fixture"
+    runtime = tmp_path / "runtime"
+    system = PluginSystem(str(tmp_path / "builtin"), str(runtime))
+    schema = {
+        "editable": {"type": "string"},
+        "empty": {"type": "object", "items": {}},
+        "hidden": {"type": "object", "items": {"secret": {"type": "string", "invisible": True}}},
+        "nested": {"type": "object", "items": {"inner": {"type": "object", "items": {}}}},
+        "mixed": {"type": "object", "items": {"limit": {"type": "int"}, "locked": {"type": "object"}}},
+    }
+    _install(tmp_path, system, name, "main.py", schema)
+    archive = runtime / "plugins_config" / f"{name}.json"
+    archive.parent.mkdir(parents=True)
+    original = {
+        "editable": "before", "empty": {"private": [1]}, "hidden": {"secret": "keep"},
+        "nested": {"inner": {"private": [2]}}, "mixed": {"limit": 1, "locked": {"private": [3]}},
+    }
+    initial = json.dumps(original, indent=2).encode()
+    archive.write_bytes(initial)
+    panel = WebPanel(
+        data_dir=str(runtime), password_hash=WebPanel._hash_password("test-password"), plugin_system=system,
+    )
+    try:
+        await system.load_plugins()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=panel._app), base_url="http://offline.test",
+        ) as client:
+            login = await client.post("/api/login", json={"username": "admin", "password": "test-password"})
+            assert login.status_code == 200
+            headers = {"Authorization": f"Bearer {login.json()['token']}"}
+            endpoint = f"/api/plugins/{name}/config"
+            assert (await client.get(endpoint, headers=headers)).status_code == 200
+            assert archive.read_bytes() == initial
+            # Empty object patches are harmless even if a stale client submits them.
+            unchanged = await client.post(endpoint, headers=headers, json={
+                "data": {"empty": {}, "nested": {"inner": {}}},
+            })
+            assert unchanged.status_code == 200, unchanged.text
+            assert unchanged.json()["application"] == "unchanged"
+            assert archive.read_bytes() == initial
+            saved = await client.post(endpoint, headers=headers, json={
+                "data": {"editable": "after", "mixed": {"limit": 5}},
+            })
+            assert saved.status_code == 200, saved.text
+            assert saved.json()["application"] == "applied"
+            assert json.loads(archive.read_bytes()) == {
+                **original, "editable": "after", "mixed": {**original["mixed"], "limit": 5},
+            }
+    finally:
+        await system.shutdown_plugins()
+        await panel.stop()
 
 
 @pytest.mark.asyncio

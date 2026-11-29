@@ -221,7 +221,9 @@ class WebPanel:
         news_service=None,
         history_barrier=None,
         plugin_market=None,
+        usage_recorder=None,
     ):
+        self._usage_recorder = usage_recorder
         self._persona_ab = persona_ab_service
         self._news_service = news_service
         self._history_barrier = history_barrier
@@ -293,6 +295,11 @@ class WebPanel:
 
         # Forward loguru messages to SSE subscribers (best-effort)
         self._install_log_sink()
+
+    def _get_usage_health(self) -> dict[str, Any]:
+        if self._usage_recorder is None:
+            return {"status": "not_configured", "scope": "process"}
+        return self._usage_recorder.health_snapshot()
 
     async def _sync_runtime_config(self, config) -> None:
         if self._config_update_callback is not None:
@@ -453,6 +460,7 @@ class WebPanel:
                 "framework": framework,
                 "bots": bots,
                 "llm_usage": usage,
+                "usage_health": self._get_usage_health(),
             }
 
         @app.get("/api/usage/sessions")
@@ -461,13 +469,13 @@ class WebPanel:
             await _require_auth(request)
             if not _valid_usage_range(range):
                 range = "today"
-            if self._llm_service is None:
-                return {"range": range, "totals": {}, "sessions": []}
-            try:
-                return await self._llm_service.get_session_usage_stats(range)
-            except Exception as e:
-                logger.error(f"Failed to get session usage: {e}")
-                return {"range": range, "totals": {}, "sessions": []}
+            result = {"range": range, "totals": {}, "sessions": []}
+            if self._llm_service is not None:
+                try:
+                    result = await self._llm_service.get_session_usage_stats(range)
+                except Exception as e:
+                    logger.error(f"Failed to get session usage: {e}")
+            return {**result, "usage_health": self._get_usage_health()}
 
         @app.get("/api/usage/users")
         async def usage_users(request: Request, range: str = "today"):
@@ -475,13 +483,13 @@ class WebPanel:
             await _require_auth(request)
             if not _valid_usage_range(range):
                 range = "today"
-            if self._llm_service is None:
-                return {"range": range, "totals": {}, "users": []}
-            try:
-                return await self._llm_service.get_user_usage_stats(range)
-            except Exception as e:
-                logger.error(f"Failed to get user usage: {e}")
-                return {"range": range, "totals": {}, "users": []}
+            result = {"range": range, "totals": {}, "users": []}
+            if self._llm_service is not None:
+                try:
+                    result = await self._llm_service.get_user_usage_stats(range)
+                except Exception as e:
+                    logger.error(f"Failed to get user usage: {e}")
+            return {**result, "usage_health": self._get_usage_health()}
 
         @app.get("/api/usage/modules")
         async def usage_modules(request: Request, range: str = "today"):
@@ -489,13 +497,13 @@ class WebPanel:
             await _require_auth(request)
             if not _valid_usage_range(range):
                 range = "today"
-            if self._llm_service is None:
-                return {"range": range, "totals": {}, "bots": []}
-            try:
-                return await self._llm_service.get_module_usage_stats(range)
-            except Exception as e:
-                logger.error(f"Failed to get module usage: {e}")
-                return {"range": range, "totals": {}, "bots": []}
+            result = {"range": range, "totals": {}, "bots": []}
+            if self._llm_service is not None:
+                try:
+                    result = await self._llm_service.get_module_usage_stats(range)
+                except Exception as e:
+                    logger.error(f"Failed to get module usage: {e}")
+            return {**result, "usage_health": self._get_usage_health()}
 
         # ── 2. Configuration (配置文件) ───────────────────────
 
@@ -1253,6 +1261,11 @@ class WebPanel:
 
         # ── 4. Plugins (插件管理) ────────────────────────────
 
+        plugin_business_errors = (
+            PluginNotFound, MarketRecoveryError, MarketSourceChanged,
+            PluginNamespaceConflict, PluginSystemRetired, TimeoutError, InstallError, ValueError,
+        )
+
         @app.get("/api/plugins")
         async def list_plugins(request: Request):
             await _require_auth(request)
@@ -1267,8 +1280,8 @@ class WebPanel:
                 raise HTTPException(status_code=404, detail="插件系统未启用")
             try:
                 updated = await self._plugin_system.set_enabled(body.name, body.enabled)
-            except PluginNamespaceConflict as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except plugin_business_errors as exc:
+                raise _plugin_write_error(exc) from exc
             if not updated:
                 raise HTTPException(status_code=404, detail="插件不存在")
             logger.info(f"Web panel: plugin {body.name} {'enabled' if body.enabled else 'disabled'} (hot)")
@@ -1282,8 +1295,8 @@ class WebPanel:
                 raise HTTPException(status_code=500, detail="插件系统未启用")
             try:
                 count = await self._plugin_system.reload_plugins()
-            except PluginNamespaceConflict as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except plugin_business_errors as exc:
+                raise _plugin_write_error(exc) from exc
             logger.info(f"Web panel: plugins hot-reloaded ({count} active)")
             return {"status": "ok", "count": count, "plugins": self._plugin_system.list_plugins()}
 
@@ -1332,20 +1345,25 @@ class WebPanel:
             return {"status": "ok", "count": len(self._plugin_market.entries()),
                     "sources": _market_sources_payload()}
 
-        def _plugin_write_error(exc: Exception) -> HTTPException:
+        def _plugin_write_error(
+            exc: Exception, *, unexpected_detail: str | None = None,
+        ) -> HTTPException:
+            if isinstance(exc, HTTPException):
+                return exc
             if isinstance(exc, PluginNotFound):
                 status = 404
             elif isinstance(exc, (
                 MarketRecoveryError, MarketSourceChanged,
-                PluginNamespaceConflict, PluginSystemRetired,
+                PluginNamespaceConflict, PluginSystemRetired, TimeoutError,
             )):
-                # 事务待恢复是可重试状态, 用 409 而非 500 (#172 审查 P3)。
+                # 事务待恢复/系统关闭/排空超时是可重试状态, 用 409 而非 500 (#172/#176 审查 P3)。
                 status = 409
             elif isinstance(exc, (InstallError, ValueError)):
                 status = 400
             else:
                 status = 500
-            return HTTPException(status_code=status, detail=str(exc))
+            detail = unexpected_detail if status == 500 and unexpected_detail is not None else str(exc)
+            return HTTPException(status_code=status, detail=detail)
 
         async def _audit_plugin_action(request, action, target, *, success, details) -> bool:
             """Best-effort domain audit: I/O failure must not change the business result."""
@@ -1397,7 +1415,7 @@ class WebPanel:
             name = self._safe_id(name, "插件名")
             try:
                 ok = await self._plugin_system.reload_plugin(name)
-            except (PluginNotFound, PluginSystemRetired, MarketRecoveryError) as exc:
+            except plugin_business_errors as exc:
                 raise _plugin_write_error(exc) from exc
             if not ok:
                 raise HTTPException(status_code=400, detail=f"插件 {name} 重载失败")
@@ -1499,7 +1517,10 @@ class WebPanel:
             await _require_auth(request)
             if not self._plugin_system:
                 raise HTTPException(status_code=404, detail="插件系统未启用")
-            view = await self._plugin_system.read_plugin_config(name)
+            try:
+                view = await self._plugin_system.read_plugin_config(name)
+            except plugin_business_errors as exc:
+                raise _plugin_write_error(exc) from exc
             if view is None:
                 raise HTTPException(status_code=404, detail=f"插件 {name} 无配置")
             return view
@@ -1512,12 +1533,9 @@ class WebPanel:
                 raise HTTPException(status_code=404, detail="插件系统未启用")
             try:
                 result = await self._plugin_system.commit_plugin_config(name, body.data)
-            except PluginSystemRetired:
-                raise HTTPException(status_code=409, detail="插件系统已停止接收配置保存") from None
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from None
-            except Exception:
-                raise HTTPException(status_code=500, detail="插件配置保存失败") from None
+            except Exception as exc:
+                # 已知业务异常统一映射；未知写入故障仍用固定文案，避免私有细节外泄。
+                raise _plugin_write_error(exc, unexpected_detail="插件配置保存失败") from exc
             if result is None:
                 raise HTTPException(status_code=404, detail=f"插件 {name} 无配置或不存在")
             return {"status": "ok", **result}
@@ -2399,7 +2417,8 @@ class WebPanel:
         async def health(request: Request):
             await _require_auth(request)
             from mohobot.utils.time_utils import now_utc8
-            return {"status": "ok", "time": now_utc8().isoformat()}
+            return {"status": "ok", "time": now_utc8().isoformat(),
+                    "usage_health": self._get_usage_health()}
 
     # ── 数据管理辅助 ──────────────────────────────────────────
 

@@ -435,22 +435,25 @@ class PluginSystem(Interceptor):
                     continue
                 manifest_path = find_manifest(item)
                 entry_name = "main.py"
-                display_name = item.name
+                # 安装目录名是稳定的操作身份：失败条目也必须能按目录名重载/配置/卸载。
+                # 安装目录的清单名只用于诊断展示；内置目录继续沿用原有清单名优先级。
+                plugin_name = item.name
                 if manifest_path is not None:
                     try:
                         manifest = parse_manifest(manifest_path)
                         entry_name = manifest.entry
-                        display_name = manifest.name
+                        if source == "builtin":
+                            plugin_name = manifest.name
                     except Exception:
                         entry_name = "main.py"
                 entry_file = item / entry_name
                 if not entry_file.is_file():
                     continue
-                if source == "builtin" and display_name in installed_names:
+                if source == "builtin" and plugin_name in installed_names:
                     continue
                 if source == "installed":
-                    installed_names.add(display_name)
-                entries.append((entry_file, display_name, str(item), source))
+                    installed_names.add(plugin_name)
+                entries.append((entry_file, plugin_name, str(item), source))
         return entries
 
     def _error_meta(
@@ -462,6 +465,8 @@ class PluginSystem(Interceptor):
         error: Exception | str,
     ) -> dict[str, Any]:
         root = self._installed_dir if source == "installed" else self._plugins_dir
+        # 加载失败不等于配置不可读；按目录身份保留 schema，配置端点才能命中同一条目。
+        plugin_dir = Path(entry_dir) if entry_dir else entry_path.parent
         return {
             "name": plugin_name,
             "file": entry_path.relative_to(root).as_posix(),
@@ -470,7 +475,7 @@ class PluginSystem(Interceptor):
             "loaded": False,
             "error": str(error),
             "info": {},
-            "config_schema": None,
+            "config_schema": self._load_config_schema(plugin_dir),
             "config": None,
             "loaded_at": None,
             "source": source,

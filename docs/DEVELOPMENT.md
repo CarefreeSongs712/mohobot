@@ -147,6 +147,7 @@ python tests/mock_persona_ab_panel.py --port 19091  # 临时模拟 WebPanel，�
 | job | 范围 | 是否阻塞 PR |
 |---|---|---|
 | Tests (Python 3.12) | compileall、逐用例 pytest（排除并发文件）、插件热重载专项、mock 启停、并发专项；legacy runner 仅在 `push main` 运行 | 是 |
+| Panel DOM tests (Windows venv) | Windows 标准 `.venv/Scripts/python.exe` 与 Node 22 执行 `tests/test_plugin_config_webui.py`；仅需 pytest，无业务配置 | 是 |
 | Minimum dependency floor (websockets 13.0) | 固定声明的最低 websockets 版本，执行 `pip check` 及导入/构造回归 | 是 |
 | Lint changed Python files (new code) | 相对本次 base 的改动 Python 文件执行 Ruff `E4,E7,E9,F`（忽略 `E402`），并检查 diff 空白错误；无 base 的手动运行跳过改动文件检查 | 是 |
 | Syntax and control-flow checks | 全仓 Ruff `E9,F63,F7` | 是 |
@@ -538,7 +539,7 @@ OOC 治理分两层: `reply.ooc_guard_enabled` 在发送口(含 TTS 文案)删�
 ### 6.1 形态与加载
 
 - **单文件插件**：`plugins/xxx.py` → 插件名 `xxx`。
-- **目录插件**：默认入口 `plugins/xxx/main.py`；有清单时可指定相对于包根的入口（如 `src/worker.py`），插件名取清单 `name`。可选的 `_conf_schema.json` 放包根。外置插件另见[插件 API 与清单](PLUGIN-API.md)。
+- **目录插件**：默认入口 `plugins/xxx/main.py`；有清单时可指定相对于包根的入口（如 `src/worker.py`），内置插件名取清单 `name`。外置插件要求清单名与安装目录名一致；不一致时不执行入口，错误条目以安装目录名作为配置、重载与卸载的操作身份，列表错误说明同时给出目录与声明名。可选的 `_conf_schema.json` 放包根，加载失败时仍可读取合法 schema。外置插件另见[插件 API 与清单](PLUGIN-API.md)。
 - 跳过规则：以 `_` 或 `.` 开头的目录、没有所选入口文件的目录。
   > 现状：`plugins/feed/` 是只剩 `__pycache__` 的空目录（已删插件的残留），加载器会静默跳过。
 - 导入方式：入口以 `mohobot_plugin_{name}` 载入 `sys.modules`；类必须是该入口模块内定义的、字面名为 `Plugin` 的类。
@@ -592,6 +593,8 @@ self._daily_task = self._task_supervisor.create_task(
 
 实现位置：`BotManager.bot_ids_for_qqs()`（QQ→bot_id，只认已绑定且在线的）、`extract_at_targets()`（CQ/数组两种格式解析）、`MessageHandler._mention_restricts_command()`。
 
+**CQ 与数组消息**：框架路由、引用 ID、命令/封禁正文、ping、最近图片读取共用 `utils/cq_code.py` 的段视图。CQ 先识别控制段再单层解码实体；数组字段不重复解码，转义的 CQ 字样保持普通文本。引用 ID 支持 OneBot 负数，群引用触发仍只认当前 bot 在当前群登记过的发送 ID；不通过 `get_msg` 推测门控归属。图片归一化/私聊限流只修改请求内事件与段副本，不覆盖调用方事件或原始 history。插件自己的私有解析器仍须自行兼容两种协议表示。
+
 **`/help` 与 `/status` 卡片**：`/help` 由 `command_handler._build_help_sections` 按固定分类聚会，`_build_help_pages` 处理权限折叠与每页 30 条拆分；渲染在 `mohobot/utils/image_card.py`，按字体实际宽度换行/截断，不在命令或括号中间硬切。`/status` 是目录插件 `plugins/status/`，数据采集在 `main.py`，排版在 `mohobot/utils/status_card.py`。两者共用 `mohobot/utils/contact_info.py` 解析联系方式；`/help` 通过 `plugin_system.get_plugin_config("status")` 读取同一份配置，插件未加载时回退默认值。`status.admin_qqs` 只用于卡片展示「联系管理员」，命令权限始终由全局 `admins` 决定；`community_group`/`help_url` 由两卡共用。`/status` 内存条用 `free/buffers/cached` 做版本无关分解（应用 + 缓存 + 空闲 == 总量），`available` 单列展示，不参与堆叠加法。修改卡片布局时优先调渲染模块并补 `tests/test_status_help_redesign.py` 的边界断言。
 
 ### 6.4 注入 API
@@ -643,7 +646,9 @@ def inject_admin_ids(cls, admin_ids) -> None: ...          # list[str]，注意�
 }
 ```
 
-加载器行为：`object` 递归 `items`；`list → []`；`bool → False`；`int → 0`；`float → 0.0`；**其余（含 `text`）→ `""`**（除非给了 `default`）。保存时会做类型强转（`list` 接受 JSON 数组或逗号分隔字符串；`bool` 接受 `"true"/"1"/"yes"/"on"`），合并是 schema 默认值深合并提交值，写入 `data/plugins_config/{name}.json`（首次运行会把默认值落盘，便于面板编辑）。
+加载器行为：`object` 递归 `items`；`list → []`；`bool → False`；`int → 0`；`float → 0.0`；**其余（含 `text`）→ `""`**（除非给了 `default`）。读取配置时组合 schema 默认值与存档的有效视图；保存时按 schema 强转提交字段（`list` 接受 JSON 数组或逗号分隔字符串；`bool` 接受 `"true"/"1"/"yes"/"on"`），把补丁深合并进最新的 `data/plugins_config/{name}.json`，保留未提交字段与插件私有值。首次激活可写入默认配置。
+
+面板递归检查 object 的可编辑后代：空 `items`、全部 `invisible` 或仅含这些嵌套分组时显示只读说明，不生成控件，也不提交空对象。混合分组只提交实际修改的可见叶子；保存或无改动反馈列出未提交的只读分组路径，原存档保持不变。提示不展示隐藏字段名或值；标签、说明、路径与控件值按 HTML 上下文转义，反馈使用 `textContent`。`invisible` 仅控制表单可见性，不构成配置 API 的秘密掩码。
 
 ### 6.6 发消息 / 调 OneBot
 
@@ -849,6 +854,9 @@ registry.register(LLMTool(
 - 缓存命中：优先 OpenAI `prompt_tokens_details.cached_tokens`，否则 DeepSeek `prompt_cache_hit_tokens`。
 - **没有金额成本模型**，只有 token / 字符计数。
 - 聚合接口：`get_session_usage_stats`（按会话）、`get_user_usage_stats`（按用户）、`get_module_usage_stats`（按 bot×module）、`get_usage_stats`（全局）。区间语法 `today|7d|30d|Nd|Nh`（`\d{1,4}[dh]`）。JSONL 读取按文件 offset 增量解析新增行；文件截断时重置并重读。聚合结果短缓存 15 秒。
+- `UsageRecorder.health_snapshot()` 提供本进程成功/失败/连续失败次数、最近成功/失败 Unix 时间及异常类型；`idle` 表示尚无完成的记录尝试，`degraded` 表示最近记录失败，下一次成功转为 `ok` 并保留累计失败。`usage=None` 且无字符用量不计数；取消向上传播。故障仍不阻断聊天与上下文/SQL/情感回写。
+- 首次故障立即 WARNING，同一故障期每 30 秒至多再告警一次；恢复时 INFO 一次。健康与告警不包含原始异常字符串、请求正文或完整 usage payload。
+- 装配入口把 LLM/TTS 共用的记录器注入面板；已认证的 `/api/health`、`/api/dashboard`、三个 `/api/usage/*` 视图增加 `usage_health`，在返回聚合结果后即时读取，不进入 15 秒统计缓存。未注入时 `status=not_configured`；健康接口原有顶层 `status/time` 保持兼容。总览与用量页展示故障、累计失败和恢复提示；故障期统计可能缺失，计数只覆盖本进程，不能解释为零消耗。
 
 ### 7.5 总结压缩接口
 

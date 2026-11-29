@@ -58,6 +58,31 @@ jobs:
       - name: Run concurrency regression
         run: timeout --kill-after=30s 5m python tests/test_concurrency.py
 
+  panel-dom-windows:
+    name: Panel DOM tests (Windows venv)
+    runs-on: windows-latest
+    timeout-minutes: 5
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # Use a standard Windows venv without activation. The test parent passes
+      # Scripts/python.exe to Node; neither VIRTUAL_ENV nor python3 is required.
+      - name: Create Windows test environment
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install pytest==8.4.2
+      - name: Run panel DOM regressions in Windows venv
+        run: .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider tests/test_plugin_config_webui.py
+
   minimum-dependencies:
     # requirements 只写范围时 CI 默认装最新版, 下限破了也看不出来。
     # 这里钉住 websockets 声明的最低版本(13.0, asyncio.server 引入版本),

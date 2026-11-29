@@ -66,7 +66,10 @@ class _LlmStub:
         self.reply = reply
         self.calls: list[dict] = []
         self.on_call = None  # 可注入生成期间副作用(如模拟用户来信)
-        self._chat_client = object()  # 引擎以 _chat_client 判定可用性
+        self._chat_client = object()
+
+    def is_chat_available(self, bot_config=None):
+        return self._chat_client is not None
 
     async def chat(self, *, bot_id, event, context, raw_event, bot_config=None, persona_content=None):
         self.calls.append({"bot_id": bot_id, "event": event, "context": context,
@@ -251,6 +254,52 @@ def _seed_due(bot_id: str, user_id: str, due_at: float, unanswered: int = 0):
             "next_trigger_time": due_at,
         }
     return _update
+
+
+async def test_tick_uses_resolved_chat_provider():
+    """Provider-only, bot override and legacy configurations follow the real resolver."""
+    from unittest.mock import AsyncMock
+
+    from mohobot.llm_service import LLMService
+    from mohobot.models.config import GlobalConfig
+
+    cases = [
+        ("global", "provider-a", "", None, True, True),
+        ("bot", "", "provider-b", None, True, True),
+        ("fallback-global", "provider-a", "missing", None, True, True),
+        ("unselected", "", "", None, True, False),
+        ("invalid", "missing", "missing", None, True, False),
+        ("closed", "provider-a", "", None, False, False),
+        ("legacy", "", "", object(), True, True),
+    ]
+    for name, global_id, override, legacy, available, expected in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = LLMService.__new__(LLMService)
+            service._cfg = GlobalConfig()
+            service._cfg.llm.chat_provider = global_id
+            service._chat_client = legacy
+            service._provider_clients = {"provider-a": object(), "provider-b": object()}
+            service._available = available
+            service.chat = AsyncMock(return_value=("provider reply", None))
+            clock = _Clock()
+            state_path = Path(tmp) / "state.json"
+            engine, _, mh, ctx = _make_engine(dict(_BASE_CONFIG), state_path, clock, llm=service)
+            instance = engine._ref("bot_manager").instance
+            instance.config.chat_provider_override = override
+            await engine._mutate_state(_seed_due("bot_001", "123", clock.now - 301))
+            await engine._run_session(session_key("bot_001", "123"), engine._cfg(), clock.now)
+            assert service.chat.await_count == int(expected), name
+            assert len(mh.sent) == int(expected), name
+            assert len(ctx.appended) == int(expected), name
+            entry = (await _read_state(state_path))["sessions"]["bot_001:123"]
+            assert entry["unanswered_count"] == int(expected), name
+            if expected:
+                used_config = service.chat.await_args.kwargs["bot_config"]
+                assert used_config is not instance.config, name
+                assert service._resolve_chat_target(used_config)[0] is not None, name
+            else:
+                assert entry["next_trigger_time"] == clock.now + 300, name
+            assert not engine._busy, name
 
 
 async def test_tick_full_flow_success():
@@ -652,6 +701,9 @@ async def test_plugin_loads_through_plugin_system():
 
         class _StubLlm:
             _chat_client = object()
+
+            def is_chat_available(self, bot_config=None):
+                return True
 
             async def chat(self, **kwargs):
                 return ("主动问候测试", None)
