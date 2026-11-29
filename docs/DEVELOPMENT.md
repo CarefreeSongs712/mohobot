@@ -147,6 +147,7 @@ python tests/mock_persona_ab_panel.py --port 19091  # 临时模拟 WebPanel，�
 | job | 范围 | 是否阻塞 PR |
 |---|---|---|
 | Tests (Python 3.12) | compileall、逐用例 pytest（排除并发文件）、插件热重载专项、并发专项；legacy runner 仅在 `push main` 运行 | 是 |
+| Panel DOM tests (Windows venv) | Windows 标准 `.venv/Scripts/python.exe` 与 Node 22 执行 `tests/test_plugin_config_webui.py`；仅需 pytest，无业务配置 | 是 |
 | Syntax and control-flow checks | 全仓 Ruff `E9,F63,F7` | 是 |
 | Meme plugin regression | 插件自己的 pytest 和现有 lint 规则 | 是 |
 | Ruff debt report | Ruff `E4,E7,E9,F`（忽略 `E402`）的既有告警，写入 step summary 并上传 artifact | 否（job 保持绿色，见下） |

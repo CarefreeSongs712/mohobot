@@ -1,9 +1,12 @@
 """Run the actual config modal functions in Node with a minimal DOM."""
 
 import json
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -350,6 +353,34 @@ context.loadMarket = async value => { refreshes.push(value); await refresh(value
 '''
 
 
+_PARSER_HARNESS = r'''
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const {dom_path} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {Element} = require(dom_path);
+const root = new Element();
+// Neither a python3 alias nor a POSIX virtualenv layout may be required.
+process.env.PATH = '';
+for (const virtualenv of [null, String.raw`C:\Windows venv 中文`]) {
+  if (virtualenv === null) delete process.env.VIRTUAL_ENV;
+  else process.env.VIRTUAL_ENV = virtualenv;
+  root.innerHTML = '<p>中文 &amp; text</p><input value="&quot;quoted&quot;">';
+  assert.equal(root.textContent, '中文 & text');
+  assert.equal(root.descendants()[1].value, '"quoted"');
+}
+// A launch failure must expose the spawn error instead of an empty DOM.
+process.env.MOHOBOT_TEST_PYTHON = path.join(path.dirname(dom_path), 'missing interpreter', 'python');
+assert.throws(() => { root.innerHTML = '<p>never parsed</p>'; }, error => {
+  assert.match(error.message, /HTML parser.*ENOENT/);
+  assert.equal(error.cause.code, 'ENOENT');
+  return true;
+});
+delete process.env.MOHOBOT_TEST_PYTHON;
+assert.throws(() => { root.innerHTML = ''; }, /MOHOBOT_TEST_PYTHON.*sys\.executable/);
+'''
+
+
 def _run_node_harness(harness: str) -> None:
     node = shutil.which("node")
     if node is None:
@@ -359,9 +390,16 @@ def _run_node_harness(harness: str) -> None:
     behavior = subprocess.run(
         [node, "-e", harness], input=json.dumps({
             "script": script, "dom_path": str(Path(__file__).with_name("_panel_dom.cjs")),
-        }), text=True, capture_output=True, timeout=30,
+        }), encoding="utf-8", capture_output=True, timeout=30,
+        env={**os.environ, "MOHOBOT_TEST_PYTHON": sys.executable},
     )
     assert behavior.returncode == 0, behavior.stderr
+
+
+def test_panel_dom_uses_parent_python_without_path_aliases():
+    # The runner must override stale values with its own interpreter path.
+    with patch.dict(os.environ, {"MOHOBOT_TEST_PYTHON": "missing-parent-python"}):
+        _run_node_harness(_PARSER_HARNESS)
 
 
 def test_plugin_config_readonly_object_feedback_and_submission():

@@ -53,10 +53,13 @@ class Element {
   get textContent() { return this.children.map(child => typeof child === 'string' ? child : child.textContent).join(''); }
   set textContent(text) { this.children = [String(text)]; }
   set innerHTML(html) {
-    const parsed = spawnSync(process.env.VIRTUAL_ENV ? process.env.VIRTUAL_ENV + '/bin/python' : 'python3', ['-c', parser], {
+    const python = process.env.MOHOBOT_TEST_PYTHON;
+    if (!python) throw new Error('MOHOBOT_TEST_PYTHON must be set to the parent Python sys.executable');
+    const parsed = spawnSync(python, ['-X', 'utf8', '-c', parser], {
       input: html, encoding: 'utf8', timeout: 10000,
     });
-    if (parsed.status !== 0) throw new Error(parsed.stderr || 'HTML parser failed');
+    if (parsed.error) throw new Error(`HTML parser failed to start: ${parsed.error.message}`, {cause: parsed.error});
+    if (parsed.status !== 0) throw new Error(`HTML parser failed (status ${parsed.status}, signal ${parsed.signal}): ${parsed.stderr}`);
     const element = node => typeof node === 'string' ? node : new Element(node.tag, node.attrs, node.children.map(element));
     this.children = JSON.parse(parsed.stdout).map(element);
   }
