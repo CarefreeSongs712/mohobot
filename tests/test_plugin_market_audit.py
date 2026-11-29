@@ -82,6 +82,16 @@ class _FakeMarket:
         return "demo", Path("demo"), {"activation": "active"}
 
 
+class _RejectingSourceMarket(_FakeMarket):
+    """Source mutations fail at the business layer before anything is persisted."""
+
+    async def add_source(self, *, source_id, name, url):
+        raise ValueError(f"fixture source rejected: {source_id}")
+
+    async def remove_source(self, source_id):
+        raise ValueError(f"fixture source not found: {source_id}")
+
+
 def _panel(data: Path, *, market, plugins=None) -> WebPanel:
     return WebPanel(
         username=USERNAME,
@@ -228,5 +238,87 @@ def test_uninstall_audit_failure_keeps_business_result(tmp_path):
     mp = _MP()
     try:
         asyncio.run(_probe_uninstall_audit_failure(tmp_path, mp))
+    finally:
+        mp.undo()
+
+
+async def _probe_source_business_failure_audit(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    market = _RejectingSourceMarket()
+    panel = _panel(data, market=market)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=panel._app), base_url="http://offline.test",
+        ) as client:
+            headers = await _login(client)
+            added = await client.post(
+                "/api/plugin-sources", headers=headers,
+                json={"id": "bad", "name": "Bad", "url": "https://example.com/index.json"},
+            )
+            assert added.status_code == 400, added.text
+            assert added.json()["detail"] == "fixture source rejected: bad"
+            removed = await client.delete("/api/plugin-sources/missing", headers=headers)
+            assert removed.status_code == 400, removed.text
+            assert removed.json()["detail"] == "fixture source not found: missing"
+        entries = {
+            entry["action"]: entry for entry in _audit_entries(data)
+            if entry["action"] in {"plugin_source_add", "plugin_source_remove"}
+        }
+        assert set(entries) == {"plugin_source_add", "plugin_source_remove"}
+        assert entries["plugin_source_add"]["success"] is False
+        assert entries["plugin_source_add"]["actor"] == USERNAME
+        assert entries["plugin_source_add"]["target"] == "bad"
+        assert entries["plugin_source_add"]["details"]["error"] == "fixture source rejected: bad"
+        assert entries["plugin_source_remove"]["success"] is False
+        assert entries["plugin_source_remove"]["actor"] == USERNAME
+        assert entries["plugin_source_remove"]["target"] == "missing"
+        assert entries["plugin_source_remove"]["details"]["error"] == "fixture source not found: missing"
+    finally:
+        await panel.stop()
+
+
+async def _probe_source_business_failure_with_broken_audit(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    market = _RejectingSourceMarket()
+    panel = _panel(data, market=market)
+
+    async def broken_write(**kwargs):
+        raise OSError("fixture audit storage failure")
+
+    monkeypatch.setattr(panel._audit, "write", broken_write)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=panel._app), base_url="http://offline.test",
+        ) as client:
+            headers = await _login(client)
+            added = await client.post(
+                "/api/plugin-sources", headers=headers,
+                json={"id": "bad", "name": "Bad", "url": "https://example.com/index.json"},
+            )
+            assert added.status_code == 400, added.text
+            assert added.json()["detail"] == "fixture source rejected: bad"
+            removed = await client.delete("/api/plugin-sources/missing", headers=headers)
+            assert removed.status_code == 400, removed.text
+            assert removed.json()["detail"] == "fixture source not found: missing"
+        # 审计写入失败不能覆盖业务失败，也不能改变源列表。
+        assert market.sources == []
+        assert not [
+            entry for entry in _audit_entries(data)
+            if entry["action"] in {"plugin_source_add", "plugin_source_remove"}
+        ]
+    finally:
+        await panel.stop()
+
+
+def test_source_business_failure_audits_actor_target_and_error(tmp_path):
+    asyncio.run(_probe_source_business_failure_audit(tmp_path))
+
+
+def test_source_business_failure_keeps_400_when_audit_write_fails(tmp_path):
+    mp = _MP()
+    try:
+        asyncio.run(_probe_source_business_failure_with_broken_audit(tmp_path, mp))
     finally:
         mp.undo()

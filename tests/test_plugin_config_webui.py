@@ -36,6 +36,9 @@ const form = {set innerHTML(html) {
 const toasts = [], posts = [];
 let application;
 const context = vm.createContext({
+  escapeHtml: value => String(value == null ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;'),
   document: {getElementById: id => ({
     'plugin-config-modal': {classList: {add() {}, remove() {}}},
     'plugin-config-title': {}, 'plugin-config-form': form,
@@ -112,3 +115,258 @@ def test_plugin_config_modal_sends_changed_leaves_and_reports_application():
         [node, "-e", _HARNESS], input=json.dumps(script), text=True, capture_output=True, timeout=10,
     )
     assert behavior.returncode == 0, behavior.stderr
+
+
+_READONLY_HARNESS = r'''
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const {script: source, dom_path} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {Element, createDOM} = require(dom_path);
+const configModal = source.slice(source.indexOf('let pluginConfigCache'), source.indexOf('// ═══════════════ 5. Contexts'));
+const schema = {
+  group: {type: 'string', description: 'Group <b>name</b>'},
+  empty: {type: 'object', description: 'Empty <img src=x onerror=alert(1)>', items: {}},
+  hiddenLeaves: {type: 'object', items: {secret: {type: 'string', invisible: true}}},
+  nestedReadonly: {type: 'object', items: {inner: {type: 'object', items: {deep: {type: 'string', invisible: true}}}}},
+  missingItems: {type: 'object', hint: '<script>untrusted hint</script>'},
+  mixed: {type: 'object', items: {limit: {type: 'int'}, locked: {type: 'object', items: {}}}},
+  'path\" onfocus=\"bad': {type: 'string', hint: '<img src=x onerror=alert(1)>'},
+  'readonly\"<img src=x>': {type: 'object', items: {}},
+  choices: {type: 'list'},
+  text: {type: 'text'},
+  amount: {type: 'float', slider: {min: '\" onfocus=\"bad', max: 5, step: 0.1}},
+  editableObject: {type: 'object', items: {limit: {type: 'int', default: 2}}},
+  hidden: {type: 'object', invisible: true, items: {key: {type: 'string'}}},
+};
+const hostile = '\"><img src=x onerror=alert(1)>';
+const config = {
+  group: '100', empty: {keep: 'original'}, hiddenLeaves: {secret: 'keep'},
+  nestedReadonly: {inner: {deep: 'keep'}}, editableObject: {limit: 2}, hidden: {key: 'never'},
+  missingItems: {keep: 'private'}, mixed: {limit: 3, locked: {keep: 'private'}},
+  'path\" onfocus=\"bad': '&quot;literal&' + hostile,
+  'readonly\"<img src=x>': {keep: 'private'}, choices: [hostile, '&quot;literal'],
+  text: '</textarea>' + hostile + '&lt;literal&gt;', amount: hostile,
+};
+const document = createDOM(['plugin-config-modal', 'plugin-config-title', 'plugin-config-form', 'toast']);
+const form = document.getElementById('plugin-config-form');
+const controls = {get: id => document.getElementById(id)};
+const toasts = [], posts = [];
+let application = 'applied';
+const context = vm.createContext({
+  escapeHtml: value => String(value == null ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;'),
+  document, setTimeout: () => 0, clearTimeout() {},
+  apiJSON: async (path, options) => {
+    assert.equal(path, '/api/plugins/example/config');
+    if (!options) return {schema, config};
+    assert.equal(options.method, 'POST');
+    posts.push(JSON.parse(JSON.stringify(options.body)));
+    return {status: 'ok', application};
+  },
+  loadPlugins() {},
+});
+vm.runInContext(source.slice(source.indexOf('function escapeHtml'), source.indexOf('function switchPluginTab')), context);
+vm.runInContext(source.slice(source.indexOf('function showToast'), source.indexOf('function showLogin')), context);
+vm.runInContext(configModal, context);
+const toast = context.showToast;
+context.showToast = (text, positive = true) => {
+  toast(text, positive);
+  const node = document.getElementById('toast');
+  assert.equal(node.textContent, text);
+  assert.equal(node.classList.contains('err'), !positive);
+  assert.equal(node.descendants().length, 0);
+  toasts.push([node.textContent, positive]);
+};
+const open = async () => {
+  await context.openPluginConfig('example');
+  // Stale/invisible DOM nodes must never be collected.
+  form.children.push(new Element('input', {id: 'pcf-hidden.key', value: 'never submit'}));
+};
+const save = () => context.savePluginConfig();
+const set = (key, value) => controls.get('pcf-' + key).value = value;
+(async () => {
+  await open();
+  assert.match(form.textContent, /Group <b>name<\/b>/);
+  assert.match(form.textContent, /Empty <img src=x onerror=alert\(1\)>/);
+  assert.match(form.textContent, /<script>untrusted hint<\/script>/);
+  assert.match(form.textContent, /没有可编辑字段（只读）/);
+  assert.equal(form.descendants().filter(node => 'data-readonly-field' in node.attributes).length, 6);
+  assert.ok(form.descendants().every(node => !['img', 'script'].includes(node.tagName)));
+  assert.ok(form.descendants().every(node => Object.keys(node.attributes).every(attr => !/^on/i.test(attr))));
+  assert.equal(controls.get('pcf-path\" onfocus=\"bad').value, config['path\" onfocus=\"bad']);
+  assert.equal(controls.get('pcf-choices').value, config.choices.join(','));
+  assert.equal(controls.get('pcf-text').value, config.text);
+  assert.equal(controls.get('pcf-amount').attributes.min, '\" onfocus=\"bad');
+  assert.deepEqual(JSON.parse(JSON.stringify(context.readOnlySchemaPaths(schema))), [
+    'empty', 'hiddenLeaves', 'nestedReadonly', 'missingItems', 'mixed.locked', 'readonly\"<img src=x>',
+  ]);
+  const collected = JSON.parse(JSON.stringify(context.collectSchemaFields(schema)));
+  assert.deepEqual(collected, {
+    group: '100', mixed: {limit: 3}, 'path\" onfocus=\"bad': config['path\" onfocus=\"bad'],
+    choices: config.choices, text: config.text, amount: 0, editableObject: {limit: 2},
+  });
+
+  set('group', '303');
+  await save();
+  assert.deepEqual(posts.pop(), {data: {group: '303'}});
+  let [text, positive] = toasts.pop();
+  assert.match(text, /配置已保存（热生效）/);
+  assert.match(text, /只读字段未提交：empty、hiddenLeaves、nestedReadonly/);
+  assert.equal(positive, true);
+
+  await open();
+  set('editableObject.limit', '5');
+  await save();
+  assert.deepEqual(posts.pop(), {data: {editableObject: {limit: 5}}});
+  [text, positive] = toasts.pop();
+  assert.match(text, /只读字段未提交/);
+  assert.equal(positive, true);
+
+  await open();
+  await save();
+  assert.equal(posts.length, 0);
+  [text, positive] = toasts.pop();
+  assert.match(text, /配置无改动/);
+  assert.match(text, /只读字段未提交/);
+  assert.equal(positive, true);
+})().catch(err => { console.error(err); process.exitCode = 1; });
+'''
+
+
+_SOURCE_HARNESS = r'''
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const {script: source, dom_path} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {createDOM} = require(dom_path);
+const sourceFunctions = source.slice(source.indexOf('let pluginMarketRequest'), source.indexOf('async function updateMarketPlugin'));
+const document = createDOM([
+  'plugin-source-id', 'plugin-source-name', 'plugin-source-url', 'plugin-source-modal',
+  'plugin-source-body', 'plugin-market-body', 'toast',
+]);
+const fields = Object.fromEntries(['plugin-source-id', 'plugin-source-name', 'plugin-source-url'].map(id => [id, document.getElementById(id)]));
+fields['plugin-source-id'].value = 'custom';
+fields['plugin-source-name'].value = 'Custom <img src=x onerror=alert(1)>';
+fields['plugin-source-url'].value = 'https://example.com/index.json';
+const modal = document.getElementById('plugin-source-modal');
+const toasts = [], calls = [], refreshes = [];
+let sources = [];
+let response = {status: 'ok', audit: 'not_written'};
+let failure = null, refreshFailure = false, approved = true;
+const context = vm.createContext({
+  document, setTimeout: () => 0, clearTimeout() {},
+  apiJSON: async (path, options) => {
+    if (!options) {
+      assert.equal(path, '/api/plugins/market?refresh=true');
+      if (refreshFailure) throw new Error('fixture refresh unavailable');
+      return {plugins: [], sources};
+    }
+    calls.push({path, options});
+    if (failure) throw failure;
+    if (options.method === 'POST') sources = [{...options.body, official: false, status: 'fresh'}];
+    else sources = [];
+    return response;
+  },
+  confirm: () => approved,
+  encodeURIComponent,
+});
+vm.runInContext(source.slice(source.indexOf('function showToast'), source.indexOf('function showLogin')), context);
+vm.runInContext(sourceFunctions, context);
+const toast = context.showToast;
+context.showToast = (text, positive = true) => {
+  toast(text, positive);
+  const node = document.getElementById('toast');
+  assert.equal(node.textContent, text);
+  assert.equal(node.classList.contains('err'), !positive);
+  assert.equal(node.descendants().length, 0);
+  toasts.push([node.textContent, positive]);
+};
+const refresh = context.loadMarket;
+context.loadMarket = async value => { refreshes.push(value); await refresh(value); };
+(async () => {
+  await context.savePluginSource();
+  assert.equal(calls[0].path, '/api/plugin-sources');
+  assert.equal(calls[0].options.method, 'POST');
+  assert.equal(JSON.stringify(calls[0].options.body), JSON.stringify({id: 'custom', name: fields['plugin-source-name'].value, url: 'https://example.com/index.json'}));
+  assert.equal(modal.classList.contains('hidden'), true);
+  const table = document.getElementById('plugin-source-body');
+  assert.match(table.textContent, /Custom <img src=x onerror=alert\(1\)>/);
+  assert.ok(table.descendants().every(node => node.tagName !== 'img'));
+  assert.equal(table.descendants().filter(node => node.tagName === 'button').length, 1);
+  assert.deepEqual(toasts, [['插件源已添加；操作已完成，审计未记录（审计存储不可用）', false]]);
+  assert.deepEqual(refreshes, [true]);
+
+  toasts.length = 0; calls.length = 0; refreshes.length = 0;
+  response = {status: 'ok', id: 'custom', audit: 'not_written'};
+  await context.removePluginSource('custom');
+  assert.equal(calls[0].path, '/api/plugin-sources/custom');
+  assert.equal(calls[0].options.method, 'DELETE');
+  assert.deepEqual(toasts, [['插件源已删除；操作已完成，审计未记录（审计存储不可用）', false]]);
+  assert.deepEqual(refreshes, [true]);
+  assert.match(table.textContent, /暂无插件源/);
+  assert.equal(table.descendants().filter(node => node.tagName === 'button').length, 0);
+
+  toasts.length = 0; calls.length = 0; refreshes.length = 0;
+  response = {status: 'ok', source: {id: 'custom'}};
+  await context.savePluginSource();
+  assert.deepEqual(toasts, [['插件源已添加', true]]);
+  assert.deepEqual(refreshes, [true]);
+
+  toasts.length = 0; calls.length = 0; refreshes.length = 0;
+  failure = new Error('fixture denied');
+  await context.savePluginSource();
+  assert.deepEqual(toasts, [['添加失败: fixture denied', false]]);
+  assert.equal(refreshes.length, 0);
+  assert.equal(calls.length, 1);
+
+  toasts.length = 0; calls.length = 0; refreshes.length = 0;
+  await context.removePluginSource('custom');
+  assert.deepEqual(toasts, [['删除失败: fixture denied', false]]);
+  assert.equal(refreshes.length, 0);
+  assert.equal(calls.length, 1);
+
+  toasts.length = 0; calls.length = 0;
+  approved = false;
+  await context.removePluginSource('custom');
+  assert.equal(calls.length, 0);
+  assert.equal(toasts.length, 0);
+  approved = true;
+
+  failure = null; refreshFailure = true;
+  response = {status: 'ok', audit: 'not_written'};
+  await context.savePluginSource();
+  assert.deepEqual(toasts, [['插件源已添加；操作已完成，审计未记录（审计存储不可用）', false]]);
+  assert.match(document.getElementById('plugin-market-body').textContent, /加载失败: fixture refresh unavailable/);
+  assert.equal(calls.length, 1); // no implicit retry of the completed mutation
+
+  fields['plugin-source-id'].value = '';
+  toasts.length = 0; calls.length = 0;
+  await context.savePluginSource();
+  assert.deepEqual(toasts, [['请填写完整信息', false]]);
+  assert.equal(calls.length, 0);
+})().catch(err => { console.error(err); process.exitCode = 1; });
+'''
+
+
+def _run_node_harness(harness: str) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is required to execute the panel regression")
+    panel = Path(__file__).resolve().parents[1] / "mohobot/web_panel/static/index.html"
+    script = panel.read_text(encoding="utf-8").split("<script>", 1)[1].split("</script>", 1)[0]
+    behavior = subprocess.run(
+        [node, "-e", harness], input=json.dumps({
+            "script": script, "dom_path": str(Path(__file__).with_name("_panel_dom.cjs")),
+        }), text=True, capture_output=True, timeout=30,
+    )
+    assert behavior.returncode == 0, behavior.stderr
+
+
+def test_plugin_config_readonly_object_feedback_and_submission():
+    _run_node_harness(_READONLY_HARNESS)
+
+
+def test_plugin_source_audit_notice_preserves_success():
+    _run_node_harness(_SOURCE_HARNESS)

@@ -2424,9 +2424,9 @@ async function savePluginSource() {
   const url = document.getElementById('plugin-source-url').value.trim();
   if (!id || !name || !url) { showToast('请填写完整信息', false); return; }
   try {
-    await apiJSON('/api/plugin-sources', { method: 'POST', body: { id, name, url } });
+    const r = await apiJSON('/api/plugin-sources', { method: 'POST', body: { id, name, url } });
     closePluginSourceModal();
-    showToast('插件源已添加');
+    showToast(r.audit === 'not_written' ? '插件源已添加；操作已完成，审计未记录（审计存储不可用）' : '插件源已添加', r.audit !== 'not_written');
     await loadMarket(true);
   } catch (e) { showToast('添加失败: ' + e.message, false); }
 }
@@ -2434,8 +2434,8 @@ async function savePluginSource() {
 async function removePluginSource(id) {
   if (!confirm(`删除插件源 ${id}？`)) return;
   try {
-    await apiJSON('/api/plugin-sources/' + encodeURIComponent(id), { method: 'DELETE' });
-    showToast('插件源已删除');
+    const r = await apiJSON('/api/plugin-sources/' + encodeURIComponent(id), { method: 'DELETE' });
+    showToast(r.audit === 'not_written' ? '插件源已删除；操作已完成，审计未记录（审计存储不可用）' : '插件源已删除', r.audit !== 'not_written');
     await loadMarket(true);
   } catch (e) { showToast('删除失败: ' + e.message, false); }
 }
@@ -2473,38 +2473,67 @@ async function uninstallPlugin(name) {
 // ── 插件配置 (schema 驱动表单) ────────────────────────────────
 let pluginConfigCache = { name: '', schema: {}, initial: {} };
 
+// object 是否存在可编辑后代：空 items、全部 invisible、仅嵌套只读分组都视为无控件。
+function schemaHasEditableFields(items) {
+  for (const spec of Object.values(items || {})) {
+    if (!spec || typeof spec !== 'object' || spec.invisible) continue;
+    if (spec.type !== 'object') return true;
+    if (schemaHasEditableFields(spec.items)) return true;
+  }
+  return false;
+}
+
+// 未提交的只读分组路径；只用于保存反馈，不读取或展示字段值。
+function readOnlySchemaPaths(schema, prefix = '') {
+  const paths = [];
+  for (const [key, spec] of Object.entries(schema || {})) {
+    if (!spec || typeof spec !== 'object' || spec.invisible || spec.type !== 'object') continue;
+    const path = prefix + key;
+    if (schemaHasEditableFields(spec.items)) {
+      paths.push(...readOnlySchemaPaths(spec.items, path + '.'));
+    } else {
+      paths.push(path);
+    }
+  }
+  return paths;
+}
+
 // 递归渲染 schema 字段
 function renderSchemaFields(schema, config, prefix = '') {
   let html = '';
   for (const [key, spec] of Object.entries(schema || {})) {
     if (!spec || typeof spec !== 'object') continue;
     if (spec.invisible) continue;
-    const id = prefix + key;
+    const path = prefix + key;
+    const id = escapeHtml(path);
     const label = spec.description || key;
-    const hint = spec.hint ? `<div class="hint">${spec.hint}</div>` : '';
+    const hint = spec.hint ? `<div class="hint">${escapeHtml(spec.hint)}</div>` : '';
     const value = config[key];
 
     if (spec.type === 'object') {
-      html += `<div class="card-title" style="font-size:13px;margin-top:8px">📂 ${label}</div>`;
-      html += renderSchemaFields(spec.items || {}, value || {}, id + '.');
+      html += `<div class="card-title" style="font-size:13px;margin-top:8px">📂 ${escapeHtml(label)}</div>${hint}`;
+      if (schemaHasEditableFields(spec.items)) {
+        html += renderSchemaFields(spec.items || {}, value || {}, path + '.');
+      } else {
+        html += `<div class="hint" data-readonly-field="${id}">该分组没有可编辑字段（只读），保存时不会提交，原值保持不变。</div>`;
+      }
     } else if (spec.type === 'bool') {
-      html += `<div class="form-row"><label style="display:inline-block;margin-right:10px">${label}</label>
+      html += `<div class="form-row"><label style="display:inline-block;margin-right:10px">${escapeHtml(label)}</label>
         <label class="switch"><input type="checkbox" id="pcf-${id}" ${value ? 'checked' : ''}><span class="slider"></span></label>${hint}</div>`;
     } else if (spec.type === 'list') {
-      html += `<div class="form-row"><label>${label}</label>
-        <input type="text" id="pcf-${id}" value="${(value || []).join(',')}" placeholder="逗号分隔多个值">${hint}</div>`;
+      html += `<div class="form-row"><label>${escapeHtml(label)}</label>
+        <input type="text" id="pcf-${id}" value="${escapeHtml((value || []).join(','))}" placeholder="逗号分隔多个值">${hint}</div>`;
     } else if (spec.type === 'int' || spec.type === 'float') {
-      const slider = spec.slider ? ` min="${spec.slider.min}" max="${spec.slider.max}" step="${spec.slider.step || (spec.type === 'float' ? 0.1 : 1)}"` : '';
-      html += `<div class="form-row"><label>${label}</label>
-        <input type="number" id="pcf-${id}" value="${value == null ? '' : value}"${slider}>${hint}</div>`;
+      const slider = spec.slider ? ` min="${escapeHtml(spec.slider.min)}" max="${escapeHtml(spec.slider.max)}" step="${escapeHtml(spec.slider.step || (spec.type === 'float' ? 0.1 : 1))}"` : '';
+      html += `<div class="form-row"><label>${escapeHtml(label)}</label>
+        <input type="number" id="pcf-${id}" value="${escapeHtml(value)}"${slider}>${hint}</div>`;
     } else if (spec.type === 'text') {
       // 多行文本(欢迎消息等): textarea
-      const v = String(value == null ? '' : value).replace(/</g, '&lt;');
-      html += `<div class="form-row"><label>${label}</label>
-        <textarea id="pcf-${id}" rows="6" style="font-family:inherit">${v}</textarea>${hint}</div>`;
+      html += `<div class="form-row"><label>${escapeHtml(label)}</label>
+        <textarea id="pcf-${id}" rows="6" style="font-family:inherit">${escapeHtml(value)}</textarea>${hint}</div>`;
     } else {
-      html += `<div class="form-row"><label>${label}</label>
-        <input type="text" id="pcf-${id}" value="${String(value == null ? '' : value).replace(/"/g, '&quot;')}">${hint}</div>`;
+      html += `<div class="form-row"><label>${escapeHtml(label)}</label>
+        <input type="text" id="pcf-${id}" value="${escapeHtml(value)}">${hint}</div>`;
     }
   }
   return html;
@@ -2517,6 +2546,8 @@ function collectSchemaFields(schema, prefix = '') {
     if (!spec || typeof spec !== 'object' || spec.invisible) continue;
     const id = prefix + key;
     if (spec.type === 'object') {
+      // 无可编辑后代时不收集，避免用空对象覆盖磁盘上的原值。
+      if (!schemaHasEditableFields(spec.items)) continue;
       const branch = collectSchemaFields(spec.items || {}, id + '.');
       if (Object.keys(branch).length) out[key] = branch;
       continue;
@@ -2571,19 +2602,21 @@ function closePluginConfig() {
 
 async function savePluginConfig() {
   const { name, schema, initial } = pluginConfigCache;
+  const readOnly = readOnlySchemaPaths(schema);
+  const readOnlyHint = readOnly.length ? `；只读字段未提交：${readOnly.join('、')}` : '';
   const data = diffPluginConfigFields(collectSchemaFields(schema), initial);
   if (!Object.keys(data).length) {
-    showToast('配置无改动');
+    showToast('配置无改动' + readOnlyHint);
     closePluginConfig();
     return;
   }
   try {
     const result = await apiJSON(`/api/plugins/${encodeURIComponent(name)}/config`, { method: 'POST', body: { data } });
-    if (result.application === 'applied') showToast('配置已保存（热生效）');
-    else if (result.application === 'not_running') showToast('配置已保存（未热应用）');
-    else if (result.application === 'apply_failed') showToast('配置已保存，但热应用失败', false);
-    else if (result.application === 'unchanged') showToast('配置无改动');
-    else showToast('配置已保存');
+    if (result.application === 'applied') showToast('配置已保存（热生效）' + readOnlyHint);
+    else if (result.application === 'not_running') showToast('配置已保存（未热应用）' + readOnlyHint);
+    else if (result.application === 'apply_failed') showToast('配置已保存，但热应用失败' + readOnlyHint, false);
+    else if (result.application === 'unchanged') showToast('配置无改动' + readOnlyHint);
+    else showToast('配置已保存' + readOnlyHint);
     closePluginConfig();
     loadPlugins();
   } catch (e) { showToast('保存失败: ' + e.message, false); }

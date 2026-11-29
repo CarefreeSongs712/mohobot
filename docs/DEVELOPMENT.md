@@ -530,7 +530,7 @@ OOC 治理分两层: `reply.ooc_guard_enabled` 在发送口(含 TTS 文案)删�
 ### 6.1 形态与加载
 
 - **单文件插件**：`plugins/xxx.py` → 插件名 `xxx`。
-- **目录插件**：默认入口 `plugins/xxx/main.py`；有清单时可指定相对于包根的入口（如 `src/worker.py`），插件名取清单 `name`。可选的 `_conf_schema.json` 放包根。外置插件另见[插件 API 与清单](PLUGIN-API.md)。
+- **目录插件**：默认入口 `plugins/xxx/main.py`；有清单时可指定相对于包根的入口（如 `src/worker.py`），内置插件名取清单 `name`。外置插件要求清单名与安装目录名一致；不一致时不执行入口，错误条目以安装目录名作为配置、重载与卸载的操作身份，列表错误说明同时给出目录与声明名。可选的 `_conf_schema.json` 放包根，加载失败时仍可读取合法 schema。外置插件另见[插件 API 与清单](PLUGIN-API.md)。
 - 跳过规则：以 `_` 或 `.` 开头的目录、没有所选入口文件的目录。
   > 现状：`plugins/feed/` 是只剩 `__pycache__` 的空目录（已删插件的残留），加载器会静默跳过。
 - 导入方式：入口以 `mohobot_plugin_{name}` 载入 `sys.modules`；类必须是该入口模块内定义的、字面名为 `Plugin` 的类。
@@ -635,7 +635,9 @@ def inject_admin_ids(cls, admin_ids) -> None: ...          # list[str]，注意�
 }
 ```
 
-加载器行为：`object` 递归 `items`；`list → []`；`bool → False`；`int → 0`；`float → 0.0`；**其余（含 `text`）→ `""`**（除非给了 `default`）。保存时会做类型强转（`list` 接受 JSON 数组或逗号分隔字符串；`bool` 接受 `"true"/"1"/"yes"/"on"`），合并是 schema 默认值深合并提交值，写入 `data/plugins_config/{name}.json`（首次运行会把默认值落盘，便于面板编辑）。
+加载器行为：`object` 递归 `items`；`list → []`；`bool → False`；`int → 0`；`float → 0.0`；**其余（含 `text`）→ `""`**（除非给了 `default`）。读取配置时组合 schema 默认值与存档的有效视图；保存时按 schema 强转提交字段（`list` 接受 JSON 数组或逗号分隔字符串；`bool` 接受 `"true"/"1"/"yes"/"on"`），把补丁深合并进最新的 `data/plugins_config/{name}.json`，保留未提交字段与插件私有值。首次激活可写入默认配置。
+
+面板递归检查 object 的可编辑后代：空 `items`、全部 `invisible` 或仅含这些嵌套分组时显示只读说明，不生成控件，也不提交空对象。混合分组只提交实际修改的可见叶子；保存或无改动反馈列出未提交的只读分组路径，原存档保持不变。提示不展示隐藏字段名或值；标签、说明、路径与控件值按 HTML 上下文转义，反馈使用 `textContent`。`invisible` 仅控制表单可见性，不构成配置 API 的秘密掩码。
 
 ### 6.6 发消息 / 调 OneBot
 
