@@ -629,6 +629,8 @@ class MohobotApplication:
 
     async def restart(self) -> None:
         """Restart the service in-process: shutdown then re-startup."""
+        if getattr(self, "_shutting_down", False):
+            raise RuntimeError("Mohobot shutdown is already in progress; retry restart later")
         logger.info("Restarting Mohobot...")
         await self.shutdown()
         await self.startup()
@@ -720,8 +722,16 @@ class MohobotApplication:
         if getattr(self, "_shutting_down", False):
             return
         self._shutting_down = True
+        try:
+            await self._shutdown_components()
+        finally:
+            self._shutting_down = False
+
+    async def _shutdown_components(self) -> None:
         logger.info("Shutting down Mohobot...")
         self._running = False
+        if self._plugin_system:
+            self._plugin_system.close_admission()
 
         # 歌曲索引后台构建是 daemon 线程: 先请求取消并等待退出,
         # 避免面板内重启/再次 startup 时出现两个构建线程。
@@ -760,8 +770,15 @@ class MohobotApplication:
             self._web_panel = None
 
         # Stop plugin lifecycle before core transports are closed so hooks can release resources.
+        plugin_error = None
         if self._plugin_system:
-            await self._plugin_system.shutdown_plugins()
+            try:
+                await self._plugin_system.shutdown_plugins()
+            except Exception as exc:
+                # Keep the old plugin generation reachable for retry, but still
+                # flush/close core resources. Propagate failure before restart.
+                plugin_error = exc
+                logger.error("Plugin shutdown incomplete; finishing core cleanup: {}", exc)
         await self._task_supervisor.cancel_owner("plugins")
 
         # 停止上下文周期时间压缩任务
@@ -824,7 +841,8 @@ class MohobotApplication:
             await self._usage_recorder.close()
 
         await self._task_supervisor.shutdown()
-        self._shutting_down = False
+        if plugin_error is not None:
+            raise plugin_error
         logger.info("Mohobot shutdown complete.")
 
     async def run_forever(self) -> None:

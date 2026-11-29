@@ -1657,7 +1657,8 @@ class MessageHandler:
                 text=sent_text if delivery_failed else cleaned,
                 note=f" (delivery failed){_cap_note()}" if delivery_failed else _cap_note(),
                 attempted=attempted)
-            return sent_text if delivery_failed else cleaned
+            # 治理丢弃不属于投递失败, 但用户未见任何正文时同样不能写回记忆。
+            return sent_text if delivery_failed else (cleaned if first_sent else "")
         if rest.strip():
             if attempted >= self._MAX_SEGMENTS_PER_TURN:
                 _drop_for_cap()
@@ -1703,7 +1704,8 @@ class MessageHandler:
             f"Streamed reply done: {sent_counter[0]} segment(s), "
             f"total {len(full_reply)} chars"
         )
-        return sent_text if delivery_failed else full_reply
+        # 分段熔断仍保留已开始展示的全文语义; 全部被治理丢弃则没有可保存的轮次。
+        return sent_text if delivery_failed else (full_reply if first_sent else "")
 
     @staticmethod
     def _chat_label(event) -> str:
@@ -1914,9 +1916,9 @@ class MessageHandler:
             # 空文本不是"被丢弃"的回复: 不发送、不打 warning、不记 [reply](避免噪声)。
             return False
         trigger = extract_plain_text(getattr(event, "message", None) or [])
-        # LLMDiagnostic 是系统文案(常为英文错误提示), 不属于模型输出, 不判漂移。
+        # 整条判定与逐段治理使用同一开关; LLMDiagnostic 不属于模型输出, 不判漂移。
         whole_drift = (
-            "" if isinstance(text, LLMDiagnostic)
+            "" if isinstance(text, LLMDiagnostic) or not getattr(self, "_ooc_guard", True)
             else is_foreign_language_reply(text, trigger)
         )
         if whole_drift:

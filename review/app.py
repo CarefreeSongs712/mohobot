@@ -64,29 +64,24 @@ def create_app(cfg: ReviewConfig, data: _loader.MohobotData, store: ReviewStore,
 
         force=True 重扫目录(文件级 mtime 缓存使其开销仅为 stat 调用),
         保证 mohobot 侧新写入的消息立即可见。
-        计数来自 store 的进程内缓存(与 statuses_by_session 同一次构建),
+        计数基于 store 的同一状态快照与 loader 当前有效身份集合,
         管理员免检条目从待审中扣除; loader/DB 的重调用都走线程。
         """
-        all_statuses, counts, revision = await asyncio.to_thread(store.statuses_snapshot)
-        # 待审计数必须对"当前文件里的有效消息"求交, 不能拿 total 相减:
-        # 恢复较短备份后 total 变小而 DB 仍有旧判定记录, 相减会得到负数/0
-        # 与明细矛盾(issue #8 第 4 点)。
-        # 注意顺序: 先 force 重扫刷新文件索引, 再基于最新索引求交 —— 否则
-        # 新追加的消息还没进索引, 会算成 0 待审。
-        sessions = await asyncio.to_thread(data.list_sessions, True)
-        # revision 让 loader 的待审计数缓存感知判定/撤销(issue #136)。
-        pending = await asyncio.to_thread(
-            data.unreviewed_counts, all_statuses, revision,
+        all_statuses, _counts, revision = await asyncio.to_thread(store.statuses_snapshot)
+        # Freeze current loader rows once: a later append belongs to the next
+        # request, rather than mixing an old list total with newer count rows.
+        sessions, counts = await asyncio.to_thread(
+            data.session_classifications, all_statuses, revision,
         )
         items = []
         for s in sessions:
             sk = s["session_key"]
-            normal, abnormal = counts.get(sk, (0, 0))
+            normal, abnormal, unreviewed = counts.get(sk, (0, 0, 0))
             items.append({
                 **s,
                 "normal": normal,
                 "abnormal": abnormal,
-                "unreviewed": int(pending.get(sk, 0)),
+                "unreviewed": unreviewed,
             })
         return items
 

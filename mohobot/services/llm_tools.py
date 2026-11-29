@@ -32,6 +32,7 @@ class PluginToolStage:
     owner: str
     state_path: Path
     tools: dict[str, LLMTool] = field(default_factory=dict)
+    admission_closed: Callable[[], bool] | None = None
 
 
 _registration_stage: ContextVar[PluginToolStage | None] = ContextVar(
@@ -89,14 +90,18 @@ class LLMToolRegistry:
         self._owners: dict[str, str] = {}
         self._owner_state_paths: dict[str, Path] = {}
         self._inactive_owners: set[str] = set()
+        self._owner_admission_closed: dict[str, Callable[[], bool]] = {}
         self._owner_inflight: dict[str, int] = {}
         self._owner_drained: dict[str, asyncio.Event] = {}
         self._owner_tasks: dict[str, dict[asyncio.Task[Any], int]] = {}
         self._owner_drain_timeout = 5.0
 
-    def new_plugin_stage(self, owner: str, state_path: str | Path) -> PluginToolStage:
+    def new_plugin_stage(
+        self, owner: str, state_path: str | Path, *,
+        admission_closed: Callable[[], bool] | None = None,
+    ) -> PluginToolStage:
         """Create an unpublished registration set for one plugin load attempt."""
-        return PluginToolStage(self, owner, Path(state_path))
+        return PluginToolStage(self, owner, Path(state_path), admission_closed=admission_closed)
 
     @contextmanager
     def registration_scope(self, stage: PluginToolStage) -> Iterator[None]:
@@ -151,10 +156,12 @@ class LLMToolRegistry:
                 raise ValueError(f"duplicate LLM tool: {name}")
         self.unregister_owner(stage.owner)
         self._owner_state_paths[stage.owner] = stage.state_path
+        if stage.admission_closed is not None:
+            self._owner_admission_closed[stage.owner] = stage.admission_closed
         for name, tool in stage.tools.items():
             self._tools[name] = tool
             self._owners[name] = stage.owner
-        self._inactive_owners.discard(stage.owner)
+        self.activate_owner(stage.owner)
 
     @staticmethod
     def discard_plugin_stage(stage: PluginToolStage) -> None:
@@ -231,6 +238,10 @@ class LLMToolRegistry:
                     task.cancel()
 
     def activate_owner(self, owner: str) -> None:
+        admission_closed = self._owner_admission_closed.get(owner)
+        if admission_closed is not None and admission_closed():
+            self.block_owner(owner)
+            return
         self._inactive_owners.discard(owner)
 
     def unregister_owner(self, owner: str) -> None:
@@ -238,6 +249,7 @@ class LLMToolRegistry:
             self._tools.pop(name, None)
             self._owners.pop(name, None)
         self._inactive_owners.add(owner)
+        self._owner_admission_closed.pop(owner, None)
 
     def _owner_of(self, name: str, tool: LLMTool) -> str | None:
         return self._owners.get(name) or owner_plugin_of(tool)
@@ -247,7 +259,8 @@ class LLMToolRegistry:
         if owner is None:
             return True
         registered_owner = self._owners.get(name)
-        if registered_owner in self._inactive_owners:
+        admission_closed = self._owner_admission_closed.get(owner)
+        if registered_owner in self._inactive_owners or (admission_closed is not None and admission_closed()):
             return False
         state_path = self._owner_state_paths.get(owner, _STATE_PATH)
         return plugin_enabled(owner, state_path)

@@ -6,7 +6,6 @@
 5. TTSConfig/BotConfig 配置 round-trip
 """
 
-import asyncio
 import sys
 import tempfile
 import json
@@ -119,9 +118,10 @@ async def test_minimax_client_ok() -> None:
         captured["body"] = json.loads(request.content)
         return httpx.Response(200, json=_ok_response(b"ID3fake_mp3", chars=7))
 
-    factory = lambda **kw: httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), timeout=kw.get("timeout", 5)
-    )
+    def factory(**kw):
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), timeout=kw.get("timeout", 5)
+        )
     c = MinimaxTTSClient(
         "https://api.minimax.cn", "sk-test-key", model="speech-2.8-hd",
         voice_id="lty01", speed=1.2, http_client_factory=factory,
@@ -152,9 +152,10 @@ async def test_minimax_client_business_error_and_http_error() -> None:
             return httpx.Response(401, text="unauthorized")
         return httpx.Response(200, json=_ok_response(b"x"))
 
-    factory = lambda **kw: httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), timeout=kw.get("timeout", 5)
-    )
+    def factory(**kw):
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), timeout=kw.get("timeout", 5)
+        )
     c = MinimaxTTSClient(
         "https://api.minimax.cn", "sk-k", voice_id="v1", http_client_factory=factory,
     )
@@ -176,9 +177,10 @@ async def test_minimax_client_voice_id_override() -> None:
         captured["body"] = json.loads(request.content)
         return httpx.Response(200, json=_ok_response(b"x"))
 
-    factory = lambda **kw: httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), timeout=kw.get("timeout", 5)
-    )
+    def factory(**kw):
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), timeout=kw.get("timeout", 5)
+        )
     c = MinimaxTTSClient(
         "https://api.minimax.cn", "sk-k", voice_id="global_voice",
         http_client_factory=factory,
@@ -567,9 +569,10 @@ async def test_http_client_ok() -> None:
         captured["body"] = json.loads(request.content)
         return httpx.Response(200, content=b"RIFFxxxxwavdata")
 
-    factory = lambda **kw: httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), timeout=kw.get("timeout", 5)
-    )
+    def factory(**kw):
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), timeout=kw.get("timeout", 5)
+        )
     c = HttpTTSClient("http://127.0.0.1:9890", "tok-abc", timeout=30, http_client_factory=factory)
     audio, chars = await c.synthesize("你好", voice_id="ignored")
     assert audio == b"RIFFxxxxwavdata"
@@ -595,9 +598,10 @@ async def test_http_client_errors() -> None:
             return httpx.Response(200, content=b"")
         return httpx.Response(200, content=b"RIFFok")
 
-    factory = lambda **kw: httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), timeout=kw.get("timeout", 5)
-    )
+    def factory(**kw):
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), timeout=kw.get("timeout", 5)
+        )
     c = HttpTTSClient("http://127.0.0.1:9890", "tok", http_client_factory=factory)
     for text in ("错误文本", "json错误体", "空响应"):
         audio, chars = await c.synthesize(text)
@@ -1059,7 +1063,7 @@ async def test_streaming_all_segments_dropped_skips_tagged_tts() -> None:
     out = await handler._stream_llm_reply(
         "bot_001", _event_with_text("（咬天钿）"), [], {})
 
-    assert out != ""  # 文本仍是英文漂移内容, 只是没发出去
+    assert out == ""  # 全部丢弃时没有可持久化的正文, 不能把未展示内容写入记忆。
     assert _displayed(handler) == ""
     assert tts.jobs == []
 
