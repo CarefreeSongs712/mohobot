@@ -589,6 +589,8 @@ self._daily_task = self._task_supervisor.create_task(
 
 实现位置：`BotManager.bot_ids_for_qqs()`（QQ→bot_id，只认已绑定且在线的）、`extract_at_targets()`（CQ/数组两种格式解析）、`MessageHandler._mention_restricts_command()`。
 
+**CQ 与数组消息**：框架路由、引用 ID、命令/封禁正文、ping、最近图片读取共用 `utils/cq_code.py` 的段视图。CQ 先识别控制段再单层解码实体；数组字段不重复解码，转义的 CQ 字样保持普通文本。引用 ID 支持 OneBot 负数，群引用触发仍只认当前 bot 在当前群登记过的发送 ID；不通过 `get_msg` 推测门控归属。图片归一化/私聊限流只修改请求内事件与段副本，不覆盖调用方事件或原始 history。插件自己的私有解析器仍须自行兼容两种协议表示。
+
 **`/help` 与 `/status` 卡片**：`/help` 由 `command_handler._build_help_sections` 按固定分类聚会，`_build_help_pages` 处理权限折叠与每页 30 条拆分；渲染在 `mohobot/utils/image_card.py`，按字体实际宽度换行/截断，不在命令或括号中间硬切。`/status` 是目录插件 `plugins/status/`，数据采集在 `main.py`，排版在 `mohobot/utils/status_card.py`。两者共用 `mohobot/utils/contact_info.py` 解析联系方式；`/help` 通过 `plugin_system.get_plugin_config("status")` 读取同一份配置，插件未加载时回退默认值。`status.admin_qqs` 只用于卡片展示「联系管理员」，命令权限始终由全局 `admins` 决定；`community_group`/`help_url` 由两卡共用。`/status` 内存条用 `free/buffers/cached` 做版本无关分解（应用 + 缓存 + 空闲 == 总量），`available` 单列展示，不参与堆叠加法。修改卡片布局时优先调渲染模块并补 `tests/test_status_help_redesign.py` 的边界断言。
 
 ### 6.4 注入 API
@@ -848,6 +850,9 @@ registry.register(LLMTool(
 - 缓存命中：优先 OpenAI `prompt_tokens_details.cached_tokens`，否则 DeepSeek `prompt_cache_hit_tokens`。
 - **没有金额成本模型**，只有 token / 字符计数。
 - 聚合接口：`get_session_usage_stats`（按会话）、`get_user_usage_stats`（按用户）、`get_module_usage_stats`（按 bot×module）、`get_usage_stats`（全局）。区间语法 `today|7d|30d|Nd|Nh`（`\d{1,4}[dh]`）。JSONL 读取按文件 offset 增量解析新增行；文件截断时重置并重读。聚合结果短缓存 15 秒。
+- `UsageRecorder.health_snapshot()` 提供本进程成功/失败/连续失败次数、最近成功/失败 Unix 时间及异常类型；`idle` 表示尚无完成的记录尝试，`degraded` 表示最近记录失败，下一次成功转为 `ok` 并保留累计失败。`usage=None` 且无字符用量不计数；取消向上传播。故障仍不阻断聊天与上下文/SQL/情感回写。
+- 首次故障立即 WARNING，同一故障期每 30 秒至多再告警一次；恢复时 INFO 一次。健康与告警不包含原始异常字符串、请求正文或完整 usage payload。
+- 装配入口把 LLM/TTS 共用的记录器注入面板；已认证的 `/api/health`、`/api/dashboard`、三个 `/api/usage/*` 视图增加 `usage_health`，在返回聚合结果后即时读取，不进入 15 秒统计缓存。未注入时 `status=not_configured`；健康接口原有顶层 `status/time` 保持兼容。总览与用量页展示故障、累计失败和恢复提示；故障期统计可能缺失，计数只覆盖本进程，不能解释为零消耗。
 
 ### 7.5 总结压缩接口
 

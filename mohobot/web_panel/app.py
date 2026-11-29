@@ -221,7 +221,9 @@ class WebPanel:
         news_service=None,
         history_barrier=None,
         plugin_market=None,
+        usage_recorder=None,
     ):
+        self._usage_recorder = usage_recorder
         self._persona_ab = persona_ab_service
         self._news_service = news_service
         self._history_barrier = history_barrier
@@ -293,6 +295,11 @@ class WebPanel:
 
         # Forward loguru messages to SSE subscribers (best-effort)
         self._install_log_sink()
+
+    def _get_usage_health(self) -> dict[str, Any]:
+        if self._usage_recorder is None:
+            return {"status": "not_configured", "scope": "process"}
+        return self._usage_recorder.health_snapshot()
 
     async def _sync_runtime_config(self, config) -> None:
         if self._config_update_callback is not None:
@@ -453,6 +460,7 @@ class WebPanel:
                 "framework": framework,
                 "bots": bots,
                 "llm_usage": usage,
+                "usage_health": self._get_usage_health(),
             }
 
         @app.get("/api/usage/sessions")
@@ -461,13 +469,13 @@ class WebPanel:
             await _require_auth(request)
             if not _valid_usage_range(range):
                 range = "today"
-            if self._llm_service is None:
-                return {"range": range, "totals": {}, "sessions": []}
-            try:
-                return await self._llm_service.get_session_usage_stats(range)
-            except Exception as e:
-                logger.error(f"Failed to get session usage: {e}")
-                return {"range": range, "totals": {}, "sessions": []}
+            result = {"range": range, "totals": {}, "sessions": []}
+            if self._llm_service is not None:
+                try:
+                    result = await self._llm_service.get_session_usage_stats(range)
+                except Exception as e:
+                    logger.error(f"Failed to get session usage: {e}")
+            return {**result, "usage_health": self._get_usage_health()}
 
         @app.get("/api/usage/users")
         async def usage_users(request: Request, range: str = "today"):
@@ -475,13 +483,13 @@ class WebPanel:
             await _require_auth(request)
             if not _valid_usage_range(range):
                 range = "today"
-            if self._llm_service is None:
-                return {"range": range, "totals": {}, "users": []}
-            try:
-                return await self._llm_service.get_user_usage_stats(range)
-            except Exception as e:
-                logger.error(f"Failed to get user usage: {e}")
-                return {"range": range, "totals": {}, "users": []}
+            result = {"range": range, "totals": {}, "users": []}
+            if self._llm_service is not None:
+                try:
+                    result = await self._llm_service.get_user_usage_stats(range)
+                except Exception as e:
+                    logger.error(f"Failed to get user usage: {e}")
+            return {**result, "usage_health": self._get_usage_health()}
 
         @app.get("/api/usage/modules")
         async def usage_modules(request: Request, range: str = "today"):
@@ -489,13 +497,13 @@ class WebPanel:
             await _require_auth(request)
             if not _valid_usage_range(range):
                 range = "today"
-            if self._llm_service is None:
-                return {"range": range, "totals": {}, "bots": []}
-            try:
-                return await self._llm_service.get_module_usage_stats(range)
-            except Exception as e:
-                logger.error(f"Failed to get module usage: {e}")
-                return {"range": range, "totals": {}, "bots": []}
+            result = {"range": range, "totals": {}, "bots": []}
+            if self._llm_service is not None:
+                try:
+                    result = await self._llm_service.get_module_usage_stats(range)
+                except Exception as e:
+                    logger.error(f"Failed to get module usage: {e}")
+            return {**result, "usage_health": self._get_usage_health()}
 
         # ── 2. Configuration (配置文件) ───────────────────────
 
@@ -2409,7 +2417,8 @@ class WebPanel:
         async def health(request: Request):
             await _require_auth(request)
             from mohobot.utils.time_utils import now_utc8
-            return {"status": "ok", "time": now_utc8().isoformat()}
+            return {"status": "ok", "time": now_utc8().isoformat(),
+                    "usage_health": self._get_usage_health()}
 
     # ── 数据管理辅助 ──────────────────────────────────────────
 

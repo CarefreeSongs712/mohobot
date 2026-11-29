@@ -22,12 +22,20 @@ _CQ_ESCAPE_TO_CHAR = {
 
 _CQ_CHAR_TO_ESCAPE = {v: k for k, v in _CQ_ESCAPE_TO_CHAR.items()}
 
+# 单层解码: 一次扫描完成所有实体替换。分步 str.replace 会二次解码
+# (先把 &amp; 还原成 &, 再让 & 参与 &#91; 的匹配), 把用户原文 "&#91;CQ:..."
+# 误解成控制段。CQ 规范只要求解码一层。
+_CQ_ENTITY_RE = re.compile(r"&(amp|#44|#91|#93);")
+_CQ_ENTITY_CHAR = {"amp": "&", "#44": ",", "#91": "[", "#93": "]"}
+
 
 def _unescape(text: str) -> str:
-    """Unescape CQ-encoded text."""
-    for escaped, char in _CQ_ESCAPE_TO_CHAR.items():
-        text = text.replace(escaped, char)
-    return text
+    """Unescape CQ-encoded text exactly one level."""
+
+    def _replace(match: re.Match[str]) -> str:
+        return _CQ_ENTITY_CHAR[match.group(1)]
+
+    return _CQ_ENTITY_RE.sub(_replace, text)
 
 
 def _escape(text: str) -> str:
@@ -105,18 +113,50 @@ def build_cq_code(segments: list[dict[str, Any]]) -> str:
     return "".join(parts)
 
 
-def extract_plain_text(message: str | list[dict[str, Any]]) -> str:
-    """Extract plain text from a message (string or array format)."""
-    if isinstance(message, str):
-        segments = parse_cq_code(message)
-    else:
-        segments = message
+def message_segments(message: Any) -> list[dict[str, Any]]:
+    """Return a detached segment view without decoding array values again.
 
-    text_parts: list[str] = []
-    for seg in segments:
-        if seg.get("type") == "text":
-            text_parts.append(seg.get("data", {}).get("text", ""))
-    return "".join(text_parts).strip()
+    Parse control codes before unescaping text, so escaped CQ-looking text never
+    becomes a control segment. Skip malformed array entries; preserve unknown
+    valid segment types and extension fields. Copy data before callers normalize
+    images so the received event and its raw archive keep their original values.
+    """
+    if isinstance(message, str):
+        return parse_cq_code(message)
+    if not isinstance(message, list):
+        return []
+    segments = []
+    for seg in message:
+        if not isinstance(seg, dict) or not isinstance(seg.get("type"), str) or not seg["type"]:
+            continue
+        data = seg.get("data", {})
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            continue
+        segments.append({**seg, "data": dict(data)})
+    return segments
+
+
+def extract_reply_id(message: Any) -> str:
+    """Return the first valid signed integer reply id, or an empty string."""
+    for seg in message_segments(message):
+        if seg["type"] == "reply":
+            value = seg["data"].get("id")
+            if not isinstance(value, (str, int)) or isinstance(value, bool):
+                continue
+            rid = str(value).strip()
+            if re.fullmatch(r"-?[0-9]+", rid):
+                return rid
+    return ""
+
+
+def extract_plain_text(message: str | list[dict[str, Any]]) -> str:
+    """Extract plain text from either representation, ignoring malformed data."""
+    return "".join(
+        text for seg in message_segments(message)
+        if seg["type"] == "text" and isinstance(text := seg["data"].get("text"), str)
+    ).strip()
 
 
 def has_meaningful_text(text: str) -> bool:
@@ -155,22 +195,12 @@ def extract_at_targets(message: str | list[dict[str, Any]]) -> list[str]:
     纯字符串消息会先按 CQ 码解析; `at` 段的 ``data.qq`` 为 "all" 时跳过
     (@全体不是对某个 bot 的点名)。无法解析的段忽略, 不抛异常。
     """
-    if isinstance(message, str):
-        try:
-            segments = parse_cq_code(message)
-        except Exception:  # noqa: BLE001 - 畸形 CQ 码不应中断主链
-            return []
-    elif isinstance(message, list):
-        segments = message
-    else:
-        return []
-
     targets: list[str] = []
-    for seg in segments:
-        if not isinstance(seg, dict) or seg.get("type") != "at":
+    for seg in message_segments(message):
+        if seg["type"] != "at":
             continue
-        qq = str((seg.get("data") or {}).get("qq") or "").strip()
-        if not qq or qq == "all" or qq in targets:
+        qq = str(seg["data"].get("qq") or "").strip()
+        if not re.fullmatch(r"[0-9]+", qq) or qq in targets:
             continue
         targets.append(qq)
     return targets
@@ -186,10 +216,7 @@ def extract_image_urls(message: str | list[dict[str, Any]]) -> list[str]:
     """
     import base64 as _base64
 
-    if isinstance(message, str):
-        segments = parse_cq_code(message)
-    else:
-        segments = message
+    segments = message_segments(message)
 
     urls: list[str] = []
     for seg in segments:
@@ -226,12 +253,7 @@ def empty_message_placeholder(chat_type: str, message: str | list[dict[str, Any]
     chat_type: "group" / "private"。message 为原始消息段(或字符串)。
     有非文本段时(表情/语音/视频等)按类型说明, 否则视为纯 @ 或真空消息。
     """
-    if isinstance(message, str):
-        segments = parse_cq_code(message) if message else []
-    elif isinstance(message, list):
-        segments = message
-    else:
-        segments = []
+    segments = message_segments(message)
     non_text = [
         seg.get("type") for seg in segments
         if isinstance(seg, dict)
