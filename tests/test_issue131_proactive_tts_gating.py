@@ -27,6 +27,9 @@ from proactive_chat_core.engine import ProactiveEngine, session_key  # noqa: E40
 class _Llm:
     _chat_client = object()
 
+    def is_chat_available(self, bot_config=None):
+        return True
+
     def __init__(self, reply="在忙什么呢？", on_chat=None):
         self.reply = reply
         self.on_chat = on_chat

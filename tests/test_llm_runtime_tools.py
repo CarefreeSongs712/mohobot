@@ -508,6 +508,27 @@ async def test_close_covers_all_generations_and_deduplicates_shared_roles_once()
         assert svc._retired_clients == [] and _roles(svc) == [None, None, None]
 
 
+async def test_chat_readiness_tracks_provider_configuration_and_close():
+    config = _config()
+    config.llm.chat_api_key = ""
+    config.llm.providers = [
+        {"id": "chat-a", "base_url": "https://provider.invalid/v1", "api_key": "test-a"},
+    ]
+    config.llm.chat_provider = "chat-a"
+    with _runtime(config) as (svc, _, _, _):
+        assert svc._chat_client is None
+        assert svc.is_chat_available()
+        bot = SimpleNamespace(chat_provider_override="missing")
+        assert svc.is_chat_available(bot)
+        config.llm.chat_provider = ""
+        await svc.sync_config(config)
+        assert not svc.is_chat_available()
+        bot.chat_provider_override = "chat-a"
+        assert svc.is_chat_available(bot)
+        await svc.close()
+        assert not svc.is_chat_available(bot)
+
+
 async def test_close_handles_incomplete_new_stubs():
     empty = LLMService.__new__(LLMService)
     await empty.close()

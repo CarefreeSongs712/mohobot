@@ -342,9 +342,10 @@ class ProactiveEngine:
                     await self._mutate_state(_set_next_trigger(key, now + _OFFLINE_POSTPONE_SECONDS))
                 return
 
+            bot_config = deepcopy(getattr(instance, "config", None))
             llm = self._ref("llm_service")
-            # LLMService._available 即 _chat_client is not None; 这里直接判客户端
-            if llm is None or getattr(llm, "_chat_client", None) is None:
+            # 与普通聊天共用 provider / bot override / 旧配置的解析顺序。
+            if llm is None or not llm.is_chat_available(bot_config):
                 if now - entry["next_trigger_time"] > _OFFLINE_POSTPONE_SECONDS:
                     logger.warning(f"[主动消息] {key} LLM 未就绪, 顺延 {_OFFLINE_POSTPONE_SECONDS}s")
                     await self._mutate_state(_set_next_trigger(key, now + _OFFLINE_POSTPONE_SECONDS))
@@ -386,7 +387,6 @@ class ProactiveEngine:
             event, prompt = self._build_synthetic_event(
                 instance, user_id, entry, unanswered_count,
             )
-            bot_config = deepcopy(getattr(instance, "config", None))
             persona = persona_service.resolve(bot_config, session.get("persona_id", ""))
             try:
                 reply, _tool_results = await llm.chat(

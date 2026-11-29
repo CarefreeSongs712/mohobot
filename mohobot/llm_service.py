@@ -436,6 +436,10 @@ class LLMService:
                 model = default_model
         return client, model, provider_id
 
+    def is_chat_available(self, bot_config=None) -> bool:
+        """Check chat readiness using the same per-bot target resolver as chat()."""
+        return bool(self._available and self._resolve_chat_target(bot_config)[0] is not None)
+
     def _resolve_vision_target(self, bot_config=None) -> tuple[Any, str, str]:
         client, provider_id = self._resolve_role("vision", bot_config)
         llm = getattr(getattr(self, "_cfg", None), "llm", None)
