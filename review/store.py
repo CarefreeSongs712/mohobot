@@ -147,47 +147,82 @@ class ReviewStore:
         单次查询取本会话既有结论 + executemany 批量写入(原先逐条 SELECT/INSERT),
         写完增量补丁状态缓存(避免下次读取全量重建 0.9s)。
         """
-        now = time.time()
-        changed = 0
-        updates: list[tuple[str, str, str, float]] = []
         with self._lock:
-            cur = self._conn.cursor()
-            existing = {
-                r["fingerprint"]: r["status"]
-                for r in cur.execute(
-                    "SELECT fingerprint, status FROM reviewed_entries WHERE session_key=?",
-                    (session_key,),
-                ).fetchall()
-            }
-            row_values: list[tuple] = []
-            log_values: list[tuple] = []
-            for fp in fingerprints:
-                prev = existing.get(fp)
-                action = "judge"
-                if prev is not None:
-                    if prev == status:
-                        continue  # 同结论重复提交 → 无操作
-                    action = "rejudge"
-                row_values.append((session_key, fp, status, reviewer, now))
-                log_values.append((now, reviewer, action, session_key, fp, status))
-                updates.append((fp, status, reviewer, now))
-                changed += 1
-            if row_values:
-                cur.executemany(
-                    "INSERT INTO reviewed_entries (session_key, fingerprint, status, reviewer, reviewed_at) "
-                    "VALUES (?,?,?,?,?) "
-                    "ON CONFLICT(session_key, fingerprint) DO UPDATE SET "
-                    "status=excluded.status, reviewer=excluded.reviewer, reviewed_at=excluded.reviewed_at",
-                    row_values,
+            with self._conn:
+                cur = self._conn.cursor()
+                cur.execute("BEGIN IMMEDIATE")
+                updates = self._judge_locked(
+                    cur, session_key, fingerprints, status, reviewer, time.time(),
                 )
-                cur.executemany(
-                    "INSERT INTO review_log (time, reviewer, action, session_key, fingerprint, detail) "
-                    "VALUES (?,?,?,?,?,?)",
-                    log_values,
-                )
-                self._conn.commit()
+            # 连接上下文已提交; 任何写入/提交异常都会回滚, 不发布缓存补丁。
             self._patch_statuses_locked(session_key, updates)
-        return changed
+        return len(updates)
+
+    def _judge_locked(
+        self, cur: sqlite3.Cursor, session_key: str, fingerprints: list[str],
+        status: str, reviewer: str, now: float,
+    ) -> list[tuple[str, str, str, float]]:
+        """在调用方持有的锁与事务内写结论和日志; 不提交、不更新缓存。"""
+        existing = {
+            r["fingerprint"]: r["status"]
+            for r in cur.execute(
+                "SELECT fingerprint, status FROM reviewed_entries WHERE session_key=?",
+                (session_key,),
+            ).fetchall()
+        }
+        row_values: list[tuple] = []
+        log_values: list[tuple] = []
+        updates: list[tuple[str, str, str, float]] = []
+        for fp in fingerprints:
+            prev = existing.get(fp)
+            action = "judge"
+            if prev is not None:
+                if prev == status:
+                    continue  # 同结论重复提交 → 无操作
+                action = "rejudge"
+            row_values.append((session_key, fp, status, reviewer, now))
+            log_values.append((now, reviewer, action, session_key, fp, status))
+            updates.append((fp, status, reviewer, now))
+        if row_values:
+            cur.executemany(
+                "INSERT INTO reviewed_entries (session_key, fingerprint, status, reviewer, reviewed_at) "
+                "VALUES (?,?,?,?,?) "
+                "ON CONFLICT(session_key, fingerprint) DO UPDATE SET "
+                "status=excluded.status, reviewer=excluded.reviewer, reviewed_at=excluded.reviewed_at",
+                row_values,
+            )
+            cur.executemany(
+                "INSERT INTO review_log (time, reviewer, action, session_key, fingerprint, detail) "
+                "VALUES (?,?,?,?,?,?)",
+                log_values,
+            )
+        return updates
+
+    def judge_abnormal(
+        self, session_key: str, entries: list[dict[str, Any]], tags: list[str],
+        note: str, reviewer: str,
+    ) -> int:
+        """一次提交的异常判定、证据与日志全部成功或全部回滚。
+
+        保留重复标记时追加证据的既有语义; 返回本次标记条数。
+        """
+        now = time.time()
+        with self._lock:
+            with self._conn:
+                cur = self._conn.cursor()
+                cur.execute("BEGIN IMMEDIATE")
+                updates = self._judge_locked(
+                    cur, session_key, [e["fingerprint"] for e in entries],
+                    "abnormal", reviewer, now,
+                )
+                for entry in entries:
+                    self._add_abnormal_locked(
+                        cur, session_key, entry["fingerprint"], entry["role"],
+                        entry["speaker"] or entry["role"], entry["content"],
+                        entry["message_id"], tags, note, reviewer, now,
+                    )
+            self._patch_statuses_locked(session_key, updates)
+        return len(entries)
 
     def _patch_statuses_locked(
         self, session_key: str, updates: list[tuple[str, str, str, float]],
@@ -309,18 +344,26 @@ class ReviewStore:
     ) -> int:
         now = time.time()
         with self._lock:
-            cur = self._conn.cursor()
-            cur.execute(
-                "INSERT INTO abnormal_records "
-                "(session_key, fingerprint, role, speaker, content, message_id, tags, note, reviewer, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (session_key, fingerprint, role, speaker, content, message_id,
-                 json.dumps(tags, ensure_ascii=False), note, reviewer, now, now),
-            )
-            rid = int(cur.lastrowid or 0)
-            # 判定留痕由 judge() 负责, 这里只写异常记录
-            self._conn.commit()
+            with self._conn:
+                rid = self._add_abnormal_locked(
+                    self._conn.cursor(), session_key, fingerprint, role, speaker,
+                    content, message_id, tags, note, reviewer, now,
+                )
         return rid
+
+    def _add_abnormal_locked(
+        self, cur: sqlite3.Cursor, session_key: str, fingerprint: str,
+        role: str, speaker: str, content: str, message_id: str, tags: list[str],
+        note: str, reviewer: str, now: float,
+    ) -> int:
+        cur.execute(
+            "INSERT INTO abnormal_records "
+            "(session_key, fingerprint, role, speaker, content, message_id, tags, note, reviewer, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (session_key, fingerprint, role, speaker, content, message_id,
+             json.dumps(tags, ensure_ascii=False), note, reviewer, now, now),
+        )
+        return int(cur.lastrowid or 0)
 
     def list_abnormal(self, bot: str = "", tag: str = "") -> list[dict[str, Any]]:
         """异常记录列表(可选按 bot 前缀/标签过滤; 标签在应用层过滤)。"""

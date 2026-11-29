@@ -347,15 +347,9 @@ def create_app(cfg: ReviewConfig, data: _loader.MohobotData, store: ReviewStore,
                 data.entries_by_fingerprints, sk, statuses, abnormal_map, fps,
             )
             by_fp = {e["fingerprint"]: e for e in entries}
-            # 判定批量一次写入(避免逐条 judge 各自扫一遍本会话结论)
+            # 判定、异常证据及日志属于同一次提交, 任何一条失败均回滚。
             marked = [fp for fp in fps if fp in by_fp]
-            store.judge(sk, marked, "abnormal", user)
-            for fp in marked:
-                e = by_fp[fp]
-                store.add_abnormal(
-                    sk, fp, e["role"], e["speaker"] or e["role"],
-                    e["content"], e["message_id"], tags, note, user,
-                )
+            store.judge_abnormal(sk, [by_fp[fp] for fp in marked], tags, note, user)
             logger.info(f"[review] {user}: {sk} 异常 {len(marked)} 条 (tags={tags})")
             statuses_after = await asyncio.to_thread(_session_statuses, sk)
             remaining = await asyncio.to_thread(
