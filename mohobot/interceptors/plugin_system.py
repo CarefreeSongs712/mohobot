@@ -344,7 +344,10 @@ class PluginSystem(Interceptor):
         imports = PluginImports(module_name, entry_dir)
         meta["_imports"] = imports
         module = None
-        tool_stage = registry.new_plugin_stage(plugin_name, self._state_file)
+        tool_stage = registry.new_plugin_stage(
+            plugin_name, self._state_file,
+            admission_closed=lambda: self._admission_closed,
+        )
         meta["_llm_tool_stage"] = tool_stage
         tool_stage.tools.update(registry.take_unowned_plugin_tools(plugin_name))
         try:
@@ -597,10 +600,8 @@ class PluginSystem(Interceptor):
                     "Plugin {} shutdown did not finish: {}",
                     meta.get("name", "?"), exc,
                 )
-                # 保留归属与 hook 任务供重试, 但释放模块名, 避免后续加载被旧模块阻塞。
-                imports = meta.pop("_imports", None)
-                if imports is not None:
-                    imports.detach()
+                # The old instance still owns its modules and resources. Keep
+                # them attached so retry can finish retirement before replacement.
                 continue
             self._unload_plugin(meta)
             meta.pop("_rollback", None)
@@ -618,10 +619,12 @@ class PluginSystem(Interceptor):
             )
         if self._task_supervisor is not None:
             await self._task_supervisor.cancel_owner_prefix("plugin:")
-        # Candidates whose startup failed keep their imported modules for retry;
-        # shutdown must still detach them or the next load sees phantom modules.
-        for meta in tuple(self._plugins):
-            self._unload_plugin(meta)
+        if failed_shutdowns:
+            raise RuntimeError(
+                "Plugin shutdown incomplete for: "
+                + ", ".join(sorted(failed_shutdowns))
+                + "; retry shutdown before loading replacements"
+            )
 
     @staticmethod
     def _owner_key(meta: dict[str, Any]) -> str:
@@ -841,7 +844,10 @@ class PluginSystem(Interceptor):
 
         stage = meta.get("_llm_tool_stage")
         if stage is None:
-            stage = registry.new_plugin_stage(str(meta.get("name", "")), self._state_file)
+            stage = registry.new_plugin_stage(
+                str(meta.get("name", "")), self._state_file,
+                admission_closed=lambda: self._admission_closed,
+            )
             import_tools = meta.get("_llm_tool_import_tools")
             if isinstance(import_tools, dict):
                 stage.tools.update(import_tools)
@@ -930,7 +936,11 @@ class PluginSystem(Interceptor):
 
     def close_admission(self) -> None:
         """Retire this plugin system before the application drains it."""
+        from mohobot.services.llm_tools import registry
+
         self._admission_closed = True
+        for meta in self._plugins:
+            registry.block_owner(str(meta.get("name", "")))
 
     def _require_admission(self) -> None:
         if self._admission_closed:
@@ -1691,7 +1701,13 @@ class PluginSystem(Interceptor):
             if meta.get("loaded"):
                 can_restore = self._can_dispatch(meta)
                 old_tools = registry.snapshot_owner_tools(name)
-                await self._pause_dispatches((meta,))
+                owner_states = await registry.deactivate_owners([name])
+                try:
+                    await self._pause_dispatches((meta,))
+                except BaseException:
+                    registry.restore_owner_activity(owner_states)
+                    raise
+                # Once retirement starts, neither tools nor events may reopen.
                 await self._retire_plugin(meta)
                 if can_restore:
                     old_instance = meta.get("instance")

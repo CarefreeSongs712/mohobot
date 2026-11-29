@@ -254,6 +254,8 @@ interceptors = [ban_filter, plugin_system, command_handler, keyword_filter]
 
 **优雅关闭**：`shutdown()` 顺序为 WebPanel → 插件 `on_shutdown` + 取消 owner `plugins` → 取消 `context-sweep` → 情感 flush → TTS stop → WS stop → LLM close → ImageCache close → MessageHandler.close()（刷文件 writer）→ UsageRecorder close → supervisor shutdown。
 
+应用进入关闭时先同步退休当前插件代，封闭事件、配置变更和工具准入；工具排空超时、调用方取消或在途激活/回滚都不能重新开放该代。旧实例与任务仍保留供重试，成功退休后重新装配的新代可正常启用。普通热重载在退休前排空失败时仍恢复旧代准入。
+
 > **关键约束（`main.py:551-557` 有注释警告）**：`startup()` 和 `run_forever()` 必须共享**同一个 event loop**。曾用两次 `asyncio.run()` 导致服务器全部死亡。
 
 **重启**：`WebPanel` 的 `POST /api/settings/restart` → 1 秒后调 `MohobotApplication.restart()` → **进程内** `shutdown()` + `startup()`。所以 `shutdown` 必须真的释放端口（面板先 `stop()` 再 await 其任务，超时则取消，否则重启会 `Address already in use`）。
