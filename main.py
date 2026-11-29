@@ -486,6 +486,7 @@ class MohobotApplication:
                 bot_manager=self._bot_manager,
                 context_manager=self._context_manager,
                 llm_service=self._llm_service,
+                usage_recorder=self._usage_recorder,
                 plugin_system=self._plugin_system,
                 plugin_market=self._plugin_market,
                 ban_store=self._ban_store,

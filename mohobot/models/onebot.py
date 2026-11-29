@@ -188,15 +188,9 @@ class GroupMessageEvent(MessageEvent):
             if not self_id.isdigit():
                 return False
             self_id = int(self_id)
-        if isinstance(self.message, list):
-            for seg in self.message:
-                if not isinstance(seg, dict):
-                    continue
-                if seg.get("type") == "at":
-                    # Only a direct @mention of the bot itself counts
-                    if seg.get("data", {}).get("qq") == str(self_id):
-                        return True
-        return False
+        from mohobot.utils.cq_code import extract_at_targets
+
+        return str(self_id) in extract_at_targets(self.message)
 
 
 # ── Notice Event ──────────────────────────────────────────────

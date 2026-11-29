@@ -77,6 +77,9 @@ body {
 .card .card-title { font-size: 13px; color: var(--text-dim); margin-bottom: 12px; text-transform: uppercase; letter-spacing: .5px; }
 .stat-value { font-size: 26px; font-weight: 700; }
 .stat-label { color: var(--text-dim); font-size: 12px; margin-top: 4px; }
+.usage-health { padding: 10px 12px; margin: 0 0 12px; border: 1px solid var(--border); border-radius: 6px; color: var(--text-dim); font-size: 13px; }
+.usage-health[data-state="degraded"] { border-color: var(--red); color: var(--red); }
+.usage-health[data-state="recovered"] { border-color: var(--yellow); color: var(--yellow); }
 .stat-bar { height: 6px; background: var(--bg-input); border-radius: 3px; margin-top: 10px; overflow: hidden; }
 .stat-bar .fill { height: 100%; background: var(--accent); border-radius: 3px; transition: width .4s; }
 .stat-bar .fill.warn { background: var(--yellow); }
@@ -265,6 +268,7 @@ tbody tr:hover { background: rgba(255,255,255,.02); }
       </div>
       <div class="card">
         <div class="card-title">🧠 LLM Token 消耗</div>
+        <div id="dash-usage-health" class="usage-health" role="status" aria-live="polite">正在获取用量记录状态…</div>
         <div id="dash-llm"></div>
       </div>
     </div>
@@ -317,6 +321,7 @@ tbody tr:hover { background: rgba(255,255,255,.02); }
   <div class="page" id="page-usage">
     <h2>📈 用量统计</h2>
     <div class="subtitle">LLM Token 消耗 — 按会话 / 按发起用户 / 按用途三种视角（点击表头切换排序，点击行展开明细）</div>
+    <div id="usage-health" class="usage-health" role="status" aria-live="polite">正在获取用量记录状态…</div>
     <div style="margin-bottom:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <button class="btn small" id="usage-mode-session" onclick="usageSetMode('session')">按会话</button>
       <button class="btn small secondary" id="usage-mode-user" onclick="usageSetMode('user')">按用户</button>
@@ -1105,6 +1110,29 @@ async function knowledgeTestSearch() {
 }
 
 // ═══════════════ 1. Dashboard ═══════════════
+function renderUsageHealth(id, health) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const scope = '健康计数仅覆盖本进程。';
+  const failures = Number(health?.failure_count) || 0;
+  el.dataset.state = health?.status || 'unknown';
+  if (health?.status === 'degraded') {
+    const last = health.last_failure_at ? new Date(health.last_failure_at * 1000).toLocaleString() : '未知';
+    el.textContent = `用量记录异常：连续失败 ${Number(health.consecutive_failures) || 0} 次，累计 ${failures} 次；最近失败 ${last}（${health.last_error_type || '未知类型'}）。统计可能缺失，不代表零消耗。${scope}`;
+  } else if (health?.status === 'ok' && failures > 0) {
+    el.dataset.state = 'recovered';
+    el.textContent = `用量记录已恢复，本进程累计失败 ${failures} 次；故障期间统计可能缺失。${scope}`;
+  } else if (health?.status === 'ok') {
+    el.textContent = `用量记录正常，成功 ${Number(health.success_count) || 0} 次。${scope}`;
+  } else if (health?.status === 'idle') {
+    el.textContent = `本进程尚无用量写入记录，存储状态尚未验证；没有记录不代表零消耗。${scope}`;
+  } else if (health?.status === 'not_configured') {
+    el.textContent = '未接入用量记录器，无法确认统计是否完整。';
+  } else {
+    el.textContent = '用量记录状态不可用，统计完整性尚未确认。';
+  }
+}
+
 async function loadDashboard() {
   // 先渲染占位提示, 统计聚合较慢时用户有感知
   document.getElementById('dash-system').innerHTML = '<div class="card"><div class="card-title">⏳ 正在加载系统与框架统计…</div><div class="stat-label">首次加载需要扫描历史消息与用量记录</div></div>';
@@ -1112,6 +1140,7 @@ async function loadDashboard() {
   document.getElementById('dash-llm').innerHTML = '<div class="stat-label">⏳ 正在统计 LLM 用量…</div>';
   try {
     const d = await apiJSON('/api/dashboard');
+    renderUsageHealth('dash-usage-health', d.usage_health);
 
     // System stats
     const sys = d.system;
@@ -1185,7 +1214,10 @@ async function loadDashboard() {
       </div>
       <table><thead><tr><th>模型</th><th>调用</th><th>输入</th><th>输出</th><th>总 Token</th></tr></thead>
       <tbody>${perModel}</tbody></table>`;
-  } catch (e) { showToast('加载失败: ' + e.message, false); }
+  } catch (e) {
+    renderUsageHealth('dash-usage-health', null);
+    showToast('加载失败: ' + e.message, false);
+  }
 }
 
 // ═══════════════ 2. Usage statistics ═══════════════
@@ -1253,10 +1285,14 @@ async function loadUsageStats() {
     : usageMode === 'module' ? '/api/usage/modules' : '/api/usage/sessions';
   try {
     usageData = await apiJSON(ep + '?range=' + usageRange);
+    renderUsageHealth('usage-health', usageData.usage_health);
     if (usageMode === 'user') renderUsageUsers();
     else if (usageMode === 'module') renderUsageModules();
     else renderUsageSessions();
-  } catch (e) { showToast('加载失败: ' + e.message, false); }
+  } catch (e) {
+    renderUsageHealth('usage-health', null);
+    showToast('加载失败: ' + e.message, false);
+  }
 }
 
 // ── 模式一: 按会话 ─────────────────────────────────────────

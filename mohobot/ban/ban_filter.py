@@ -88,24 +88,17 @@ class BanInterceptor(Interceptor):
 
     @staticmethod
     def _extract_text(event: MessageEvent) -> str:
-        if isinstance(event.message, str):
-            return event.message.strip()
-        text = ""
-        for seg in event.message:
-            if isinstance(seg, dict) and seg.get("type") == "text":
-                text += seg.get("data", {}).get("text", "")
-        return text.strip()
+        from mohobot.utils.cq_code import extract_plain_text
+
+        return extract_plain_text(event.message)
 
     @staticmethod
     def _extract_at(event: MessageEvent) -> str | None:
         """取第一个 @ 的 QQ(@ 自己除外); 无则 None。"""
-        if isinstance(event.message, list):
-            for seg in event.message:
-                if isinstance(seg, dict) and seg.get("type") == "at":
-                    qq = str(seg.get("data", {}).get("qq", ""))
-                    if qq and qq != "all" and qq != str(event.self_id):
-                        return qq
-        return None
+        from mohobot.utils.cq_code import extract_at_targets
+
+        return next((qq for qq in extract_at_targets(event.message)
+                     if qq != str(event.self_id)), None)
 
     def _session_key(self, event: MessageEvent) -> str:
         if isinstance(event, GroupMessageEvent):

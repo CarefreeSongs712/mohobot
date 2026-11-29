@@ -35,7 +35,9 @@ from mohobot.file_store import JSONLWriter
 from mohobot.history_dedup import message_signature
 from mohobot.models.config import is_external_service_group
 from mohobot.utils.llm_diagnostic import LLMDiagnostic
-from mohobot.utils.cq_code import extract_at_targets, extract_plain_text
+from mohobot.utils.cq_code import (
+    extract_at_targets, extract_plain_text, extract_reply_id, message_segments,
+)
 
 
 class MessageHandler:
@@ -501,23 +503,14 @@ class MessageHandler:
         Uses the sent-message tracking on BotInstance: a reply only counts
         if its quoted message_id matches one the bot has sent in this group.
         """
-        if not isinstance(event.message, list):
-            return False
-
         instance = None
         if self._ws and self._ws._bot_manager:
             instance = self._ws._bot_manager.get(bot_id)
         if instance is None:
             return False
 
-        for seg in event.message:
-            if not isinstance(seg, dict):
-                continue
-            if seg.get("type") == "reply":
-                quoted_id = seg.get("data", {}).get("id")
-                if quoted_id and instance.is_my_message("group", event.group_id, quoted_id):
-                    return True
-        return False
+        reply_id = extract_reply_id(event.message)
+        return bool(reply_id and instance.is_my_message("group", event.group_id, reply_id))
 
     async def _check_image_rate_limit(self, bot_id: str, event: PrivateMessageEvent, raw: dict) -> bool:
         """Check if images should be stripped due to rapid-fire image sending.
@@ -583,6 +576,11 @@ class MessageHandler:
 
     async def _handle_message(self, bot_id: str, event: MessageEvent, raw: dict) -> None:
         """Process a message event through the pipeline."""
+        from copy import copy
+
+        # Only this request's copy may be changed by rate limits/image lookup.
+        # Keep the received event and raw archive representation untouched.
+        event = copy(event)
         text_preview = extract_plain_text(event.message)[:80]
         logger.info(
             f"Message from bot={bot_id}, user={event.user_id}, "
@@ -689,11 +687,9 @@ class MessageHandler:
         if not ban_command and isinstance(event, PrivateMessageEvent):
             if await self._check_image_rate_limit(bot_id, event, raw):
                 # Strip images from the message so LLM only sees text
-                if isinstance(event.message, list):
-                    event.message = [
-                        seg for seg in event.message
-                        if not (isinstance(seg, dict) and seg.get("type") == "image")
-                    ]
+                event.message = [
+                    seg for seg in message_segments(event.message) if seg["type"] != "image"
+                ]
 
         # ── 图片引用归一化: NapCat 群聊图片常只有 file 文件名/路径而无 url,
         # 通过 OneBot get_image API 换取 base64 → data URI(视觉描述/多模态可用)
@@ -864,14 +860,7 @@ class MessageHandler:
         - 无文本时只保留有意义的非文本段: 绝不把段列表的 repr(含归一化后的
           base64 data URI)存进上下文或送进 LLM。
         """
-        from mohobot.utils.cq_code import parse_cq_code
-
-        if isinstance(message, str):
-            segs = parse_cq_code(message) if message else []
-        elif isinstance(message, list):
-            segs = message
-        else:
-            segs = []
+        segs = message_segments(message)
 
         text = ""
         markers: list[str] = []
@@ -981,15 +970,7 @@ class MessageHandler:
 
     def _extract_reply_id(self, event: MessageEvent) -> str:
         """取消息里引用(reply)段的消息 id(无/非法返回 "")。"""
-        message = getattr(event, "message", None)
-        if not isinstance(message, list):
-            return ""
-        for seg in message:
-            if isinstance(seg, dict) and seg.get("type") == "reply":
-                rid = str((seg.get("data") or {}).get("id", "") or "").strip()
-                if rid.isdigit():
-                    return rid
-        return ""
+        return extract_reply_id(getattr(event, "message", None))
 
     def _group_message_fingerprint(self, event: MessageEvent) -> str:
         """跨账号稳定的群消息指纹(全局指令/合并回复去重, issue #127)。
@@ -1170,8 +1151,7 @@ class MessageHandler:
         换取 base64 并写入 data["url"], 下游统一走 data URI。
         失败时保持原样(调用方降级为 "[图片]")。
         """
-        if not isinstance(event.message, list):
-            return
+        event.message = message_segments(event.message)
         # 上限: 每条消息最多为前 N 张缺 url 的图片调 get_image(与视觉描述
         # "只取第一张照片"的口径对齐)。恶意/异常消息塞几十个图片段时,
         # 不至于把事件 task 占在串行 API 调用上(单次超时 8s)。
@@ -1225,14 +1205,7 @@ class MessageHandler:
     @staticmethod
     def _is_ping_text(event) -> bool:
         """去除首尾空白后完全匹配 ping(忽略大小写)。"""
-        text = ""
-        if isinstance(event.message, str):
-            text = event.message
-        elif isinstance(event.message, list):
-            for seg in event.message:
-                if isinstance(seg, dict) and seg.get("type") == "text":
-                    text += seg.get("data", {}).get("text", "")
-        return text.strip().lower() == "ping"
+        return extract_plain_text(event.message).lower() == "ping"
 
     # ── 群聊最近消息(内存缓冲, 回复时临时注入) ─────────────────
 
@@ -1262,8 +1235,8 @@ class MessageHandler:
             if image_urls:
                 entry["image"] = True
                 entry["image_ref"] = image_urls[0]
-            elif isinstance(event.message, list):
-                for seg in event.message:
+            else:
+                for seg in message_segments(event.message):
                     if isinstance(seg, dict) and seg.get("type") == "image":
                         file_ref = str((seg.get("data") or {}).get("file", "") or "")
                         if file_ref and not file_ref.startswith("base64://"):
