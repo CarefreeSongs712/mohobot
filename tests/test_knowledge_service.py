@@ -877,6 +877,38 @@ async def test_search_identity_mismatch_recovers_via_background_rebuild(tmp_path
         await svc.close()
 
 
+def test_identity_recovery_first_attempt_and_cooldown_at_low_monotonic():
+    """首次自愈不受系统 uptime 限制，零时刻触发后仍须遵守冷却。"""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import mohobot.knowledge.service as service_mod
+
+    svc = KnowledgeService(KnowledgeConfig(), embedding_provider=FakeEmbedding())
+    clock = [0.0]
+    scheduled = []
+    svc._schedule_model_reindex = lambda: scheduled.append(clock[0])
+    cooldown = service_mod._IDENTITY_REBUILD_COOLDOWN
+    # Replace only this module's time reference; do not freeze asyncio's clock.
+    with patch.object(service_mod, "time", SimpleNamespace(monotonic=lambda: clock[0])):
+        svc._schedule_identity_recovery()
+        assert scheduled == [0.0]
+        svc._schedule_identity_recovery()
+        assert scheduled == [0.0]
+        clock[0] = cooldown - 0.001
+        svc._schedule_identity_recovery()
+        assert scheduled == [0.0]
+        clock[0] = cooldown
+        svc._schedule_identity_recovery()
+        assert scheduled == [0.0, cooldown]
+        clock[0] = 2 * cooldown - 0.001
+        svc._schedule_identity_recovery()
+        assert scheduled == [0.0, cooldown]
+        clock[0] = 2 * cooldown
+        svc._schedule_identity_recovery()
+        assert scheduled == [0.0, cooldown, 2 * cooldown]
+
+
 async def test_background_reindex_retries_on_failure(tmp_path):
     """#158 N4: 后台重建失败会按退避重试, 不是一次失败就永久停住。"""
     import mohobot.knowledge.service as service_mod

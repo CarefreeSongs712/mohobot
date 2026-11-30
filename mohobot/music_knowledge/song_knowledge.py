@@ -34,12 +34,8 @@ class SongInfoService:
         self._init_song_database()
 
     def _init_song_database(self) -> None:
-        song_db_config = self.config.get("song_database") or {}
-        if not song_db_config:
-            song_db_config = {
-                "db_folder": "./data/song_knowledge",
-                "db_file": "knowledge_db.db",
-            }
+        from mohobot.music_knowledge.location import resolve_song_database
+        song_db_config = resolve_song_database(self.config)
         try:
             init_song_db(song_db_config)
         except Exception as e:

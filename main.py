@@ -59,6 +59,7 @@ class MohobotApplication:
         self._retiring_song_matcher: Any | None = None
         self._song_info_service: Any | None = None
         self._tts_service: Any | None = None
+        self._emotion_manager: Any | None = None
         self._knowledge_service: Any | None = None
         self._news_service: Any | None = None
         self._news_collector: Any | None = None
@@ -69,9 +70,14 @@ class MohobotApplication:
         self._task_supervisor = TaskSupervisor()
         self._running = False
         self._shutting_down = False
+        self._shutdown_retry_required = False
+        self._shutdown_completed: dict[str, Any] = {}
 
     async def startup(self) -> None:
         """Initialize all components and start servers."""
+        if self._shutdown_retry_required:
+            raise RuntimeError("previous shutdown is incomplete; retry shutdown before startup")
+        self._shutdown_completed.clear()
         if self._task_supervisor.stopping:
             self._task_supervisor = TaskSupervisor()
         logger.info(f"Mohobot v{__version__} starting up...")
@@ -117,9 +123,10 @@ class MohobotApplication:
         if drained and music_cfg.get("enabled", True):
             try:
                 from mohobot.music_knowledge import SongInfoMatcher, SongInfoService
-                song_db_cfg = music_cfg.get("song_database") or {}
-                db_folder = song_db_cfg.get("db_folder", "./data/song_knowledge")
-                db_file = song_db_cfg.get("db_file", "knowledge_db.db")
+                from mohobot.music_knowledge.location import resolve_song_database
+                song_db_cfg = resolve_song_database(music_cfg, self._config.data_dir)
+                music_cfg = {**music_cfg, "song_database": song_db_cfg}
+                db_folder, db_file = song_db_cfg["db_folder"], song_db_cfg["db_file"]
 
                 index_cache_cfg = music_cfg.get("index_cache")
                 if not isinstance(index_cache_cfg, dict):
@@ -730,8 +737,10 @@ class MohobotApplication:
         if getattr(self, "_shutting_down", False):
             return
         self._shutting_down = True
+        self._shutdown_retry_required = True
         try:
             await self._shutdown_components()
+            self._shutdown_retry_required = False
         finally:
             self._shutting_down = False
 
@@ -741,75 +750,84 @@ class MohobotApplication:
         if self._plugin_system:
             self._plugin_system.close_admission()
 
-        # 歌曲索引后台构建是 daemon 线程: 先请求取消并等待退出,
-        # 避免面板内重启/再次 startup 时出现两个构建线程。
+        # Keep failed resources reachable for retry, and never close a completed
+        # resource twice just because a different stage (for example flush) failed.
+        completed = self._shutdown_completed
+        errors: list[tuple[str, Exception]] = []
+
+        async def stage(name, resource, close):
+            if resource is None or completed.get(name) is resource:
+                return
+            try:
+                pending = await close()
+                if isinstance(pending, set) and pending:
+                    raise TimeoutError(f"shutdown stage {name} still has running tasks; retry shutdown")
+            except Exception as exc:
+                errors.append((name, exc))
+                logger.error("Shutdown stage {} incomplete; continuing cleanup: {}", name, exc)
+            else:
+                completed[name] = resource
+
+        # A timed-out song builder keeps its existing retry owner; it must not be
+        # replaced by the next startup while the old thread is still writing.
         if not self._drain_song_matcher():
             logger.warning(
                 "歌曲索引构建线程未在 5.0s 内退出, "
                 "保留 matcher 引用供重启前继续排空"
             )
 
-        # Stop web panel (await its server task so the port is freed
-        # before a restart rebinds it — otherwise "Address already in use")
-        if self._web_panel:
-            await self._web_panel.stop()
-        web_panel_task = getattr(self, "_web_panel_task", None)
-        if web_panel_task is not None:
-            try:
-                await asyncio.wait_for(web_panel_task, timeout=5.0)
-            except asyncio.TimeoutError:
-                # uvicorn 卡住(如 lifespan 未响应) — 取消任务,防端口占用
-                logger.warning("Web panel task did not exit in time, cancelling")
-                web_panel_task.cancel()
+        async def stop_panel():
+            if self._web_panel:
+                await self._web_panel.stop()
+            task = getattr(self, "_web_panel_task", None)
+            if task is not None:
                 try:
-                    await web_panel_task
+                    await asyncio.wait_for(task, timeout=5.0)
+                except asyncio.TimeoutError:
+                    logger.warning("Web panel task did not exit in time, cancelling")
+                    task.cancel()
+                    try:
+                        await task
+                    except (asyncio.CancelledError, Exception):
+                        pass
                 except (asyncio.CancelledError, Exception):
                     pass
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._web_panel_task = None
+                self._web_panel_task = None
             self._web_panel = None
 
-        # Stop plugin lifecycle before core transports are closed so hooks can release resources.
-        plugin_error = None
+        panel = self._web_panel or getattr(self, "_web_panel_task", None)
+        await stage("panel", panel, stop_panel)
+
+        # Hooks retire before transports; a failed hook must not prevent the
+        # remaining core cleanup, and the old generation stays available to retry.
         if self._plugin_system:
-            try:
-                await self._plugin_system.shutdown_plugins()
-            except Exception as exc:
-                # Keep the old plugin generation reachable for retry, but still
-                # flush/close core resources. Propagate failure before restart.
-                plugin_error = exc
-                logger.error("Plugin shutdown incomplete; finishing core cleanup: {}", exc)
-        await self._task_supervisor.cancel_owner("plugins")
-
-        # 停止上下文周期时间压缩任务
-        await self._task_supervisor.cancel_owner("context-sweep")
-
-        # 停止 bot 离线监控任务
-        await self._task_supervisor.cancel_owner("bot-offline-watch")
+            await stage("plugins", self._plugin_system, self._plugin_system.shutdown_plugins)
+        supervisor = self._task_supervisor
+        for owner in ("plugins", "context-sweep", "bot-offline-watch"):
+            await stage(
+                f"tasks:{owner}", supervisor,
+                lambda owner=owner: supervisor.cancel_owner(owner),
+            )
         self._offline_watchdog = None
 
-        # 情感系统: 取消周期落盘任务并 flush 数据
+        # Persistence errors are reported only after unrelated services stop.
+        # Do not discard the retired manager or its dirty set on failure.
         if self._emotion_manager:
-            await self._emotion_manager.shutdown()
+            await stage("emotion", self._emotion_manager, self._emotion_manager.shutdown)
+        if self._tts_service:
+            await stage("tts", self._tts_service, self._tts_service.stop)
+        await stage("tasks:knowledge", supervisor, lambda: supervisor.cancel_owner("knowledge"))
+        if self._knowledge_service:
+            await stage("knowledge", self._knowledge_service, self._knowledge_service.close)
 
-        # TTS: 停止合成队列 worker(丢弃排队任务)并关闭 HTTP 客户端
-        if getattr(self, "_tts_service", None):
-            await self._tts_service.stop()
-
-        # 知识库: 取消后台索引任务并关闭 API 客户端/索引库
-        await self._task_supervisor.cancel_owner("knowledge")
-        if getattr(self, "_knowledge_service", None):
-            await self._knowledge_service.close()
-
-        # 新闻库: 先停采集器(它持有后台任务), 再关 SQLite, 最后摘除工具注册
-        if getattr(self, "_news_collector", None):
+        # Keep the existing best-effort news teardown and tool unregister policy.
+        if self._news_collector:
             try:
                 await self._news_collector.stop()
             except Exception as exc:
                 logger.debug(f"news collector stop failed: {exc}")
             self._news_collector = None
-        if getattr(self, "_news_service", None):
+        if self._news_service:
             try:
                 self._news_service.close()
             except Exception as exc:
@@ -822,28 +840,24 @@ class MohobotApplication:
         except Exception:
             pass
 
-        # Stop WS server
-        if self._ws_server:
-            await self._ws_server.stop()
-
-        # Close LLM client
-        if self._llm_service:
-            await self._llm_service.close()
-
-        # Close image cache HTTP client
-        if self._image_cache:
-            await self._image_cache.close()
-
-        # Close file writers
-        if self._message_handler:
-            await self._message_handler.close()
-
-        if self._usage_recorder:
-            await self._usage_recorder.close()
-
-        await self._task_supervisor.shutdown()
-        if plugin_error is not None:
-            raise plugin_error
+        for name, resource, method in (
+            ("ws", self._ws_server, "stop"),
+            ("llm", self._llm_service, "close"),
+            ("images", self._image_cache, "close"),
+            ("history", self._message_handler, "close"),
+            ("usage", self._usage_recorder, "close"),
+        ):
+            if resource is not None:
+                await stage(name, resource, getattr(resource, method))
+        await stage("supervisor", supervisor, supervisor.shutdown)
+        if errors:
+            # Preserve the existing priority of core errors over plugin failures,
+            # while retaining every stage in logs and on the primary exception.
+            name, error = next((item for item in errors if item[0] != "plugins"), errors[0])
+            for other_name, other_error in errors:
+                if other_error is not error:
+                    error.add_note(f"shutdown stage {other_name} also failed: {other_error!r}")
+            raise error
         logger.info("Mohobot shutdown complete.")
 
     async def run_forever(self) -> None:

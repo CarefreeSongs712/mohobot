@@ -41,6 +41,47 @@ def _get_lock(file_path: str) -> "asyncio.Lock":
     return lock
 
 
+async def snapshot_jsonl(file_path: str | Path, destination: str | Path) -> None:
+    """Copy a flushed, complete-line prefix without retiring live writers.
+
+    Appends queued on the same path lock resume against the live file after the
+    copy. A cancelled backup still drains its copy before releasing that lock.
+    """
+    import asyncio
+
+    path, target = Path(file_path), Path(destination)
+    lock = _get_lock(str(path.absolute()))
+
+    def copy_complete_lines():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        complete = 0
+        offset = 0
+        with path.open("rb") as source, target.open("wb") as output:
+            while chunk := source.read(64 * 1024):
+                output.write(chunk)
+                newline = chunk.rfind(b"\n")
+                if newline >= 0:
+                    complete = offset + newline + 1
+                offset += len(chunk)
+            output.truncate(complete)
+
+    async with lock:
+        task = asyncio.create_task(asyncio.to_thread(copy_complete_lines))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not task.cancelled():
+                task.result()
+            raise
+
+
 # ─── Path helpers ──────────────────────────────────────────────
 
 

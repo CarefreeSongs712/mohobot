@@ -798,24 +798,26 @@ class MessageHandler:
                 "content": full_reply,
                 "timestamp": int(time_module.time()),
             }
-            if session is not None:
-                written = await self._ctx_mgr.append_context(
-                    bot_id, chat_type, chat_id, [user_msg, ai_msg],
-                    validated_session=session,
-                )
-            else:
-                written = await self._ctx_mgr.append_context(
-                    bot_id, chat_type, chat_id, [user_msg, ai_msg],
-                )
-            if ab_record is not None:
-                await ab_service.note_context(ab_record, written is not False)
-            if written is False:
-                return  # Deleted/replaced generation must not leak into DB or emotion.
-            # history → 数据库 (SQLite)
-            await self._persist_legacy_turn(
-                bot_id, chat_type, chat_id, event,
-                user_msg["content"], full_reply,
-            )
+            async with self._context_compaction_scope():
+                async with self._database_persistence_scope():
+                    if session is not None:
+                        written = await self._ctx_mgr.append_context(
+                            bot_id, chat_type, chat_id, [user_msg, ai_msg],
+                            validated_session=session,
+                        )
+                    else:
+                        written = await self._ctx_mgr.append_context(
+                            bot_id, chat_type, chat_id, [user_msg, ai_msg],
+                        )
+                    if ab_record is not None:
+                        await ab_service.note_context(ab_record, written is not False)
+                    if written is False:
+                        return  # Deleted/replaced generation must not leak into DB or emotion.
+                    # history → 数据库 (SQLite)
+                    await self._persist_legacy_turn(
+                        bot_id, chat_type, chat_id, event,
+                        user_msg["content"], full_reply,
+                    )
             # 情感系统: 后台分析本轮对话(不阻塞, 失败不影响回复)
             if self._emotion is not None:
                 try:
@@ -1360,6 +1362,21 @@ class MessageHandler:
             return text[:idx]
         return text
 
+    def _context_compaction_scope(self):
+        from contextlib import nullcontext
+
+        manager = getattr(self, "_ctx_mgr", None)
+        scope = getattr(type(manager), "defer_compaction", None)
+        return scope(manager) if callable(scope) else nullcontext()
+
+    def _database_persistence_scope(self):
+        from contextlib import nullcontext
+
+        database = getattr(self, "_db", None)
+        # Inspect the type so an unconstrained Mock does not invent a protocol.
+        scope = getattr(type(database), "persistence_scope", None)
+        return scope(database) if callable(scope) else nullcontext()
+
     async def _persist_legacy_turn(
         self, bot_id: str, chat_type: str, chat_id: str,
         event: MessageEvent, user_text: str, ai_text: str,
@@ -1378,18 +1395,22 @@ class MessageHandler:
                 speaker_nickname = event.sender.card or event.sender.nickname
             else:
                 speaker_nickname = event.sender.nickname
-            await asyncio.to_thread(
-                self._db.add_conversation,
-                user_id, bot_id, "user", user_text,
-                msg_type="text", meta_data={"chat_type": chat_type, "chat_id": chat_id},
-                speaker_id=str(event.user_id),
-                speaker_nickname=speaker_nickname or None,
-            )
-            await asyncio.to_thread(
-                self._db.add_conversation,
-                user_id, bot_id, "agent", ai_text,
-                msg_type="text", meta_data={"chat_type": chat_type, "chat_id": chat_id},
-            )
+            from mohobot.db.maintenance import settle_database_task
+
+            def write_turn():
+                self._db.add_conversation(
+                    user_id, bot_id, "user", user_text,
+                    msg_type="text", meta_data={"chat_type": chat_type, "chat_id": chat_id},
+                    speaker_id=str(event.user_id),
+                    speaker_nickname=speaker_nickname or None,
+                )
+                self._db.add_conversation(
+                    user_id, bot_id, "agent", ai_text,
+                    msg_type="text", meta_data={"chat_type": chat_type, "chat_id": chat_id},
+                )
+
+            async with self._database_persistence_scope():
+                await settle_database_task(write_turn)
         except Exception as e:
             logger.debug(f"Persist legacy turn to DB failed: {e}")
 

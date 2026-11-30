@@ -352,11 +352,8 @@ class Plugin:
     def _song_db_cfg(self) -> dict[str, str]:
         cfg = self._global_config()
         music = (cfg.music_knowledge if cfg else None) or {}
-        db_cfg = music.get("song_database") or {}
-        return {
-            "db_folder": db_cfg.get("db_folder", f"{self._data_dir}/song_knowledge"),
-            "db_file": db_cfg.get("db_file", "knowledge_db.db"),
-        }
+        from mohobot.music_knowledge.location import resolve_song_database
+        return resolve_song_database(music, self._data_dir)
 
     def _is_admin(self, event: Any) -> bool:
         cfg = self._global_config()

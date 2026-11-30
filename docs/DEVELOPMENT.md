@@ -259,6 +259,8 @@ interceptors = [ban_filter, plugin_system, command_handler, keyword_filter]
 
 **优雅关闭**：`shutdown()` 顺序为 WebPanel → 插件 `on_shutdown` + 取消 owner `plugins` → 取消 `context-sweep` → 情感 flush → TTS stop → WS stop → LLM close → ImageCache close → MessageHandler.close()（刷文件 writer）→ UsageRecorder close → supervisor shutdown。
 
+关闭阶段发生普通异常时仍继续清理其他服务，最后报告失败；已完成的阶段按资源实例记录，重试只处理尚未完成的阶段。情感落盘失败时保留原 manager 和 dirty 状态；监管器仍有在途任务也视为关闭未完成。`startup()` 在关闭成功前拒绝重新装配，修复存储故障后可重试关闭/重启，不能用新实例覆盖未落盘状态。
+
 `WSServer.stop()` 先关闭新事件/消息准入并排空出站队列，再结清在途发送和归档，最后关闭 WebSocket 与归档 writer。已派发消息的归档由传输层持有，supervisor 取消发送调用方时不取消归档；关闭期间仍接收已有发送的 echo，超时才使用 `local:` 身份。私聊合并转发与普通消息走同一禁用检查、队列、追踪和归档路径。
 
 应用进入关闭时先同步退休当前插件代，封闭事件、配置变更和工具准入；工具排空超时、调用方取消或在途激活/回滚都不能重新开放该代。旧实例与任务仍保留供重试，成功退休后重新装配的新代可正常启用。普通热重载在退休前排空失败时仍恢复旧代准入。
@@ -547,6 +549,7 @@ OOC 治理分两层: `reply.ooc_guard_enabled` 在发送口(含 TTS 文案)删�
 - **热重载**：`reload_plugins()` 退役旧实例后重新扫描；`reload_plugin(name)` 只针对指定插件。冷启动和热重载都先注入，再运行 `on_startup`；成功的实例才开始接收事件和运行 tick。**没有文件监听 watchdog**，由面板操作触发。
 - **子模块与导入跟踪**：`mohobot/plugins/imports.py` 按插件包根记录其导入的模块；卸载/重载时从 `sys.modules` 移除该插件自有模块（改 helper/core 子模块后重载即可生效），只共享同一根路径且仍被其它插件引用的模块，不全局清理无关依赖。
 - **市场安装**：`data/plugins/` 中的外置插件优先于主仓库 `plugins/` 的同名内置副本。安装/更新/卸载由 `mohobot/plugin_market/` 的 journal 事务承载，未完成操作在插件发现前恢复，证据不可调和时拒绝加载并报错（面板映射 409）。索引格式、来源、信任边界与发布流程见[插件市场](PLUGIN-MARKET.md)。
+- **市场生命周期**：先同时封闭旧代事件与 LLM 工具准入并排空调用，再运行关闭与任务收尾；候选启动钩子仍存活时保留归属并阻止回滚覆盖。候选工具在磁盘提交前只暂存并预留名称，提交后才与事件同步发布。卸载在退休完成后记录待删除配置/数据的最终身份；代码更新不回滚运行期配置，默认配置只在提交后补建缺失文件。
 - **启停状态**：`data/plugins_state.json`，格式 `{plugin_name: {"enabled": bool}}`，缺省为启用。
 
 ### 6.2 钩子契约全表
@@ -938,7 +941,7 @@ await supervisor.shutdown()
 
 ### 8.6 歌曲知识 `music_knowledge/`
 
-- SQLite 事实库 `data/song_knowledge/knowledge_db.db`：`songs` 宽表保存合并后的字段（`name/safe_name/uploader/singers/lyricist/composer/arranger/mixer/tuner/mastering/pv/illustrator/year/introduction/lyrics`，另有 `aliases/bvid/lang/normalized_name/primary_source/updated_at`）；`song_sources` 存每个来源的原始记录（溯源、内容哈希、未对齐原因）；`sync_state` 存各来源断点与游标。
+- SQLite 事实库默认位于 `<data_dir>/song_knowledge/knowledge_db.db`：启动匹配器、事实查询和手动/定时同步共用解析后的绝对路径；显式配置 `music_knowledge.song_database.db_folder/db_file` 时按配置使用，不自动移动旧库。`songs` 宽表保存合并后的字段（`name/safe_name/uploader/singers/lyricist/composer/arranger/mixer/tuner/mastering/pv/illustrator/year/introduction/lyrics`，另有 `aliases/bvid/lang/normalized_name/primary_source/updated_at`）；`song_sources` 存每个来源的原始记录（溯源、内容哈希、未对齐原因）；`sync_state` 存各来源断点与游标。
 - **匹配（保守优先）**：`《歌名》` → 裸歌名（长度 ≥3 且含语境词，含"库里只有《X(歌手)》而用户只说《X》"的核名）→ 歌词片段（10 字精确滑窗）→ 模糊层（歌名 Damerau 距离 ≤1 且唯一；歌词 6-gram 倒排，长歌词 `cov≥0.3 且 hits≥4`、短歌词 `cov≥0.4 且 hits≥5`）。模糊命中带 `confidence`，低于 `min_confidence` 或候选歧义时不注入。
 - **注入预算**：命中后 `build_annotation(max_chars=…)` 生成 `【歌曲信息】…`；`injection.max_chars > 0` 时只给「介绍摘要 + 歌词命中处前后 N 行」，并提示可用 `song_get_lyrics` 取全文；`max_chars=0` 保留旧的完整歌词行为。注解**只拼进本轮主系统提示，不写 context**。
 - **多来源同步**（`sources/` + `merge.py` + `sync.py`）：
@@ -957,7 +960,7 @@ await supervisor.shutdown()
   - `build.mode` 支持 `thread`、`subprocess`、`sync`；应用装配显式传入配置时默认使用 `thread`，未传 build 配置的兼容调用退回 `sync`。后台线程构建通过 `gc_control` 暂停/恢复循环 GC，按 `build.yield_every`（默认 500）让出执行并以进度回调记录构建进度；子进程模式写缓存后由主进程加载，失败时回退线程构建。关闭缓存或选择同步模式会走同步构建路径。`song_sync` 完成后调用 `request_rebuild(reason="song_sync")`。
   - 加载紧凑索引时按小样本 benchmark 在两种等价的倒排布局间选择：`dict[str, memoryview]`（查询 O(1)、加载要逐 gram 插入）或有序 `grams_blob` + 二分（加载近零成本、内存更低）。选择结果与耗时见 `LyricGramIndex.last_load_stats` / 启动日志。
   - 配置：`music_knowledge.index_cache {enabled, dir, keep}` 与 `music_knowledge.build {mode, yield_every}`；缓存默认 `./data/cache/song_index`（备份默认跳过该子目录，恢复时保留现有缓存），整目录删除等同强制重建。
-  - 一致性/生命周期：读行前后各取一次 DB 指纹，不一致不写缓存（避免旧行配新指纹被长期命中）；后台构建线程支持 `close()` 取消并在 `shutdown()` 调用，失败自动退避重试一次；匹配缓存只接受当前快照的结果。
+  - 一致性/生命周期：匹配器持有绑定本次数据库的 session factory 租约，全局池切换路径后，读行、详情查询与指纹仍指向同一物理库。切库/关闭全局池时旧 engine 延后到最后一个 owner 和在途会话退出才释放；匹配器关闭后不再准入新查询，构建排空超时仍保留原租约。读行前后各取一次 DB 指纹，不一致不写缓存（避免旧行配新指纹被长期命中）；后台构建线程支持 `close()` 取消并在 `shutdown()` 调用，失败自动退避重试一次；匹配缓存只接受当前快照的结果。
 - 许可：VCPedia / voca.wiki 为 CC BY-NC-SA 4.0，萌娘百科为 CC BY-NC-SA 3.0 CN；适配器把来源与协议写进 `song_sources.license`，本库为本地非商业自用。
 
 ### 8.7 知识库 `knowledge/`（虚拟歌手 RAG）
@@ -965,7 +968,7 @@ await supervisor.shutdown()
 - 数据：知识源 `data/knowledge_db/`（markdown 条目 + `index.json`，不入 git）；派生向量索引 `data/knowledge_index/knowledge.db`（可整目录删除重建）。
 - 切块（`chunker.py`）：md 按二级标题切（超长按空行再切）、`index.json` 的 singers/songs/producers 逐条成卡（同时是别名来源）、README 跳过。**嵌入输入是「标题\n正文」**（标题不含在正文里）。
 - 检索（`service.py`）：query 嵌入 → numpy 余弦 top_k → 配置了 `rerank_model` 时 POST `/rerank`（硅基流动格式，非 OpenAI 标准）→ 截断 top_n。rerank 失败自动回退 embedding 排序。
-- 增量：`files` 表记录 (mtime,size)，文件变化整文件重嵌，消失即清理；embedding 模型变更 → 强制全量重嵌（`meta.embedding_model` 只在成功后写入）。
+- 增量：`files` 表记录 (mtime,size)，文件变化整文件重嵌，消失即清理；embedding 模型或端点身份变更 → 强制全量重嵌。网络嵌入完成后，以单个短事务发布本轮全部文件、删除项与模型/指纹；失败整轮回滚，取消等待提交线程结束后才释放重建锁与 provider 租约。旧索引缺少 `embedding_generation_protocol=atomic-v1` 时首次完整重嵌，修复旧逐文件提交可能遗留的混合向量。
 - 工具：`knowledge_search`（语义）/ `knowledge_lookup`（名称+别名精确查档案，支持「洛神」「404」等）。未就绪/失败返回错误 JSON，不影响主聊天路径。
 - 密钥回退：`embedding_api_key` → `MOHOBOT_EMBEDDING_API_KEY` → chat key；`rerank_api_key` → `MOHOBOT_RERANK_API_KEY` → embedding key。
 - 生命周期：`knowledge.enabled` **启动时读取**；初始化失败降级（工具摘除，正常聊天不受影响）；启动后台增量索引（owner=`knowledge`）；其余字段 WebUI 热同步，embedding 模型变更自动重建。面板「知识库」页：状态/强制重建/测试检索。
@@ -996,7 +999,9 @@ Anysearch MCP JSON-RPC over httpx。`safe_search()` 失败返回 `""`（不阻�
 - **密钥掩码 + 留空保留**：`GET` 时 `llm/anysearch/tts` 中含 `key|token|secret|password` 的字段返回 `********`；保存时提交空串或掩码则**保留原值**。
 - **路径安全**：所有 `bot_id` 路径参数过 `_safe_id`（`^[A-Za-z0-9_-]{1,128}$`）。
 - 备份/恢复/清理需再次输入账号密码；zip 恢复有 zip-slip 防护。
-- **在线一致性（issue #126）**：备份先在维护协议内（history 屏障冻结 + persona/context 维护锁）复制静态快照，再对快照压缩，不直接打包正在被 append 重写的 contexts；尚未完成首轮的默认私聊 `sess_main` 允许仅有索引，备份会在快照内将其缺失内容物化为 `[]`，不改写运行数据。其他已创建会话缺文件会使备份失败。恢复先全量校验 contexts JSON/索引/引用、人设库与 SQLite 快照，校验失败返回 400 且不替换任何现有数据。上传 ZIP 的索引引用缺成员、非 JSON 列表或非法索引/引用仍整包拒绝，不会静默补空文件。clear/reset 会推进会话 generation，使在途回复持有的旧 generation 回写失败；维护屏障冻结被取消时回滚 frozen 状态。
+- **在线一致性（issue #126）**：backup 不使用破坏性 history freeze；`file_store.snapshot_jsonl()` 与 `JSONLWriter` 共用路径锁，先等待完整 append/flush，再复制完整行前缀，同文件后续写入排队而不是跳过。persona/context 仍按维护锁复制静态快照。新 contexts 包带 `mohobot-backup.json`（format/version），现代包缺成员拒绝；无标记旧包仅兼容未物化的默认 `sess_main`，其他悬空会话或非法引用仍拒绝。
+- **主库恢复租约**：`db/maintenance.py` 按规范化的 SQLite 绝对路径登记共享 gate；SQLAlchemy 连接从创建/借出到归还参与租约，完成轮次从 context append 到两条 DB 写入另持外层共享租约，`to_thread` 接收到稳定 admission token 可在排他等待时续完该轮。restore 持 persona 锁校验后，先取得数据库排他、再取 context maintenance，排他覆盖补偿快照、发布与失败补偿。取消尚未取得的准入立即撤销；已运行的线程必须排空才释放租约。同步 event-loop DB 调用遇维护等待抛可重试 busy，异步写入在线程等待；外部进程/自开 SQLite 连接不受此进程内协议保护，存在它们时离线恢复。
+- **慢总结不持数据库租约**：主链使用任务局部 `ContextManager.defer_compaction()` 把 append 的压缩尾部延后，完成 DB 持久化并释放租约后才调用原 `_compact()`；网络总结不占数据库或 context 维护锁，合并时仍重验 generation。
 - **恢复取消与补偿**：`database` 使用 SQLite backup API；一次解析的目标路径用于预备快照、恢复及补偿。请求首次取消会取消异步事务，所有 SQLite 工作线程均先结束，再执行文件、人设和数据库补偿；后续取消只等待收尾。维护互斥、persona/context 锁、history 冻结与上传临时目录保留至事务结束，补偿失败明确报错。原先不存在的数据库恢复失败后会移除本次创建的库及其日志文件；若缺库但已有 WAL/SHM/journal，则恢复前拒绝覆盖。此协议为单进程内的异常/取消补偿，不提供进程崩溃原子性，也不阻止其他进程写库，数据库恢复仍应安排低峰或停写窗口。
 - 审计：除登录外所有 POST/PUT/PATCH/DELETE 写 `data/audit/web_admin.jsonl`，敏感 key 递归打码。
 - 板块与端点（实际 11 个，docstring 里写「7 个」已过时）：
@@ -1059,7 +1064,7 @@ Anysearch MCP JSON-RPC over httpx。`safe_search()` 失败返回 `""`（不阻�
 10. **`plugins/feed/` 是已移除插件的空目录**：只存在于工作区、不入库，可直接删除。
 11. **插件工具 owner/stage 生命周期**：预加载的内置插件工具在入口执行前被接管进当前加载 attempt 的 stage；禁用、卸载、关闭与失败重载必须清理 stage、import 工具快照与绑定实例，否则会出现工具残留、旧 handler 被复用或插件实例无法回收（见 `llm_tools.py`、`plugin_system.py` 的统一卸载路径）。
 12. **出站最终门控**：TTS、主动聊天等排队操作不仅要在 scheduler 派发前重验 `enabled`/generation，还要在实际 socket 发送取得连接发送锁后再次校验；已进入 socket 写入的消息不可撤回，取消只应影响尚未开始写入的消息，且不能产生幽灵归档或残留发送指纹。
-13. **审核缓存身份是完整前缀 SHA-256**：增长时逐块校验已消费前缀（`review/loader.py`，`_CACHE_VERSION=12`），旧 sidecar 会作废；v12 同时重建 v11 可能错误保留的晚到引用重复行，按最早有效归档位置去重；不要再用“尾部 64B 相同”推断纯追加。等长且同一时间戳粒度内的就地改写仍是已披露边界。
+13. **审核缓存身份是完整前缀 SHA-256**：增长时逐块校验已消费前缀（`review/loader.py`，`_CACHE_VERSION=13`），旧 sidecar 会作废；v12 重建 v11 可能错误保留的晚到引用重复行，按最早有效归档位置去重；v13 使用运行时共用的 CQ 解析，重建字符串消息中曾遗漏的用户提问和引用。不要再用“尾部 64B 相同”推断纯追加。等长且同一时间戳粒度内的就地改写仍是已披露边界。
 
 源码与配置会持续演进；本节仅保留稳定约束，具体行为以相应实现为准。
 

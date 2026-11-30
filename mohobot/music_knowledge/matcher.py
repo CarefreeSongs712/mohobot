@@ -42,7 +42,7 @@ from mohobot.music_knowledge.knowledge_service import (
     get_song_detail,
 )
 from mohobot.music_knowledge.normalize import bracket_core, normalize_name
-from mohobot.music_knowledge.pool import ensure_init, get_session
+from mohobot.music_knowledge.pool import acquire_session_factory, get_session
 from mohobot.music_knowledge.song_database import Song
 
 # 歌词倒排的 gram 长度(参与缓存指纹; 改变时必须同时递增
@@ -248,13 +248,13 @@ class _IndexSnapshot:
     fingerprint: str = ""
 
 
-def _load_song_rows() -> List[Tuple[str, str, str]]:
+def _load_song_rows(session_factory=None) -> List[Tuple[str, str, str]]:
     """一次查出 (uuid, name, lyrics), 保持数据库返回顺序。
 
     缓存必须复用同一顺序: ``LyricGramIndex`` 的整数 doc id 按传入顺序
     分配, ``_find_by_lyrics`` 也按此顺序返回第一首命中。
     """
-    with get_session() as db:
+    with (session_factory() if session_factory is not None else get_session()) as db:
         rows = db.query(Song.uuid, Song.name, Song.lyrics).all()
     return [
         (str(uuid), name or "", lyrics or "")
@@ -293,6 +293,7 @@ class SongInfoMatcher:
         index_cache: Optional[Dict[str, Any]] = None,
         build: Optional[Dict[str, Any]] = None,
     ):
+        db_folder = os.path.abspath(db_folder)
         self._db_folder = db_folder
         self._db_file = db_file
         self._db_path = os.path.join(db_folder, db_file)
@@ -355,7 +356,7 @@ class SongInfoMatcher:
         self._cache_size = cache_size
         self._lock = threading.RLock()
 
-        ensure_init(db_folder, db_file)
+        self._session_factory = acquire_session_factory(db_folder, db_file)
 
         if (
             self._build_mode == "sync"
@@ -419,7 +420,7 @@ class SongInfoMatcher:
         rows: List[Tuple[str, str, str]] = []
         for _ in range(max(1, attempts)):
             before = self._safe_fingerprint()
-            rows = _load_song_rows()
+            rows = _load_song_rows(self._session_factory)
             after = self._safe_fingerprint()
             if before == after:
                 return rows, after
@@ -691,6 +692,8 @@ class SongInfoMatcher:
             remaining = len(self._build_threads)
         if remaining:
             logger.warning(f"歌曲索引仍有 {remaining} 个构建线程未在 {timeout:.1f}s 内退出")
+        else:
+            self._session_factory.close()
         return remaining == 0
 
     def _build_worker(self, reason: str) -> None:
@@ -981,7 +984,7 @@ class SongInfoMatcher:
         与部分站点字符需谨慎, 因此先做不区分大小写的全等, 再做包含。
         """
         try:
-            with get_session() as db:
+            with self._session_factory() as db:
                 from mohobot.music_knowledge.song_database import Song
                 # 先精确(全等), 再包含; 分开查保证精确优先, 避免长名抢先
                 exact = (
@@ -1015,7 +1018,7 @@ class SongInfoMatcher:
         用户只说《九九八十一》也应命中; 但核名与原文同长时优先原文。
         """
         try:
-            with get_session() as db:
+            with self._session_factory() as db:
                 from sqlalchemy import func
 
                 rows = (
@@ -1086,7 +1089,7 @@ class SongInfoMatcher:
 
     def _query_detail(self, name: str) -> Dict[str, str]:
         try:
-            with get_session() as db:
+            with self._session_factory() as db:
                 return get_song_detail(db, name)
         except Exception as e:
             logger.debug(f"歌曲详情查询失败 {name}: {e}")
@@ -1127,15 +1130,19 @@ def build_song_index_cache(
     if not fuzzy:
         # 没有 gram 索引时缓存收益很低, 与 matcher 的同步降级保持一致。
         return None
-    ensure_init(db_folder, db_file)
+    db_folder = os.path.abspath(db_folder)
     db_path = os.path.join(db_folder, db_file)
 
     def _fp() -> str:
         return compute_fingerprint(db_path, gram_size=gram_size, fuzzy=fuzzy)
 
-    before = _fp()
-    rows = _load_song_rows()
-    fingerprint = _fp()
+    session_factory = acquire_session_factory(db_folder, db_file)
+    try:
+        before = _fp()
+        rows = _load_song_rows(session_factory)
+        fingerprint = _fp()
+    finally:
+        session_factory.close()
     if before != fingerprint:
         logger.info("歌曲库在子进程读取索引行期间发生变化, 放弃写缓存")
         return None

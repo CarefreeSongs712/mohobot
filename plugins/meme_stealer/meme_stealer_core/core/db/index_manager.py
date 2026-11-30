@@ -40,9 +40,11 @@ async def refresh_search_entry(plugin, path: str, entry=None, *, previous_path: 
             entry = db.get_emoji(path)
         if previous_path and previous_path != path:
             await embedding.delete_by_path(previous_path)
-        await embedding.delete_by_path(path)
         if entry:
+            # insert_emoji 生成成功后原子 upsert；临时模型故障不得先删健康向量。
             await embedding.insert_emoji(path, entry)
+        else:
+            await embedding.delete_by_path(path)
     except Exception as exc:
         logger.warning(f"检索索引同步失败 [{path}]: {exc}")
 
