@@ -14,7 +14,38 @@ from __future__ import annotations
 import asyncio
 from typing import Sequence
 
+import numpy as np
+
 _CHUNK_BATCH = 16  # 单次 embeddings 请求的文本条数上限(控制单请求体积)
+
+
+def validate_embeddings(vectors, expected_count: int) -> list[list[float]]:
+    """拒绝无法安全存为 float32 矩阵的响应；不把字符串/布尔值静默转成数字。"""
+    if len(vectors) != expected_count:
+        raise RuntimeError(
+            f"embedding 响应数量不符: 期望 {expected_count}, 得到 {len(vectors)}"
+        )
+    validated: list[list[float]] = []
+    dimension = None
+    for vector in vectors:
+        try:
+            if any(isinstance(value, (bool, np.bool_)) for value in vector):
+                raise ValueError("布尔值不是 embedding 数值")
+            array = np.asarray(vector)
+            if array.ndim != 1 or not array.size or array.dtype.kind not in "fiu":
+                raise ValueError("需要非空一维数字向量")
+            with np.errstate(over="ignore", invalid="ignore"):
+                array = array.astype(np.float32)
+            if not np.isfinite(array).all():
+                raise ValueError("向量含非有限值或超出 float32 范围")
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError(f"embedding 响应向量无效: {exc}") from exc
+        if dimension is None:
+            dimension = array.size
+        elif array.size != dimension:
+            raise RuntimeError("embedding 响应向量维度不一致")
+        validated.append(array.tolist())
+    return validated
 
 
 class EmbeddingProvider:
@@ -40,7 +71,7 @@ class EmbeddingProvider:
                     f"embedding 响应数量不符: 期望 {len(batch)}, 得到 {len(ordered)}"
                 )
             vectors.extend(item.embedding for item in ordered)
-        return vectors
+        return validate_embeddings(vectors, len(texts))
 
     async def close(self) -> None:
         await self._client.close()
@@ -89,5 +120,6 @@ async def embed_in_batches(
     for start in range(0, len(texts), batch_size):
         if start:
             await asyncio.sleep(0)
-        vectors.extend(await provider.embed(texts[start:start + batch_size]))
-    return vectors
+        batch = texts[start:start + batch_size]
+        vectors.extend(validate_embeddings(await provider.embed(batch), len(batch)))
+    return validate_embeddings(vectors, len(texts))

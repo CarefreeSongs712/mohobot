@@ -583,7 +583,7 @@ class PluginSystem(Interceptor):
     async def _shutdown_unlocked(self) -> None:
         from mohobot.services.llm_tools import registry
 
-        targets = tuple(meta for meta in self._plugins if meta.get("loaded"))
+        targets = tuple(meta for meta in self._plugins if self._needs_retirement(meta))
         owners = list(dict.fromkeys(str(meta.get("name", "")) for meta in self._plugins))
         owner_states = await registry.deactivate_owners(owners, cancel_on_timeout=True)
         try:
@@ -597,6 +597,7 @@ class PluginSystem(Interceptor):
             await self._task_supervisor.cancel_owner_prefix("plugin:")
         failed_shutdowns: list[str] = []
         for meta in reversed(targets):
+            meta.pop("_startup_retrying", None)
             try:
                 await self._retire_plugin(meta)
             except Exception as exc:  # 单插件 hook 超时/失败不得中断其余插件
@@ -610,11 +611,10 @@ class PluginSystem(Interceptor):
                 continue
             self._unload_plugin(meta)
             meta.pop("_rollback", None)
-        # 启动失败候选从未激活, 但保留的模块归属会挡住下一次全量加载;
-        # 全量重载/关闭前统一释放, 避免 reload_plugins() 把自身残留判成
-        # 模块名冲突并丢失所有权 (#166 审查 P1)。
+        # 未尝试启动的失败导入可直接释放；运行过启动钩子的候选已纳入
+        # targets，退役失败时必须保留其模块和回滚记录供重试。
         for meta in self._plugins:
-            if not meta.get("loaded") and meta.get("_imports") is not None:
+            if not meta.get("loaded") and not meta.get("_retiring") and meta.get("_imports") is not None:
                 self._unload_plugin(meta)
                 meta.pop("_rollback", None)
         if failed_shutdowns:
@@ -630,6 +630,14 @@ class PluginSystem(Interceptor):
                 + ", ".join(sorted(failed_shutdowns))
                 + "; retry shutdown before loading replacements"
             )
+
+    @staticmethod
+    def _needs_retirement(meta: dict[str, Any]) -> bool:
+        # loaded=False is not proof that startup returned its resources.
+        return meta.get("instance") is not None and bool(
+            meta.get("loaded") or meta.get("_startup_attempted")
+            or meta.get("_hook_task") or meta.get("_retiring")
+        )
 
     @staticmethod
     def _owner_key(meta: dict[str, Any]) -> str:
@@ -935,12 +943,20 @@ class PluginSystem(Interceptor):
 
     async def _startup_plugins_unlocked(self) -> None:
         for meta in tuple(self._plugins):
-            if not meta.get("enabled") or meta.get("_retiring"):
+            if not meta.get("enabled") or "_rollback" in meta:
+                continue
+            if meta.get("_retiring") and not meta.get("_startup_retrying"):
                 continue
             if meta.get("instance") is None or meta.get("_ready", True):
                 continue
             # A failed startup keeps its imported instance so retries only replay
-            # on_startup with a fresh registration stage.
+            # on_startup with a fresh registration stage. Its earlier attempt
+            # must return all resources before that same instance starts again.
+            if meta.get("_startup_attempted"):
+                meta["_startup_retrying"] = True
+                await self._retire_meta(meta, unload=False)
+                meta.update(_retiring=False, _shutdown_done=False)
+                meta.pop("_startup_retrying", None)
             await self._activate_plugin(meta)
 
     def close_admission(self) -> None:
@@ -1415,7 +1431,7 @@ class PluginSystem(Interceptor):
             name, operation, restoring_previous=entry is not None, previous=old,
         )
         try:
-            await self._retire_market_meta(old)
+            await self._retire_meta(old)
             recovery.previous = None
             await operation.apply()
             package = self._installed_dir / name
@@ -1430,7 +1446,7 @@ class PluginSystem(Interceptor):
                     raise InstallError(f"插件 {name} 激活失败：{error}")
                 # A failed first install may retain its files, never a live hook
                 # or supervised child without a recoverable runtime owner.
-                await self._retire_market_meta(candidate)
+                await self._retire_meta(candidate)
             await operation.commit()
         except Exception as exc:
             await self._abort_market_change(recovery, exc)
@@ -1474,7 +1490,7 @@ class PluginSystem(Interceptor):
             name, operation, restoring_previous=True, previous=self._market_meta(name),
         )
         try:
-            await self._retire_market_meta(recovery.previous)
+            await self._retire_meta(recovery.previous)
             recovery.previous = None
             await operation.apply()
             await operation.commit()
@@ -1515,10 +1531,14 @@ class PluginSystem(Interceptor):
         if other is not None:
             raise PluginNamespaceConflict(f"插件模块名冲突: {name} 与 {other}")
 
-    async def _retire_market_meta(self, meta: dict | None) -> None:
+    async def _retire_meta(self, meta: dict | None, *, unload: bool = True) -> None:
         from mohobot.services.llm_tools import registry
 
-        if meta is None or not (meta.get("loaded") or meta.get("_startup_attempted") or meta.get("_hook_task")):
+        if meta is not None and unload:
+            # A later management operation supersedes an interrupted startup
+            # retry. It must not revive that old intent after teardown begins.
+            meta.pop("_startup_retrying", None)
+        if meta is None or not self._needs_retirement(meta):
             return
         owner = str(meta.get("name", ""))
         ready = meta.get("_ready", False)
@@ -1535,7 +1555,8 @@ class PluginSystem(Interceptor):
                 registry.restore_owner_activity(states)
             raise
         await self._retire_plugin(meta)
-        self._unload_plugin(meta)
+        if unload:
+            self._unload_plugin(meta)
 
     def _load_market_target(self, entry, state, record) -> dict:
         path, name, directory, source = entry
@@ -1559,7 +1580,7 @@ class PluginSystem(Interceptor):
         if meta.get("loaded"):
             activated = await self._activate_plugin(meta)
             if not activated:
-                await self._retire_market_meta(meta)
+                await self._retire_meta(meta)
                 raise MarketRecoveryError(
                     f"插件 {name} 原版本激活失败，保留事务恢复状态：{meta.get('error')}"
                 )
@@ -1602,9 +1623,9 @@ class PluginSystem(Interceptor):
         operation = recovery.operation
         # Keep the old owner reachable until its hook and supervised tasks have
         # actually exited. Rollback must not load over a half-retired instance.
-        await self._retire_market_meta(recovery.previous)
+        await self._retire_meta(recovery.previous)
         recovery.previous = None
-        await self._retire_market_meta(recovery.candidate)
+        await self._retire_meta(recovery.candidate)
         recovery.candidate = None
         if operation.intent.decision == "pending":
             await operation.rollback()
@@ -1665,23 +1686,11 @@ class PluginSystem(Interceptor):
             meta = next((m for m in self._plugins if m["name"] == name), None)
             if meta is None:
                 return False
-            from mohobot.services.llm_tools import registry
-
-            owner_states = None
             try:
-                was_inactive = await registry.deactivate_owner(name)
-                owner_states = {name: was_inactive}
-                await self._pause_dispatches((meta,))
-                await self._retire_plugin(meta)
+                await self._retire_meta(meta)
             except asyncio.TimeoutError:
-                if owner_states is not None:
-                    registry.restore_owner_activity(owner_states)
-                logger.warning(f"Plugin {name} unload timed out before teardown")
+                logger.warning(f"Plugin {name} unload timed out; ownership kept for retry")
                 return False
-            except BaseException:
-                if owner_states is not None:
-                    registry.restore_owner_activity(owner_states)
-                raise
             self._unload_plugin(meta)
             self._plugins.remove(meta)
             return True
@@ -1735,7 +1744,8 @@ class PluginSystem(Interceptor):
         # 否则 _load_one 会把它自己的旧模块判为冲突, 且旧模块残留在
         # sys.modules, 让之后的 reload/enable 永久报模块名冲突。
         if meta is not None and (meta.get("loaded") or meta.get("_imports") is not None):
-            if meta.get("loaded"):
+            if self._needs_retirement(meta):
+                meta.pop("_startup_retrying", None)
                 can_restore = self._can_dispatch(meta)
                 old_tools = registry.snapshot_owner_tools(name)
                 owner_states = await registry.deactivate_owners([name])
@@ -1787,9 +1797,9 @@ class PluginSystem(Interceptor):
     async def _rollback_reload(self, candidate: dict[str, Any], index: int) -> None:
         from mohobot.services.llm_tools import registry
 
-        if candidate.get("_retiring") or candidate.get("loaded"):
-            # Cancellation/failed startup may still own the startup hook or tasks.
-            await self._retire_plugin(candidate)
+        # An ordinary failed startup owns resources just like a cancelled one.
+        # Leave the rollback snapshot and imports attached if cleanup cannot finish.
+        await self._retire_meta(candidate)
         # A failed candidate may still own imported modules even without _ready.
         self._unload_plugin(candidate)
 
@@ -1859,10 +1869,8 @@ class PluginSystem(Interceptor):
                 state[name] = {"enabled": True}
                 self._check_reload_namespaces(state)
                 return await self._reload_one_unlocked(name, enable=True)
-            if meta.get("loaded"):
-                await self._pause_dispatches((meta,))
-                await self._retire_plugin(meta)
-                self._unload_plugin(meta)
+            await self._retire_meta(meta)
+            self._unload_plugin(meta)
             meta.pop("_rollback", None)
             try:
                 cancelled = await self._save_enabled(name, False)

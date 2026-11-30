@@ -1,4 +1,4 @@
-"""情感数据存储 — 基于 mohobot.file_store 的原子 JSON 读写。
+"""情感数据存储 — 共享 file_store 路径锁的原子替换 JSON 写入。
 
 每 bot 一个目录: data/emotion/{bot_id}/
   - user_states.json: {user_key: EmotionalState.to_dict()}
@@ -10,18 +10,63 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+from pathlib import Path
+import tempfile
 import time
 from typing import Any
 
 from loguru import logger
 
-from mohobot.file_store import json_read, json_write
+from mohobot.file_store import _get_lock, json_read
 
 from .models import EmotionalState
 from .memory import MemorySystem
 
 USER_STATES_FILE = "user_states.json"
 MEMORY_FILE = "memory.json"
+
+
+def _replace_json(path: Path, content: str) -> None:
+    """Finish a whole replacement in one worker; never truncate the live file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".emotion-", suffix=".tmp", dir=path.parent)
+    try:
+        try:
+            stream = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+async def _write_json(path: Path, payload: Any) -> None:
+    # Keep the common path lock until the executor has actually finished. Task
+    # cancellation cannot cancel an already dispatched open/write/replace.
+    content = json.dumps(payload, ensure_ascii=False, indent=2)
+    async with _get_lock(str(path.absolute())):
+        worker = asyncio.create_task(asyncio.to_thread(_replace_json, path, content))
+        cancelled = False
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                break
+        try:
+            worker.result()
+        finally:
+            if cancelled:
+                raise asyncio.CancelledError()
 
 
 class EmotionStore:
@@ -34,6 +79,8 @@ class EmotionStore:
         self._states: dict[str, dict[str, EmotionalState]] = {}
         self._dirty: set[str] = set()
         self._loaded: set[str] = set()
+        self._save_locks: dict[str, asyncio.Lock] = {}
+        self._flush_lock = asyncio.Lock()
 
     def _bot_dir(self, bot_id: str) -> str:
         return f"{self._base}/{bot_id}"
@@ -101,30 +148,33 @@ class EmotionStore:
 
     async def save(self, bot_id: str) -> None:
         """把该 bot 的状态 + 记忆写盘(内存中的就是权威版本)。"""
-        states = self._states.get(bot_id, {})
-        payload = {k: s.to_dict() for k, s in states.items()}
-        await json_write(f"{self._bot_dir(bot_id)}/{USER_STATES_FILE}", payload)
-        await json_write(
-            f"{self._bot_dir(bot_id)}/{MEMORY_FILE}",
-            self._memory.records_for_save(bot_id),
-        )
+        lock = self._save_locks.setdefault(bot_id, asyncio.Lock())
+        async with lock:
+            # Snapshot only after older saves finish, so a queued save cannot
+            # overwrite a newer state with a payload captured before the lock.
+            states = self._states.get(bot_id, {})
+            payload = {k: s.to_dict() for k, s in states.items()}
+            memory = self._memory.records_for_save(bot_id)
+            directory = Path(self._bot_dir(bot_id))
+            await _write_json(directory / USER_STATES_FILE, payload)
+            await _write_json(directory / MEMORY_FILE, memory)
 
     async def flush(self) -> None:
         """保存全部脏 bot(关闭/周期落盘用)。"""
-        dirty = self._dirty
-        self._dirty = set()
-        for bot_id in dirty:
-            try:
-                await self.save(bot_id)
-            except asyncio.CancelledError:
-                # Autosave may be cancelled mid-write during manager shutdown.
-                # Retain this snapshot (including bots not visited yet) for the
-                # final flush; re-saving an already completed bot is harmless.
-                self._dirty.update(dirty)
-                raise
-            except Exception as e:
-                logger.warning(f"情感数据保存失败({bot_id}): {e}")
-                self._dirty.add(bot_id)
+        async with self._flush_lock:
+            dirty = self._dirty
+            self._dirty = set()
+            for bot_id in dirty:
+                try:
+                    await self.save(bot_id)
+                except asyncio.CancelledError:
+                    # save drains its real worker before cancellation escapes.
+                    # Keep every bot for a later complete state+memory retry.
+                    self._dirty.update(dirty)
+                    raise
+                except Exception as e:
+                    logger.warning(f"情感数据保存失败({bot_id}): {e}")
+                    self._dirty.add(bot_id)
 
     def stats(self) -> dict[str, Any]:
         return {

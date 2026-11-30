@@ -388,13 +388,46 @@ class KnowledgeService:
         replacements = [
             (path, *file_states[path], by_file.get(path, [])) for path in changed
         ]
+        # 新响应不仅要彼此同维，还须与本代保留的旧行同维。完整候选先在
+        # 内存中校验/构建，禁止 SQLite 已提交后才发现 poisoned generation。
+        replaced_sources = set(changed) | set(removed)
+        candidate_rows = [
+            row for row in await asyncio.to_thread(self._store.load_chunks)
+            if row["source"] not in replaced_sources
+        ]
+        for path, _, _, rows in replacements:
+            candidate_rows.extend({**row, "source": path} for row in rows)
+        candidate_rows.sort(key=lambda row: row["source"])
+        chunks, matrix = self._build_matrix(candidate_rows)
         embedded_count = sum(len(rows) for rows in by_file.values())
-        # 取消 asyncio await 不会停止 SQLite 线程。排空它之前继续持有 reindex
-        # 锁和 provider 租约，禁止旧线程在下一轮发布后再写入旧空间的数据。
-        commit = asyncio.create_task(asyncio.to_thread(
-            self._store.replace_generation, replacements, removed,
-            embed_model, fingerprint, _now(),
-        ))
+        async def publish_generation():
+            await asyncio.to_thread(
+                self._store.replace_generation, replacements, removed,
+                embed_model, fingerprint, _now(),
+            )
+            # SQLite 成功后，在取消传播前发布同一份已验证内存快照。
+            self._publish_matrix(chunks, matrix, embedding_identity)
+            stats = {
+                "files": len(file_states),
+                "chunks": len(self._chunks),
+                "reembedded_files": len(changed),
+                "embedded_chunks": embedded_count,
+                "removed_files": len(removed),
+                "elapsed_sec": round(time.monotonic() - started, 2),
+                "model_changed": model_changed,
+                "embedding_space_changed": reembed_all,
+            }
+            self._state["error"] = None if chunks else "知识源为空(未产出任何知识块)"
+            self._state["ready"] = bool(chunks)
+            self._state["last_stats"] = stats
+            self._state["last_indexed_at"] = _now()
+            await asyncio.to_thread(self._refresh_lookup)
+            logger.info(f"知识库索引完成: {stats}")
+            return stats
+
+        # 取消 asyncio await 不会停止 SQLite/lookup 线程。持有 reindex 锁和
+        # provider 租约，直到磁盘提交、内存发布和 lookup 尾部全部完成。
+        commit = asyncio.create_task(publish_generation())
         cancelled = False
         while not commit.done():
             try:
@@ -403,42 +436,15 @@ class KnowledgeService:
                 cancelled = True
             except Exception:
                 break
-        if cancelled:
-            if not commit.cancelled():
-                commit.exception()  # 消费线程异常，取消仍按取消传播。
-            raise asyncio.CancelledError
-        commit.result()
-        await asyncio.to_thread(self._refresh_lookup)
-        await self._load_matrix(embedding_identity)
+        try:
+            return commit.result()
+        finally:
+            if cancelled:
+                raise asyncio.CancelledError()
 
-        stats = {
-            "files": len(file_states),
-            "chunks": len(self._chunks),
-            "reembedded_files": len(changed),
-            "embedded_chunks": embedded_count,
-            "removed_files": len(removed),
-            "elapsed_sec": round(time.monotonic() - started, 2),
-            "model_changed": model_changed,
-            "embedding_space_changed": reembed_all,
-        }
-        self._state["error"] = None
-        self._state["last_stats"] = stats
-        self._state["last_indexed_at"] = _now()
-        if not self._chunks:
-            self._state["error"] = "知识源为空(未产出任何知识块)"
-        else:
-            self._state["ready"] = True
-        logger.info(f"知识库索引完成: {stats}")
-        return stats
-
-    async def _load_matrix(self, identity: tuple[str, str] | None = None) -> None:
-        """全量载入 chunks 并构建归一化向量矩阵(行内积即余弦相似度)。
-
-        先在局部变量里建好完整快照, 再一次性替换并递增代次; 在途 search 捕获的
-        旧快照因此不会与新旧混合的成员搭配使用。identity 是本次写库所用 provider
-        的 (model, base_url), search 会用它确认查询向量与矩阵属于同一向量空间。
-        """
-        rows = await asyncio.to_thread(self._store.load_chunks)
+    @staticmethod
+    def _build_matrix(rows: list[dict]) -> tuple[list[dict], np.ndarray | None]:
+        """在发布前验证整代向量，并构建归一化矩阵。"""
         chunks: list[dict] = []
         matrix: np.ndarray | None = None
         if rows:
@@ -446,8 +452,10 @@ class KnowledgeService:
             vectors: list[np.ndarray] = []
             for row in rows:
                 if not row.get("embedding"):
-                    continue
+                    raise RuntimeError("索引中存在空向量, 请强制重建")
                 vec = np.frombuffer(row["embedding"], dtype=np.float32)
+                if not np.isfinite(vec).all():
+                    raise RuntimeError("索引中存在非有限向量, 请强制重建")
                 if dim is None:
                     dim = vec.shape[0]
                 elif vec.shape[0] != dim:
@@ -456,14 +464,26 @@ class KnowledgeService:
                 chunks.append({k: row[k] for k in ("chunk_id", "source", "title", "text")})
             if vectors:
                 matrix = np.vstack(vectors).astype(np.float32, copy=False)
-                norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+                # float32 的有限大值平方仍可能溢出；用 float64 计算范数。
+                norms = np.linalg.norm(matrix.astype(np.float64), axis=1, keepdims=True)
                 norms[norms == 0] = 1.0
-                matrix = matrix / norms
+                matrix = (matrix / norms).astype(np.float32)
+        return chunks, matrix
+
+    def _publish_matrix(self, chunks, matrix, identity: tuple[str, str]) -> None:
+        """一次性发布已验证的快照，使在途查询通过 generation 校验失效。"""
         # 整组赋值; asyncio 单线程下中间无 await, 但仍是唯一写入点
         self._chunks = chunks
         self._matrix = matrix
-        self._index_identity = identity if identity is not None else self._embedding_identity()
+        self._index_identity = identity
         self._bump_generation()
+
+    async def _load_matrix(self, identity: tuple[str, str] | None = None) -> None:
+        rows = await asyncio.to_thread(self._store.load_chunks)
+        chunks, matrix = self._build_matrix(rows)
+        self._publish_matrix(
+            chunks, matrix, identity if identity is not None else self._embedding_identity(),
+        )
 
     @staticmethod
     def _select_top_k(scores: np.ndarray, k: int) -> np.ndarray:
