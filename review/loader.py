@@ -43,6 +43,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from mohobot.utils.cq_code import message_segments
+
 SCAN_TTL = 5.0  # 会话列表扫描的短 TTL(秒)
 
 # 群聊合并会话的 bot 段固定值(session_key = "_merged/group/{群号}")
@@ -189,11 +191,8 @@ def _render_message(message: Any) -> tuple[str, str]:
     - at/reply 段不进内容(它们只表达"对谁说/引用谁");
     - 其它段走占位表; 不把段列表 repr 或 base64 塞进内容。
     """
-    if isinstance(message, str):
-        text = message.strip()
-        return (text, "")
-    if not isinstance(message, list):
-        return ("", "")
+    # 与运行时共用单层 CQ 解码；转义的 CQ 文本不能变成控制段。
+    message = message_segments(message)
     text = ""
     markers: list[str] = []
     image_url = ""
@@ -436,7 +435,8 @@ class MohobotData:
     # v9: 文件身份加入高精度 mtime_ns/ctime_ns + 尾部锚点(issue #133 缓存失效)
     # v10: 已消费前缀完整 SHA-256, 不再把旧尾部 64B 相同当作纯追加证明。
     # v12: v11 may have permanently cached a later duplicate of a late reference.
-    _CACHE_VERSION = 12
+    # v13: CQ-string controls/rendering follow runtime; rebuild previously omitted prompts.
+    _CACHE_VERSION = 13
     _PREFIX_READ_CHUNK = 1 << 20  # 增长时流式校验前缀, 不复制整个旧文件
     _SAVE_MIN_INTERVAL = 30.0  # sidecar 保存节流(秒)
     _TAIL_ANCHOR_BYTES = 64    # 已消费字节的尾部锚点长度(非追加更新探测)
@@ -1004,9 +1004,7 @@ class MohobotData:
     @staticmethod
     def _user_hits_bot(message: Any, self_id: str, bot_mids: set[str]) -> bool:
         """群消息是否 @ 本 bot 或引用本 bot 发言。"""
-        if not isinstance(message, list):
-            return False
-        for seg in message:
+        for seg in message_segments(message):
             if not isinstance(seg, dict):
                 continue
             data = seg.get("data") or {}
@@ -1098,10 +1096,8 @@ class MohobotData:
 
     @staticmethod
     def _remember_reference(idx: _FileIndex, row, message, *, pending: bool) -> None:
-        if not isinstance(message, list):
-            return
         ats, replies = [], []
-        for segment in message:
+        for segment in message_segments(message):
             if not isinstance(segment, dict):
                 continue
             data = segment.get("data") or {}

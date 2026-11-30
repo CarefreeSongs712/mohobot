@@ -1898,36 +1898,36 @@ class WebPanel:
         async def _snapshot_for_backup(
             bot_list: list[str] | None, dir_set: set[str], snapshot_dir: Path,
         ) -> int:
-            """维护协议内创建备份快照: 冻结 history 写入 + 串行化 contexts/personas。
+            """Copy contexts/personas under their locks and history at line cuts.
 
-            备份不再直接 ``zf.write`` 正在被 append 重写的文件, 而是先在同一维护
-            屏障/锁下复制出静态快照, 再对快照压缩打包。
+            History snapshotting shares the append lock and queues later writes;
+            the destructive-maintenance barrier must never drop online events.
             """
-            barrier = self._history_barrier if "history" in dir_set else None
+            from contextlib import AsyncExitStack
+            from mohobot.file_store import snapshot_jsonl
+
             persona = (self._persona_service
                        if "personas" in dir_set and self._persona_service is not None else None)
             context_manager = self._context_manager if "contexts" in dir_set else None
             copied = 0
             async with self._data_maintenance_lock:
-                if persona is not None:
-                    await persona.lock.acquire()
-                try:
-                    if barrier is not None:
-                        await barrier.freeze()
-                    try:
-                        if context_manager is not None:
-                            async with context_manager.maintenance_lock:
-                                copied = _copy_scope_snapshot(bot_list, dir_set, snapshot_dir)
-                        else:
-                            copied = _copy_scope_snapshot(bot_list, dir_set, snapshot_dir)
-                    finally:
-                        if barrier is not None:
-                            await barrier.thaw()
-                finally:
+                async with AsyncExitStack() as locks:
                     if persona is not None:
-                        persona.lock.release()
+                        await locks.enter_async_context(persona.lock)
+                    if context_manager is not None:
+                        await locks.enter_async_context(context_manager.maintenance_lock)
+                    copied = _copy_scope_snapshot(bot_list, dir_set - {"history"}, snapshot_dir)
+                    if "history" in dir_set:
+                        for arcname, path in _collect_data_files(bot_list, {"history"}):
+                            await snapshot_jsonl(path, snapshot_dir / arcname)
+                            copied += 1
                 if "database" in dir_set:
                     copied += await _data_thread(_snapshot_database_to, snapshot_dir)
+                if copied and "contexts" in dir_set:
+                    (snapshot_dir / "mohobot-backup.json").write_text(
+                        json.dumps({"format": "mohobot-data-backup", "version": 2}),
+                        encoding="utf-8")
+                    copied += 1
             return copied
 
         def _read_backup_json(path: Path, what: str) -> Any:
@@ -1936,7 +1936,7 @@ class WebPanel:
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
                 raise ValueError(f"备份{what}损坏，拒绝恢复: {path.name} ({e})") from e
 
-        def _validate_private_chat_context(chat_dir: Path) -> None:
+        def _validate_private_chat_context(chat_dir: Path, *, legacy: bool = False) -> None:
             index_path = chat_dir / "session_index.json"
             if not index_path.is_file():
                 raise ValueError(
@@ -1978,9 +1978,13 @@ class WebPanel:
                         raise ValueError(
                             f"备份会话文件格式非法，拒绝恢复: {chat_dir.name}/{sid}.json")
                 else:
-                    # 索引引用的会话文件缺失属于损坏备份: 拒绝恢复, 不静默补空会话。
-                    raise ValueError(
-                        f"备份会话文件缺失，拒绝恢复: {chat_dir.name}/{sid}.json")
+                    if legacy and sid == "sess_main":
+                        # Old backups legitimately omit the never-written lazy
+                        # default. Only materialize this state in the upload copy.
+                        file_path.write_text("[]", encoding="utf-8")
+                    else:
+                        raise ValueError(
+                            f"备份会话文件缺失，拒绝恢复: {chat_dir.name}/{sid}.json")
                 # 恢复即视为新一代: 在途回复持有的旧 generation 必须失效。
                 session["generation"] = secrets.token_hex(16)
             for extra in chat_dir.glob("*.json"):
@@ -2006,6 +2010,12 @@ class WebPanel:
                         f"备份群聊会话文件格式非法，拒绝恢复: {chat_dir.name}/{extra.name}")
 
         def _validate_restore_contexts(tmp_dir: Path, bot_list: list[str] | None) -> None:
+            manifest_path = tmp_dir / "mohobot-backup.json"
+            legacy = not manifest_path.exists()
+            if not legacy:
+                manifest = _read_backup_json(manifest_path, "格式标记")
+                if manifest != {"format": "mohobot-data-backup", "version": 2}:
+                    raise ValueError("备份格式标记非法或版本不支持")
             context_root = tmp_dir / "contexts"
             if not context_root.exists():
                 return
@@ -2023,7 +2033,10 @@ class WebPanel:
                         continue
                     for chat_dir in sorted(type_dir.iterdir()):
                         if chat_dir.is_dir():
-                            validator(chat_dir)
+                            if chat_type == "private":
+                                validator(chat_dir, legacy=legacy)
+                            else:
+                                validator(chat_dir)
 
         def _validate_restore_payload(
             tmp_dir: Path, bot_list: list[str] | None, dir_set: set[str],
@@ -2481,6 +2494,12 @@ class WebPanel:
                     library, extra_ids, replaced_context_bots=replaced)
                 old_library = copy.deepcopy(service._library)
 
+            # Drain ALL pooled DB writers before taking the context lock. A
+            # completed turn holds a shared lease from append through DB commit,
+            # so reversing these two locks would deadlock that turn.
+            if database is not None:
+                from mohobot.db.maintenance import database_gate
+                await locks.enter_async_context(database_gate(database[1]).exclusive_async())
             # validate_restore performs its own reference scan under this lock;
             # acquire it afterwards, retaining the persona lock throughout.
             if self._context_manager is not None:

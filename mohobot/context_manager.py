@@ -18,6 +18,8 @@ import os
 import time
 import re
 import uuid
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -56,6 +58,7 @@ class ContextManager:
         min_interval_hours: int = 24,
     ):
         self._data_dir = data_dir
+        self._deferred_compaction = ContextVar("deferred_context_compaction", default=None)
         self.maintenance_lock = _get_lock(str(Path(data_dir).absolute() / "contexts") + ".maintenance")
         # 异步总结回调: async (entries: list[dict]) -> str | None
         self._summarizer = summarizer
@@ -71,6 +74,30 @@ class ContextManager:
         # 群聊会话 generation 只存在于内存(群聊目录没有会话索引文件); 清空/恢复时
         # 推进它, 让在途回复捕获的旧 generation 立即失效(issue #126 第 2 点)。
         self._group_generations: dict[tuple[str, str], str] = {}
+
+    @asynccontextmanager
+    async def defer_compaction(self):
+        """Keep network summarization outside an enclosing persistence lease.
+
+        A completed turn may defer only the slow compaction tail. The original
+        merge still revalidates its generation after any intervening restore.
+        """
+        current = self._deferred_compaction.get()
+        if current is not None and current["active"]:
+            yield
+            return
+        batch = {"active": True, "jobs": []}
+        token = self._deferred_compaction.set(batch)
+        try:
+            yield
+        finally:
+            batch["active"] = False
+            self._deferred_compaction.reset(token)
+        # Exceptions/cancellation skip this tail, just as an interrupted append
+        # did previously. No DB or context maintenance lock is held here.
+        for path, context, generation in batch["jobs"]:
+            await self._compact(path, context, head=self._head_for_compaction(context),
+                                expected_generation=generation)
 
     def set_summarizer(self, summarizer) -> None:
         """注入总结回调(LLMService.summarize_context)。"""
@@ -342,8 +369,12 @@ class ContextManager:
             context = await json_update(path, _append, default=[])
         # Slow summarization runs outside the chat lock; merge revalidates generation.
         if context and self._count_rounds(context) >= self._trim_at_rounds:
-            await self._compact(path, context, head=self._head_for_compaction(context),
-                                expected_generation=metadata["generation"])
+            batch = self._deferred_compaction.get()
+            if batch is not None and batch["active"]:
+                batch["jobs"].append((path, context, metadata["generation"]))
+            else:
+                await self._compact(path, context, head=self._head_for_compaction(context),
+                                    expected_generation=metadata["generation"])
         return True
 
     # ── 时间压缩(旧对话判定) ────────────────────────────────

@@ -310,12 +310,6 @@ class ProactiveEngine:
     # ── 单会话主动消息流程 ────────────────────────────────
 
     async def _run_session(self, key: str, cfg: dict, now: float) -> None:
-        # 封禁检查(issue #9 第 2 点): 用户可能在排队/冷却期间被封禁,
-        # 到期后不得再生成或发送主动消息(否则绕过封禁策略)。
-        if await self._is_banned_key(key):
-            await self._mutate_state(lambda st: st.get("sessions", {}).pop(key, None))
-            logger.debug(f"[主动消息] 跳过已封禁会话: {key}")
-            return
         bot_id, _, user_id = key.partition(":")
         if user_id in self._exclude_set():
             return
@@ -325,6 +319,19 @@ class ProactiveEngine:
             entry = sessions.get(key)
             if not isinstance(entry, dict) or "next_trigger_time" not in entry:
                 return  # 生成排队期间被用户消息取消/重排
+
+            # 查询异常与确认封禁不同：都禁止本次生成/发送，但前者保留会话重试。
+            banned = await self._is_banned_key(key)
+            if banned is None:
+                await self._mutate_state(_set_next_trigger_if_idle(
+                    key, max(entry["next_trigger_time"], now + self.tick_interval()),
+                    entry.get("last_message_time", 0),
+                ))
+                return
+            if banned:
+                await self._mutate_state(lambda st: st.get("sessions", {}).pop(key, None))
+                logger.debug(f"[主动消息] 跳过已封禁会话: {key}")
+                return
 
             bot_manager = self._ref("bot_manager")
             instance = bot_manager.get(bot_id) if bot_manager else None
@@ -472,7 +479,13 @@ class ProactiveEngine:
             ):
                 logger.info(f"[主动消息] {key} bot 生成期间离线/被停用, 丢弃本次主动消息")
                 return
-            if await self._is_banned_key(key):
+            banned = await self._is_banned_key(key)
+            if banned is None:
+                await self._mutate_state(_set_next_trigger_if_idle(
+                    key, self._clock() + self.tick_interval(), gen_start_message_time,
+                ))
+                return
+            if banned:
                 await self._mutate_state(
                     lambda st: st.get("sessions", {}).pop(key, None))
                 logger.info(f"[主动消息] {key} 发送前检测到封禁, 丢弃本次主动消息")
@@ -701,8 +714,8 @@ class ProactiveEngine:
         config = getattr(instance, "config", None)
         return config is not None and bool(getattr(config, "enabled", True))
 
-    async def _is_banned_key(self, key: str) -> bool:
-        """该会话键是否对应已被全局封禁的用户/群(未注入 BanStore 时返回 False)。"""
+    async def _is_banned_key(self, key: str) -> bool | None:
+        """True=确认封禁、False=未封禁、None=查询失败(本轮禁止发送并重试)。"""
         store = self._ref("ban_store")
         if store is None:
             return False
@@ -721,8 +734,8 @@ class ProactiveEngine:
         except Exception as exc:  # noqa: BLE001 - 查询失败时保守跳过
             # issue #131: 封禁状态未知时 fail-closed(旧实现 fail-open 会
             # 绕过封禁继续发送), 并升为 warning 便于发现 BanStore 故障。
-            logger.warning(f"[主动消息] 封禁检查失败, 保守跳过({key}): {exc}")
-            return True
+            logger.warning(f"[主动消息] 封禁检查失败, 保留会话稍后重试({key}): {exc}")
+            return None
         return bool(banned)
 
     async def _send(self, bot_id: str, user_id: str, event: PrivateMessageEvent,

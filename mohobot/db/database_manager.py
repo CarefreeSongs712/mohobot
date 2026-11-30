@@ -27,6 +27,12 @@ class DatabaseManager:
         self._engine = sqldb.init_sql_db(db_folder, db_file)
         logger.info(f"DatabaseManager initialized: {db_folder}/{db_file}")
 
+    def persistence_scope(self):
+        """Keep one completed context/DB turn on one side of a restore."""
+        from mohobot.db.maintenance import database_gate
+
+        return database_gate(self._engine.url.database).shared_async()
+
     def _migrate_legacy_db(self, db_folder: str, db_file: str) -> None:
         """旧库迁移: luotianyi.db → db_file (issue #2)。
 
@@ -330,7 +336,6 @@ class DatabaseManager:
         user = self.get_or_create_user(qq)
         db = sqldb.new_session()
         try:
-            from mohobot.db.sql_database import Base
             # 该表可能不存在(旧库);这里用原生 SQL 写入,避免引入额外模型
             db.execute(
                 text(

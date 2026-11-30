@@ -119,7 +119,8 @@ async def _probe_old_retirement_remains_owned_until_recovery(tmp_path, operation
         assert restored["instance"] is not instance
         assert plugins._can_dispatch(restored)
         assert plugins._market_recovery is None
-        assert not list((data / "plugins" / ".market-journal").iterdir())
+        journal_root = data / "plugins" / ".market-journal"
+        assert not journal_root.exists() or not list(journal_root.iterdir())
         assert plugins._market_meta("market_peer")["instance"] is peer
     finally:
         instance.allow_shutdown = True

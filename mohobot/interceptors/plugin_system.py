@@ -870,10 +870,11 @@ class PluginSystem(Interceptor):
                     config.update(effective)
                 self._inject_config(meta["instance"], config)
             self._inject_runtime(meta)
+            meta["_startup_attempted"] = True
             if not await self._call_hook(meta, "on_startup", stage):
                 raise RuntimeError(meta.get("error") or "on_startup failed")
             try:
-                registry.commit_plugin_stage(stage)
+                registry.reserve_plugin_stage(stage)
             except Exception as exc:
                 raise RuntimeError(f"LLM tool registration failed: {exc}") from exc
         except asyncio.CancelledError:
@@ -892,9 +893,6 @@ class PluginSystem(Interceptor):
             meta["error"] = str(exc)
             logger.error(f"Plugin {meta['name']} activation failed: {exc}")
             return False
-        finally:
-            if meta.get("_llm_tool_stage") is stage:
-                meta["_llm_tool_stage"] = None
         if persist_enable:
             try:
                 cancelled = await self._save_enabled(meta["name"], True)
@@ -915,6 +913,12 @@ class PluginSystem(Interceptor):
         return True
 
     def _publish_plugin(self, meta: dict[str, Any]) -> None:
+        from mohobot.services.llm_tools import registry
+
+        stage = meta.get("_llm_tool_stage")
+        if stage is not None:
+            registry.commit_plugin_stage(stage)
+            meta["_llm_tool_stage"] = None
         meta["_ready"] = True
         self._start_tick_for(meta)
 
@@ -1402,15 +1406,10 @@ class PluginSystem(Interceptor):
         name = manifest.name
         self._check_market_namespace(name)
         state = self._load_state()
-        seed = None
-        if state.get(name, {}).get("enabled", True):
-            schema = self._load_config_schema(root)
-            if schema is not None:
-                seed = self._effective_config(schema, None)
         old = self._market_meta(name)
         entry = next((item for item in self._iter_entries() if item[1] == name), None)
         operation = await self._market_journal.begin_replace(
-            name, root, record, expect_installed=expect_installed, config_seed=seed,
+            name, root, record, expect_installed=expect_installed,
         )
         recovery = self._market_recovery = _MarketRecovery(
             name, operation, restoring_previous=entry is not None, previous=old,
@@ -1424,13 +1423,14 @@ class PluginSystem(Interceptor):
                 (package / manifest.entry, name, str(package), "installed"), state, record,
             )
             if candidate.get("loaded"):
-                if not await self._activate_plugin(candidate, publish=False, seed_config=False):
-                    # Recovery reloads the previous version under the same module
-                    # name; release the failed candidate's imports first.
-                    self._unload_plugin(candidate)
+                await self._activate_plugin(candidate, publish=False, seed_config=False)
             error = candidate.get("error")
-            if error is not None and (expect_installed or entry is not None):
-                raise InstallError(f"插件 {name} 激活失败：{error}")
+            if error is not None:
+                if expect_installed or entry is not None:
+                    raise InstallError(f"插件 {name} 激活失败：{error}")
+                # A failed first install may retain its files, never a live hook
+                # or supervised child without a recoverable runtime owner.
+                await self._retire_market_meta(candidate)
             await operation.commit()
         except Exception as exc:
             await self._abort_market_change(recovery, exc)
@@ -1441,6 +1441,12 @@ class PluginSystem(Interceptor):
         self._set_market_meta(name, candidate)
         if candidate.get("loaded"):
             self._publish_plugin(candidate)
+        schema = candidate.get("config_schema")
+        if schema is not None and candidate.get("enabled"):
+            # Mutable configuration is not move evidence. A candidate may
+            # legitimately atomically save it while its code is being validated.
+            # Seed defaults only after code commit, without replacing its save.
+            await self._read_effective_config(name, schema, seed=True)
         warning = await self._clean_market_commit(recovery)
         if error is not None:
             detail = f"插件 {name} 文件已安装，但激活失败：{error}"
@@ -1461,7 +1467,9 @@ class PluginSystem(Interceptor):
         if not installed.exists() and not installed.is_symlink():
             raise PluginNotFound(f"插件未安装: {name}")
         self._check_market_namespace(name)
-        operation = await self._market_journal.begin_uninstall(name, delete_config=delete_config, delete_data=delete_data)
+        operation = await self._market_journal.begin_uninstall(
+            name, delete_config=delete_config, delete_data=delete_data, defer_mutable=True,
+        )
         recovery = self._market_recovery = _MarketRecovery(
             name, operation, restoring_previous=True, previous=self._market_meta(name),
         )
@@ -1508,10 +1516,26 @@ class PluginSystem(Interceptor):
             raise PluginNamespaceConflict(f"插件模块名冲突: {name} 与 {other}")
 
     async def _retire_market_meta(self, meta: dict | None) -> None:
-        if meta is not None and meta.get("loaded"):
+        from mohobot.services.llm_tools import registry
+
+        if meta is None or not (meta.get("loaded") or meta.get("_startup_attempted") or meta.get("_hook_task")):
+            return
+        owner = str(meta.get("name", ""))
+        ready = meta.get("_ready", False)
+        # Close both entry points before the first await. Failed pre-retirement
+        # drains may reopen the old instance; once teardown begins they may not.
+        states = {owner: registry.block_owner(owner)}
+        meta["_ready"] = False
+        try:
+            await registry.wait_for_owner(owner)
             await self._pause_dispatches((meta,))
-            await self._retire_plugin(meta)
-            self._unload_plugin(meta)
+        except BaseException:
+            if not meta.get("_retiring") and not self._admission_closed:
+                meta["_ready"] = ready
+                registry.restore_owner_activity(states)
+            raise
+        await self._retire_plugin(meta)
+        self._unload_plugin(meta)
 
     def _load_market_target(self, entry, state, record) -> dict:
         path, name, directory, source = entry
@@ -1535,7 +1559,7 @@ class PluginSystem(Interceptor):
         if meta.get("loaded"):
             activated = await self._activate_plugin(meta)
             if not activated:
-                self._unload_plugin(meta)
+                await self._retire_market_meta(meta)
                 raise MarketRecoveryError(
                     f"插件 {name} 原版本激活失败，保留事务恢复状态：{meta.get('error')}"
                 )
@@ -1550,13 +1574,17 @@ class PluginSystem(Interceptor):
         # A failed startup may still own tasks. Never rename files until that
         # exact candidate has drained; a later retry will resume here.
         candidate = recovery.candidate
-        if candidate is not None and candidate.get("loaded") and candidate.get("_retiring"):
+        if candidate is not None and candidate.get("_retiring"):
             candidate["error"] = f"插件市场事务待恢复 ({recovery.operation.path.name})：{error}"
             self._set_market_meta(recovery.name, candidate)
             raise MarketRecoveryError(candidate["error"]) from error
         try:
             await self._finish_market_recovery()
         except Exception as exc:
+            candidate = recovery.candidate
+            if candidate is not None:
+                candidate["error"] = f"插件市场事务待恢复：{error}；{exc}"
+                self._set_market_meta(recovery.name, candidate)
             raise MarketRecoveryError(f"插件 {recovery.name} 事务待恢复：{error}；{exc}") from exc
         if isinstance(error, InstallError) and recovery.operation.intent.decision == "rolled_back":
             fallback = self._market_meta(recovery.name)
@@ -1583,6 +1611,10 @@ class PluginSystem(Interceptor):
         if recovery.restoring_previous and not shutting_down:
             await self._restore_market_target(recovery)
             recovery.restoring_previous = False
+        elif operation.intent.decision == "rolled_back":
+            # A failed first install has no predecessor to replace the pending
+            # candidate entry. It must not survive as a phantom installed owner.
+            self._set_market_meta(recovery.name, None)
         try:
             await operation.cleanup()
         except MarketRecoveryError as exc:

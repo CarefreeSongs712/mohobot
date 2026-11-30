@@ -477,3 +477,76 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+async def test_ban_failure_retains_schedule_and_retries_after_recovery():
+    with tempfile.TemporaryDirectory() as td:
+        store = _BanStore(raises=True)
+        llm, sent, appended = _Llm(), [], []
+        engine, now = await _make_engine(
+            td, instance=_instance(), llm=llm, sent=sent, appended=appended,
+            ban_store=store)
+        await _seed_due(engine, now[0])
+        await engine.tick()
+        entry = (await engine._read_sessions()).get("bot_001:123")
+        assert entry is not None, "a transient ban query failure must not delete tracking"
+        assert entry["unanswered_count"] == 0 and entry["last_message_time"] == 1.0
+        assert entry["next_trigger_time"] > now[0]
+        assert not sent and llm.calls == 0
+        store.raises = False
+        now[0] = entry["next_trigger_time"]
+        await engine.tick()
+        assert llm.calls == 1 and len(sent) == 1
+
+
+async def test_ban_failure_after_generation_retains_schedule_without_sending():
+    with tempfile.TemporaryDirectory() as td:
+        store = _BanStore()
+        llm = _Llm(on_chat=lambda: setattr(store, "raises", True))
+        sent, appended = [], []
+        engine, now = await _make_engine(
+            td, instance=_instance(), llm=llm, sent=sent, appended=appended,
+            ban_store=store)
+        await _seed_due(engine, now[0])
+        await engine.tick()
+        entry = (await engine._read_sessions()).get("bot_001:123")
+        assert entry is not None, "unknown ban status after generation is not a confirmed ban"
+        assert entry["next_trigger_time"] > now[0]
+        assert entry["unanswered_count"] == 0
+        assert llm.calls == 1 and not sent and not appended
+
+
+async def test_ban_failure_does_not_overwrite_message_received_during_check():
+    for before_generation in (True, False):
+        with tempfile.TemporaryDirectory() as td:
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            class GatedBan:
+                calls = 0
+
+                async def is_banned(self, key, target):
+                    self.calls += 1
+                    if self.calls == (1 if before_generation else 2):
+                        entered.set()
+                        await release.wait()
+                        raise RuntimeError("temporary ban query fault")
+                    return False, ""
+
+            llm, sent, appended = _Llm(), [], []
+            engine, now = await _make_engine(
+                td, instance=_instance(), llm=llm, sent=sent, appended=appended,
+                ban_store=GatedBan())
+            await _seed_due(engine, now[0])
+            task = asyncio.create_task(engine.tick())
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                now[0] += 1
+                await engine.on_private_message("bot_001", "123", "new message")
+                expected = (await engine._read_sessions())["bot_001:123"].copy()
+                release.set()
+                await asyncio.wait_for(task, 2)
+                assert (await engine._read_sessions())["bot_001:123"] == expected
+                assert not sent
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)

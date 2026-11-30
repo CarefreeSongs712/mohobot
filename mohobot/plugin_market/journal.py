@@ -153,11 +153,11 @@ class MarketJournal:
         if not _NAME.fullmatch(name):
             raise InstallError("非法插件名")
 
-    def _begin(self, intent: _Intent, candidate: Path | None = None, config_seed: dict | None = None) -> MarketOperation:
+    def _begin(self, intent: _Intent, candidate: Path | None = None, config_seed: dict | None = None, *, op_id: str | None = None) -> MarketOperation:
         if self._enumerate():
             raise ValueError("前一市场事务尚未清理")
         self.root.mkdir(parents=True, exist_ok=True)
-        op_id = uuid4().hex
+        op_id = op_id or uuid4().hex
         active = self.root / op_id
         operation = MarketOperation(self, active, intent)
         if intent.kind == "uninstall" and _stat(operation.recycle_path) is not None:
@@ -203,7 +203,7 @@ class MarketJournal:
         except (OSError, ValueError) as exc:
             raise self._error(exc) from exc
 
-    async def begin_uninstall(self, name: str, *, delete_config: bool, delete_data: bool) -> MarketOperation:
+    async def begin_uninstall(self, name: str, *, delete_config: bool, delete_data: bool, defer_mutable: bool = False) -> MarketOperation:
         self._check_name(name)
         try:
             live = await thread_until_done(_stamp, self.plugins_dir / name)
@@ -218,6 +218,15 @@ class MarketJournal:
 
             old = (await load_sources_strict(self.data_dir)).get(name)
             intent = _Intent(name, "uninstall", "pending", old, None, await thread_until_done(stamps))
+            if defer_mutable:
+                # Preflight only. A running plugin may atomically replace its
+                # config during retirement. No durable move evidence exists yet.
+                await thread_until_done(self._enumerate)
+                operation = MarketOperation(self, self.root / uuid4().hex, intent, started=False)
+                if await thread_until_done(_stat, operation.recycle_path) is not None:
+                    raise FileExistsError(f"事务目标已存在: {operation.recycle_path}")
+                operation._mutable_selection = (delete_config, delete_data)
+                return operation
             return await thread_until_done(self._begin, intent)
         except (OSError, ValueError) as exc:
             raise self._error(exc) from exc
@@ -247,11 +256,13 @@ class MarketJournal:
 
 
 class MarketOperation:
-    def __init__(self, journal: MarketJournal, path: Path, intent: _Intent) -> None:
+    def __init__(self, journal: MarketJournal, path: Path, intent: _Intent, *, started: bool = True) -> None:
         self.journal = journal
         self.path = path
         self.intent = intent
         self._cleanup_renamed = False
+        self._started = started
+        self._mutable_selection = (False, False)
 
     @property
     def recycle_path(self) -> Path:
@@ -337,10 +348,29 @@ class MarketOperation:
     async def _replace_source(self, current: Record, desired: Record) -> None:
         await replace_source_record(self.journal.data_dir, self.intent.name, expected=current, record=desired)
 
+    def _start_uninstall(self) -> None:
+        # Called only after the runtime owner and every writer has drained.
+        if _stamp(self.journal.plugins_dir / self.intent.name) != self.intent.stamps["old"]:
+            raise ValueError("卸载插件目录在退休期间被替换")
+        delete_config, delete_data = self._mutable_selection
+        data, name = self.journal.data_dir, self.intent.name
+        stamps = {
+            **self.intent.stamps,
+            "config": _stamp(data / "plugins_config" / f"{name}.json", directory=False) if delete_config else None,
+            "data": _stamp(data / "plugins_data" / name) if delete_data else None,
+            "legacy": _stamp(data / "plugin_data" / name) if delete_data else None,
+        }
+        intent = replace(self.intent, stamps=stamps)
+        self.journal._begin(intent, op_id=self.path.name)
+        self.intent = intent
+        self._started = True
+
     async def apply(self) -> None:
         try:
             if self.intent.decision != "pending" or (current := await self._source()) not in (self.intent.old, self.intent.new):
                 raise ValueError("事务状态或来源记录已改变")
+            if not self._started:
+                await thread_until_done(self._start_uninstall)
             await thread_until_done(self._apply_files)
             await self._replace_source(current, self.intent.new)
         except (OSError, ValueError) as exc:
@@ -361,6 +391,11 @@ class MarketOperation:
         try:
             if self.intent.decision != "pending" or (current := await self._source()) not in (self.intent.old, self.intent.new):
                 raise ValueError("无法回退：事务状态或来源记录已改变")
+            if not self._started:
+                # No journal or live move was published. A process exit here
+                # needs no recovery and must not pin mutable pre-retirement IDs.
+                self.intent = replace(self.intent, decision="rolled_back")
+                return
             await thread_until_done(self._rollback_files)
             await self._replace_source(current, self.intent.old)
             await thread_until_done(self._write_decision, "rolled_back")
@@ -405,6 +440,10 @@ class MarketOperation:
         _discard(done)
 
     async def cleanup(self) -> None:
+        if not self._started:
+            if self.intent.decision == "pending":
+                raise self.journal._error(ValueError("未完成的事务不能清理"), self.path)
+            return
         try:
             if self.intent.decision == "pending":
                 raise ValueError("未完成的事务不能清理")

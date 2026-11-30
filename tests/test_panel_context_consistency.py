@@ -265,8 +265,10 @@ async def test_restore_rejects_corrupted_contexts_backup(tmp_path):
         auth = await _login(client)
         for label, files in corrupt_cases.items():
             payload = _zip_bytes({
-                "contexts/bot_001/private/1001/" + name: content
-                for name, content in files.items()
+                **{"contexts/bot_001/private/1001/" + name: content
+                   for name, content in files.items()},
+                "mohobot-backup.json": json.dumps(
+                    {"format": "mohobot-data-backup", "version": 2}),
             })
             response = await _restore(client, auth, payload, ["contexts"])
             assert response.status_code == 400, f"{label}: {response.text}"

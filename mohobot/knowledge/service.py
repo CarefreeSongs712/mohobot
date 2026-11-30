@@ -76,7 +76,7 @@ class KnowledgeService:
         self._retired_tasks: dict[asyncio.Task, Any] = {}  # 延迟关闭任务 → 旧 provider(#137)
         # 旧 provider 在途使用计数: 延迟关闭前必须清零, 避免关掉正在请求的客户端(#158 N3)
         self._provider_inflight: dict[Any, int] = {}
-        self._identity_rebuild_at: float = 0.0  # 上次身份自愈重建时间(monotonic, #158 N4)
+        self._identity_rebuild_at: float | None = None  # 上次自愈时间；None 表示尚未尝试
         self._lock = asyncio.Lock()          # reindex 互斥
         self._chunks: list[dict] = []        # 与矩阵行一一对应
         self._matrix: np.ndarray | None = None
@@ -355,7 +355,12 @@ class KnowledgeService:
         # 旧索引只有模型名时无法证明服务来源；缺失指纹也必须重嵌，不能把
         # 来源不明的旧向量直接标成当前空间。同名换端点(甚至同维)同样重嵌。
         identity_changed = stored_fingerprint != fingerprint
-        reembed_all = model_changed or identity_changed
+        # 旧逐文件提交协议可能在失败后留下“旧指纹+混合向量”；仅指纹相同
+        # 不能证明旧库完整。第一次升级到原子发布协议时完整重嵌一次。
+        generation_protocol = await asyncio.to_thread(
+            self._store.get_meta, "embedding_generation_protocol",
+        )
+        reembed_all = model_changed or identity_changed or generation_protocol != "atomic-v1"
 
         # 待重嵌文件: 新文件 / mtime+size 变化 / 强制 / embedding 向量空间变更
         changed = [
@@ -365,53 +370,44 @@ class KnowledgeService:
         ]
         removed = [path for path in stored if path not in file_states]
 
-        embedded_count = 0
-        if changed:
-            pending: list[tuple[str, Chunk]] = [
-                (path, chunk) for path in changed for chunk in all_chunks[path]
-            ]
-            if pending:
-                # 嵌入输入带标题(标题不含在正文里, 带上才能命中"按名字搜"的查询)
-                vectors = await embed_in_batches(
-                    embedding,
-                    [f"{c.title}\n{c.text}" for _, c in pending],
-                )
-                by_file: dict[str, list[dict]] = {}
-                for (path, chunk), vec in zip(pending, vectors):
-                    by_file.setdefault(path, []).append({
-                        "chunk_id": chunk.chunk_id,
-                        "title": chunk.title,
-                        "text": chunk.text,
-                        "embedding": np.asarray(vec, dtype=np.float32).tobytes(),
-                    })
-                indexed_at = _now()
-                for path in changed:
-                    rows = by_file.get(path, [])
-                    mtime, size = file_states[path]
-                    await asyncio.to_thread(
-                        self._store.replace_file,
-                        path, mtime, size, rows,
-                        embed_model, indexed_at,
-                    )
-                    embedded_count += len(rows)
-            else:
-                # 文件被清空/只剩跳过文件: 也要刷新 files 状态, 避免残留
-                for path in changed:
-                    if path not in all_chunks or not all_chunks[path]:
-                        mtime, size = file_states[path]
-                        await asyncio.to_thread(
-                            self._store.replace_file,
-                            path, mtime, size, [],
-                            embed_model, _now(),
-                        )
-        for path in removed:
-            await asyncio.to_thread(self._store.remove_file, path)
-
-        await asyncio.to_thread(self._store.set_meta, "embedding_model", embed_model)
-        await asyncio.to_thread(
-            self._store.set_meta, "embedding_fingerprint", fingerprint,
-        )
-        await asyncio.to_thread(self._store.set_meta, "last_indexed_at", _now())
+        by_file: dict[str, list[dict]] = {}
+        pending: list[tuple[str, Chunk]] = [
+            (path, chunk) for path in changed for chunk in all_chunks[path]
+        ]
+        if pending:
+            # 先在事务外完成网络嵌入；持久化阶段只发布已完整准备好的结果。
+            vectors = await embed_in_batches(
+                embedding, [f"{c.title}\n{c.text}" for _, c in pending],
+            )
+            for (path, chunk), vec in zip(pending, vectors):
+                by_file.setdefault(path, []).append({
+                    "chunk_id": chunk.chunk_id, "title": chunk.title,
+                    "text": chunk.text,
+                    "embedding": np.asarray(vec, dtype=np.float32).tobytes(),
+                })
+        replacements = [
+            (path, *file_states[path], by_file.get(path, [])) for path in changed
+        ]
+        embedded_count = sum(len(rows) for rows in by_file.values())
+        # 取消 asyncio await 不会停止 SQLite 线程。排空它之前继续持有 reindex
+        # 锁和 provider 租约，禁止旧线程在下一轮发布后再写入旧空间的数据。
+        commit = asyncio.create_task(asyncio.to_thread(
+            self._store.replace_generation, replacements, removed,
+            embed_model, fingerprint, _now(),
+        ))
+        cancelled = False
+        while not commit.done():
+            try:
+                await asyncio.shield(commit)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                break
+        if cancelled:
+            if not commit.cancelled():
+                commit.exception()  # 消费线程异常，取消仍按取消传播。
+            raise asyncio.CancelledError
+        commit.result()
         await asyncio.to_thread(self._refresh_lookup)
         await self._load_matrix(embedding_identity)
 
@@ -745,7 +741,8 @@ class KnowledgeService:
         if self._state["indexing"]:
             return
         now = time.monotonic()
-        if now - self._identity_rebuild_at < _IDENTITY_REBUILD_COOLDOWN:
+        if self._identity_rebuild_at is not None and \
+                now - self._identity_rebuild_at < _IDENTITY_REBUILD_COOLDOWN:
             return
         self._identity_rebuild_at = now
         logger.info("知识库 provider 身份与索引不符, 后台触发重建自愈")

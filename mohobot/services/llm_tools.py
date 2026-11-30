@@ -33,6 +33,7 @@ class PluginToolStage:
     state_path: Path
     tools: dict[str, LLMTool] = field(default_factory=dict)
     admission_closed: Callable[[], bool] | None = None
+    sealed: bool = False
 
 
 _registration_stage: ContextVar[PluginToolStage | None] = ContextVar(
@@ -95,6 +96,7 @@ class LLMToolRegistry:
         self._owner_drained: dict[str, asyncio.Event] = {}
         self._owner_tasks: dict[str, dict[asyncio.Task[Any], int]] = {}
         self._owner_drain_timeout = 5.0
+        self._reserved_tools: dict[str, PluginToolStage] = {}
 
     def new_plugin_stage(
         self, owner: str, state_path: str | Path, *,
@@ -148,12 +150,27 @@ class LLMToolRegistry:
                 self._tools[name] = tool
                 self._owners[name] = owner
 
+    def reserve_plugin_stage(self, stage: PluginToolStage) -> None:
+        """Seal and reserve names without exposing handlers before disk commit."""
+        if stage.registry is not self:
+            raise ValueError("plugin tool stage belongs to a different registry")
+        for name in stage.tools:
+            if name in self._tools and self._owners.get(name) != stage.owner:
+                raise ValueError(f"duplicate LLM tool: {name}")
+            reserved = self._reserved_tools.get(name)
+            if reserved is not None and reserved is not stage:
+                raise ValueError(f"reserved LLM tool: {name}")
+        for name in stage.tools:
+            self._reserved_tools[name] = stage
+        stage.sealed = True
+
     def commit_plugin_stage(self, stage: PluginToolStage) -> None:
         if stage.registry is not self:
             raise ValueError("plugin tool stage belongs to a different registry")
         for name in stage.tools:
             if name in self._tools and self._owners.get(name) != stage.owner:
                 raise ValueError(f"duplicate LLM tool: {name}")
+        self.reserve_plugin_stage(stage)
         self.unregister_owner(stage.owner)
         self._owner_state_paths[stage.owner] = stage.state_path
         if stage.admission_closed is not None:
@@ -162,13 +179,21 @@ class LLMToolRegistry:
             self._tools[name] = tool
             self._owners[name] = stage.owner
         self.activate_owner(stage.owner)
+        for name in stage.tools:
+            if self._reserved_tools.get(name) is stage:
+                self._reserved_tools.pop(name)
 
-    @staticmethod
-    def discard_plugin_stage(stage: PluginToolStage) -> None:
+    def discard_plugin_stage(self, stage: PluginToolStage) -> None:
+        for name in stage.tools:
+            if self._reserved_tools.get(name) is stage:
+                self._reserved_tools.pop(name)
+        stage.sealed = True
         stage.tools.clear()
 
-    def block_owner(self, owner: str) -> None:
+    def block_owner(self, owner: str) -> bool:
+        was_inactive = owner in self._inactive_owners
         self._inactive_owners.add(owner)
+        return was_inactive
 
     async def _wait_for_owner(self, owner: str) -> None:
         if self._owner_inflight.get(owner, 0) <= 0:
@@ -290,12 +315,16 @@ class LLMToolRegistry:
             raise ValueError(f"invalid LLM tool name: {name!r}")
         stage = _registration_stage.get()
         if stage is not None and stage.registry is self:
+            if stage.sealed:
+                raise RuntimeError("plugin tool stage is already sealed")
             if name in stage.tools:
                 raise ValueError(f"duplicate LLM tool: {name}")
             if name in self._tools and self._owners.get(name) != stage.owner:
                 raise ValueError(f"duplicate LLM tool: {name}")
             stage.tools[name] = tool
             return
+        if name in self._reserved_tools:
+            raise ValueError(f"reserved LLM tool: {name}")
         if name in self._tools:
             raise ValueError(f"duplicate LLM tool: {name}")
         self._tools[name] = tool

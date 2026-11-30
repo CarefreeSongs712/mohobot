@@ -959,7 +959,16 @@ class DatabaseService(
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 transaction_started = True
-                current_rows = conn.execute("SELECT * FROM emoji").fetchall()
+                # sync_index 不删除未提供的记录，只需加载目标；逐图重建不能
+                # 每次全扫图库。分块避免大批导入超过 SQLite 参数上限。
+                desired_keys = list(desired_index)
+                current_rows = []
+                for start in range(0, len(desired_keys), 400):
+                    batch = desired_keys[start:start + 400]
+                    marks = ",".join("?" for _ in batch)
+                    current_rows.extend(conn.execute(
+                        f"SELECT * FROM emoji WHERE path IN ({marks})", batch,
+                    ).fetchall())
                 current_index: dict[str, dict[str, Any]] = {
                     row["path"]: dict(row) for row in current_rows
                 }

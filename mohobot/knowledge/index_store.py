@@ -99,42 +99,62 @@ class KnowledgeIndexStore:
             ).fetchall()
         return {path: (float(mtime or 0), int(size or 0)) for path, mtime, size in rows}
 
+    @staticmethod
+    def _replace_file_rows(conn, path, mtime, size, rows, model, indexed_at):
+        conn.execute("DELETE FROM chunks WHERE source = ?", (path,))
+        for row in rows:
+            conn.execute(
+                "INSERT OR REPLACE INTO chunks"
+                "(chunk_id, source, title, text, embedding, model, indexed_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (row["chunk_id"], path, row.get("title", ""),
+                 row.get("text", ""), row.get("embedding"), model, indexed_at),
+            )
+        conn.execute(
+            "INSERT INTO files(path, mtime, size, chunk_count, indexed_at) "
+            "VALUES(?, ?, ?, ?, ?) "
+            "ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime, "
+            "size = excluded.size, chunk_count = excluded.chunk_count, "
+            "indexed_at = excluded.indexed_at",
+            (path, mtime, size, len(rows), indexed_at),
+        )
+
     def replace_file(
         self, path: str, mtime: float, size: int,
         rows: list[dict], model: str, indexed_at: str,
     ) -> None:
-        """原子替换一个文件的索引: 删旧 chunks → 插新 chunks + files 行。
+        """原子替换一个文件的 chunks 与文件状态。"""
+        with self._lock:
+            conn = self._require_conn()
+            with conn:
+                conn.execute("BEGIN")
+                self._replace_file_rows(conn, path, mtime, size, rows, model, indexed_at)
 
-        rows: [{chunk_id, title, text, embedding(bytes)}]。
+    def replace_generation(
+        self, replacements: list[tuple[str, float, int, list[dict]]],
+        removed: list[str], model: str, fingerprint: str, indexed_at: str,
+    ) -> None:
+        """短事务发布完整增量与其身份；任何文件或元数据失败均回滚整代。
+
+        网络/embedding 在调用前完成，锁内只有 SQLite 写入。不能逐文件提交后
+        最后才写 fingerprint，否则失败的端点切换会把不同空间持久化在一起。
         """
         with self._lock:
             conn = self._require_conn()
-            try:
-                conn.execute("BEGIN")
-                conn.execute("DELETE FROM chunks WHERE source = ?", (path,))
-                for row in rows:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO chunks"
-                        "(chunk_id, source, title, text, embedding, model, indexed_at) "
-                        "VALUES(?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            row["chunk_id"], path, row.get("title", ""),
-                            row.get("text", ""), row.get("embedding"),
-                            model, indexed_at,
-                        ),
-                    )
-                conn.execute(
-                    "INSERT INTO files(path, mtime, size, chunk_count, indexed_at) "
-                    "VALUES(?, ?, ?, ?, ?) "
-                    "ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime, "
-                    "size = excluded.size, chunk_count = excluded.chunk_count, "
-                    "indexed_at = excluded.indexed_at",
-                    (path, mtime, size, len(rows), indexed_at),
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for path, mtime, size, rows in replacements:
+                    self._replace_file_rows(conn, path, mtime, size, rows, model, indexed_at)
+                for path in removed:
+                    conn.execute("DELETE FROM chunks WHERE source = ?", (path,))
+                    conn.execute("DELETE FROM files WHERE path = ?", (path,))
+                conn.executemany(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [("embedding_model", model), ("embedding_fingerprint", fingerprint),
+                     ("embedding_generation_protocol", "atomic-v1"),
+                     ("last_indexed_at", indexed_at)],
                 )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
 
     def remove_file(self, path: str) -> None:
         with self._lock:
