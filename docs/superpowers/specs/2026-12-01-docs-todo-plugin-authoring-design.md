@@ -1,6 +1,6 @@
 # 文档体系收口与插件市场作者指南设计
 
-> 状态：已批准·实施中 · 日期：2026-12-01（Asia/Shanghai）
+> 状态：已批准·实施中 · 日期：2026-12-01（Asia/Shanghai） · 交付：#204、#205
 > 基线：`origin/dev` `432d7a38c76414b3bed7ae32495db93cf85099af`
 > 范围：TODO 与文档治理、插件市场使用指南、社区插件制作与提交要求、插件包校验脚本。本文不授权合并、发布、部署或修改生产；交付物为两个面向 `dev` 的 PR。
 
@@ -8,10 +8,10 @@
 
 以下问题按 2026-12-01 的仓库与 GitHub 记录核实，不沿用旧文档结论：
 
-1. `TODO.md` 的核对基点停在 `dev=de8cb0e`，而 `dev` 已到 `432d7a3`（#198/#200/#202 等已合入）；`#135`、`#176` 已关闭却仍在「未完成」区并附拆分建议；`#105` 实际是已合并的 PR 而不是 issue；`#201`（DRAFT）与 `#203`（OPEN，评审为 CHANGES_REQUESTED）在活动项中无入口。
+1. `TODO.md` 的核对基点停在 `dev=de8cb0e`，而 `dev` 已到 `432d7a3`（#198/#200/#202 等已合入）；`#135`、`#176` 已关闭却仍在「未完成」区并附拆分建议；`#105` 实际是已合并的 PR 而不是 issue；`#201`、`#203` 在活动项中无入口（状态一律以 GitHub 为准，文档不复制状态词）。
 2. `HANDOVER.md` 与 `CONTRIBUTING.md` 的文档职责表与 TODO 有重叠，但没有「何时更新、谁负责、如何核实」的规则，导致快照过期后无人发现。
 3. `docs/designs/` 与 `docs/superpowers/` 的状态行格式不统一（`已确认`、`提案（未实现）`、`已实现于本地分支` 混用），且没有统一索引；读者无法判断历史设计是否已交付。
-4. 插件市场文档缺少两个视角：使用者如何安装/更新/卸载/换源/排障，以及社区作者如何制作并通过审核上架。现有 [PLUGIN-MARKET.md](../../PLUGIN-MARKET.md) 是机制与事务文档，[PLUGIN-API.md](../../PLUGIN-API.md) 是契约文档。另外 [PLUGIN-MARKET.md](../../PLUGIN-MARKET.md) 第 88 行称外置仓库 CI「检出主仓库并设置 `PYTHONPATH`」，与实际外置仓库（如 anysearch 当前 `main`）只跑 ruff/compileall/pytest 不符。
+4. 插件市场文档缺少两个视角：使用者如何安装/更新/卸载/换源/排障，以及社区作者如何制作并通过审核上架。现有 [PLUGIN-MARKET.md](../../PLUGIN-MARKET.md) 是机制与事务文档，[PLUGIN-API.md](../../PLUGIN-API.md) 是契约文档。另外 [PLUGIN-MARKET.md](../../PLUGIN-MARKET.md) 的「外部仓库发布」小节称外置仓库 CI「检出主仓库并设置 `PYTHONPATH`」，与实际外置仓库（如 anysearch 当前 `main`）只跑 ruff/compileall/pytest 不符。
 5. 插件包规则散落在 `mohobot/plugins/manifest.py`、`mohobot/plugins/installer.py`、`mohobot/plugins/market.py` 与文档中，作者没有可执行的本地/CI 检查手段。
 
 目标：
@@ -57,10 +57,10 @@
 
 - 已关闭 issue（`#135`、`#176`、`#167`、`#105`）移入 §2/§3，注释交付 PR；`#105` 更正为 PR 引用。
 - 仅保留 `#137`、`#143` 为活动 issue。
-- `#201`、`#203` 只作为「处理复审发现的动作」出现在 §1.3，状态链接 GitHub，不写实时 PR/CI 状态。
+- `#201`、`#203` 只作为「处理复审发现的动作」出现在 §1.4，状态链接 GitHub，不写实时 PR/CI 状态。
 - 历史性能基准（history flush、prompt 缓存命中）移入 §3 并保留日期与边界。
 
-核对基点：2026-12-01，`dev=432d7a3`；开放 issue 仅 `#137`、`#143`；`#201` DRAFT、`#203` OPEN（CHANGES_REQUESTED）。
+核对基点：2026-12-01，`dev=432d7a3`；当时开放 issue 仅 `#137`、`#143`；`#201`、`#203` 只作为复审观察入口出现，状态以 GitHub 为准（不写 DRAFT/OPEN/评审状态词）。
 
 ## 4. 设计/计划状态与索引
 
@@ -77,7 +77,7 @@
 
 规则：
 
-- `docs/designs/*.md`、`docs/designs/specs/*.md`、`docs/superpowers/specs/*.md`、`docs/superpowers/plans/*.md` 首部统一加 `> 状态：… · 日期：… · 基线/交付：…`；已有状态行的就地统一格式，已有正文不动。
+- `docs/designs/*.md`、`docs/designs/specs/*.md`、`docs/superpowers/specs/*.md`、`docs/superpowers/plans/*.md` 首部统一加 `> 状态：… · 日期：… · 交付：…`；已有状态行的就地统一格式，已有正文不动。
 - `docs/DESIGN-INDEX.md` 为唯一汇总表（文档、类型、状态、日期、基线/交付、说明），新建 spec/plan 时同 PR 登记。
 - 无法确认交付 PR 的，状态写 `已实现·已合入（dev）` 并在说明中指向代码/提交范围，不猜 PR 号。
 - 历史设计稿不删除、不改写成「当前状态」（沿用 `CONTRIBUTING.md` 既有规则）。
@@ -96,7 +96,7 @@
 | `docs/superpowers/specs/2026-11-23-plugin-entry-root-design.md` | 已实现·已合入 | #171 |
 | `docs/superpowers/specs/2026-11-23-plugin-market-transaction-design.md` | 已实现·已合入 | #172 |
 | `docs/superpowers/specs/2026-11-24-market-runtime-recovery-design.md` | 已实现·已合入 | #172 批次（dev 历史） |
-| `docs/superpowers/specs/2026-11-30-n1-n2-maintenance-barriers-design.md` | 已实现·待合入 | PR #203（评审中） |
+| `docs/superpowers/specs/2026-11-30-n1-n2-maintenance-barriers-design.md` | 未入库 | 本地候选分支 `bugfix/release201-n1-n2-maintenance`（`4dc1dd1`，未推送、无 PR）；推送开 PR 后改为「已实现·待合入」 |
 | `docs/superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md` | 已批准·实施中 | 本设计（两个文档/工具 PR） |
 | `docs/superpowers/plans/2026-11-23-plugin-config-save-implementation.md` | 已实现·已合入 | #170 |
 | `docs/superpowers/plans/2026-11-23-plugin-entry-root-implementation.md` | 已实现·已合入 | #171 |
@@ -124,12 +124,12 @@
 - CLI：`check_plugin_package.py PATH [--json] [--strict]`；`PATH` 可为插件目录或 release 压缩包。
 - 复用宿主规则：插入仓库根到 `sys.path` 后使用 `mohobot.plugins.manifest.parse_manifest`、`check_compatibility`、`mohobot.plugins.installer` 的大小/路径常量与包根判定，不复制正则与上限。
 - 分级输出：
-  - `error`（退出码 1）：安装/加载会被拒绝的项，以及安全红线（密钥、私钥、恶意路径、符号链接、超限）。
-  - `warn`：上架审核必须项与推荐项（README/LICENSE/tests/schema/依赖说明/导入边界等）。
+  - `error`（退出码 1）：安装/加载会被拒绝的项，以及安全红线（密钥、私钥、恶意路径、符号链接、超限）；目录模式按文件总大小校验 100 MiB 解压上限；损坏 zip 归为 `archive/invalid`。
+  - `warn`：上架审核必须项与推荐项（README/LICENSE/tests/schema/依赖说明/导入边界等）；文档占位符（如 `sk-xxxx…`、`AKIA…EXAMPLE`）降级为 warn。
   - 通过：其余检查。
-- `--strict` 把 `warn` 视为失败；`--json` 输出机器可读结果；仅读取，不写插件目录；压缩包解压到系统临时目录并在结束时清理。
+- `--strict` 把 `warn` 视为失败（`layout/dir_name` 目录名提示豁免，因为它只表示本地检出/自动归档目录形态，不影响安装）；`--json` 输出机器可读结果；仅读取，不写插件目录；压缩包解压到系统临时目录并在结束时清理。
 - 输出包含清单摘要、严重级别分组、压缩包 SHA256（便于填索引）、结论；退出码 `0` 通过、`1` 存在 `error`（或 strict 下 `warn`）、`2` 用法/环境错误。
-- 测试：`tests/test_plugin_package_check.py` 用临时目录覆盖合法包、非法清单字段、缺失 LICENSE/README/tests、坏 schema、密钥模式、非 async 钩子、`mohobot` 内部导入、zip 越界与符号链接、合法 zip（含 SHA256）、`--strict` 与 `--json`。
+- 测试：`tests/test_plugin_package_check.py` 用临时目录覆盖合法包、非法清单字段、缺失 LICENSE/README/tests、坏 schema、密钥与占位符、非 async 钩子与基类钩子、`mohobot` 内部导入、目录超限、损坏 zip、zip 越界与符号链接、合法 zip（含 SHA256）、`--strict`（含目录名豁免）与 `--json`。
 
 ## 8. 文档同步点
 
@@ -139,7 +139,8 @@
 | `docs/HANDOVER.md` | 职责表新增 `PLUGIN-MARKET-GUIDE`、`PLUGIN-AUTHORING`、`DESIGN-INDEX`；更新 TODO 描述；补文档更新责任一句 |
 | `CONTRIBUTING.md` | 文档职责段加入 `DESIGN-INDEX` 与更新规则（行为变更同步文档、release PR 前刷新 TODO、新 spec/plan 登记索引） |
 | `docs/PLUGINS.md` | 顶部加作者指南入口 |
-| `docs/PLUGIN-MARKET.md` | 顶部加使用/作者入口；第 88 行外部仓库 CI 表述改为「基础三件套强制 + 包校验脚本推荐」并链接作者指南 |
+| `docs/PLUGIN-MARKET.md` | 顶部加使用/作者入口；「外部仓库发布」小节的 CI 表述改为「基础三件套强制 + 包校验脚本推荐」并链接作者指南 |
+| `docs/SPEC-TEMPLATE.md` | 状态词改为 `DESIGN-INDEX` 的统一枚举 |
 | `docs/PLUGIN-API.md` | 顶部加上架要求入口 |
 | `docs/ADMIN.md` | 插件市场操作入口链接使用指南（如有相关段落） |
 
@@ -154,22 +155,23 @@ PR1（治理，纯文档）：
 
 PR2（插件文档 + 工具）：
 
-- `python -m pytest -q tests/test_plugin_package_check.py`；
+- `python -m pytest -q tests/test_plugin_package_check.py`（32 例，含对抗样例）；
 - `python -m compileall -q scripts/check_plugin_package.py`；
 - `python -m ruff check --select E9,F63,F7 scripts/check_plugin_package.py tests/test_plugin_package_check.py`；
-- 对真实外置插件快照（已有 `metadata.yaml` 的仓库副本）运行脚本，验证通过路径与 SHA256 输出；
+- 对真实外置插件快照（已有 `metadata.yaml` 的仓库副本）运行脚本，验证通过路径与 SHA256 输出；另用损坏 zip、私钥文件、101 MiB 目录做对抗验证；
 - 相对链接与 `git diff --check`；
 - 视耗时运行 `tests/_run_all.py` 全量，并如实报告结果；不把未运行写成通过。
 
 ## 10. 交付与回滚
 
-- 两个分支均以 `dev@432d7a3` 为基线：`docs/todo-and-doc-governance`（PR1）与 `docs/plugin-market-authoring`（PR2），各自独立 PR；不合并、不发布。
+- 两个分支均以 `dev@432d7a3` 为基线：`docs/todo-and-doc-governance`（PR #205）与 `docs/plugin-market-authoring`（PR #204），各自独立 PR；不合并、不发布。
+- 交付后状态由 `docs/DESIGN-INDEX.md` 维护。
 - 全部为文档与新增独立脚本，无运行时路径改动；回滚为 revert 对应 PR。
 - 风险：校验脚本与代码规则漂移（缓解：复用宿主解析器；后续 API/清单变更时同 PR 更新脚本与测试）；TODO 再次过期（缓解：§0 更新规则 + `HANDOVER`/`CONTRIBUTING` 交叉引用）。
 
 ## 11. 自审
 
 - 除模板仓库链接（明确标注 `TEMPLATE_LINK_TBD`，等维护者提供）外无占位。
-- 状态映射、开放 issue、PR 状态均按 2026-12-01 记录核对；不承诺实时。
+- 状态映射、开放 issue 均按 2026-12-01 记录核对，PR 状态只以链接指向 GitHub；不承诺实时。- 「已批准」指本轮对话中维护者的确认，仓库内没有独立审批记录；`DESIGN-INDEX` 的状态行是索引元数据，不是审批凭据。
 - 未新增运行时行为；未授权推送、合并或部署。
 - 每个新增文档都有唯一职责与互链，不重复机制文档内容。

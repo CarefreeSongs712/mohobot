@@ -14,7 +14,7 @@
 | [PLUGIN-MARKET](PLUGIN-MARKET.md) | 官方/自定义源、安装更新卸载事务与恢复、面板接口与发布流程 | 使用者、插件维护者 |
 | [ADMIN](ADMIN.md) | 配置、管理员权限、用户可感知行为与备份边界 | 使用者与管理员 |
 | [CONTRIBUTING](../CONTRIBUTING.md) | 分支/PR、Bug 修复流程与提交前检查 | 代码贡献者 |
-| [SPEC-TEMPLATE](SPEC-TEMPLATE.md) | 跨模块功能/行为变更的规格模板（验收标准/模块/接口） | 功能设计时 |
+| [SPEC-TEMPLATE](SPEC-TEMPLATE.md) | 跨模块功能/行为变更的规格模板（验收标准/模块/接口；状态口径见 [DESIGN-INDEX](DESIGN-INDEX.md)） | 功能设计时 |
 | [DEPLOYMENT](DEPLOYMENT.md) | 新环境部署模板、网络边界和发布前检查 | 经授权的部署操作 |
 | [TODO](../TODO.md) | 需要维护者动作或决策的活动待办、决策记录与已交付索引（更新规则见其 §0） | 维护者规划 |
 | [DESIGN-INDEX](DESIGN-INDEX.md) | `docs/designs/` 与 `docs/superpowers/` 的状态口径、交付依据与索引 | 追溯设计/计划状态时 |

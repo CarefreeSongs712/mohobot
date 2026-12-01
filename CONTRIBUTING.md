@@ -26,7 +26,7 @@
 
 ### 新功能
 
-- 明确目标、场景与验收标准；只有**跨模块、行为有歧义或影响多个入口**时才按 [docs/SPEC-TEMPLATE.md](docs/SPEC-TEMPLATE.md) 写 spec（放 `docs/designs/`，标注草案/已评审），其余直接提 issue/PR。
+- 明确目标、场景与验收标准；只有**跨模块、行为有歧义或影响多个入口**时才按 [docs/SPEC-TEMPLATE.md](docs/SPEC-TEMPLATE.md) 写 spec（放 `docs/designs/`，状态口径见 [docs/DESIGN-INDEX.md](docs/DESIGN-INDEX.md)），其余直接提 issue/PR。
 - 评审后建分支实现；大功能可拆多个 PR。
 
 ### Bug 修复
