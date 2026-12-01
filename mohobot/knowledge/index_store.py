@@ -17,6 +17,8 @@ import threading
 from pathlib import Path
 from typing import Optional
 
+from .chunker import CHUNK_ID_PROTOCOL
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(
     key TEXT PRIMARY KEY,
@@ -100,11 +102,14 @@ class KnowledgeIndexStore:
         return {path: (float(mtime or 0), int(size or 0)) for path, mtime, size in rows}
 
     @staticmethod
-    def _replace_file_rows(conn, path, mtime, size, rows, model, indexed_at):
-        conn.execute("DELETE FROM chunks WHERE source = ?", (path,))
+    def _insert_file_rows(conn, path, mtime, size, rows, model, indexed_at):
         for row in rows:
+            if not isinstance(row.get("chunk_id"), str) or not row["chunk_id"]:
+                raise ValueError("知识块 ID 必须是非空字符串")
+            # 同源旧行由调用方在事务内删除。冲突必须报错回滚，不能静默
+            # REPLACE 另一来源的块或折叠本批中的重复块。
             conn.execute(
-                "INSERT OR REPLACE INTO chunks"
+                "INSERT INTO chunks"
                 "(chunk_id, source, title, text, embedding, model, indexed_at) "
                 "VALUES(?, ?, ?, ?, ?, ?, ?)",
                 (row["chunk_id"], path, row.get("title", ""),
@@ -128,7 +133,8 @@ class KnowledgeIndexStore:
             conn = self._require_conn()
             with conn:
                 conn.execute("BEGIN")
-                self._replace_file_rows(conn, path, mtime, size, rows, model, indexed_at)
+                conn.execute("DELETE FROM chunks WHERE source = ?", (path,))
+                self._insert_file_rows(conn, path, mtime, size, rows, model, indexed_at)
 
     def replace_generation(
         self, replacements: list[tuple[str, float, int, list[dict]]],
@@ -143,16 +149,23 @@ class KnowledgeIndexStore:
             conn = self._require_conn()
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                for path, mtime, size, rows in replacements:
-                    self._replace_file_rows(conn, path, mtime, size, rows, model, indexed_at)
-                for path in removed:
+                paths = [path for path, *_ in replacements]
+                if len(set(paths)) != len(paths) or set(paths).intersection(removed):
+                    raise ValueError("知识源替换/删除列表重复或重叠")
+                # 先退掉本代全部旧来源，再插入完整候选；ID 在被替换/删除
+                # 来源间迁移是合法的，但与本代保留来源冲突必须失败。
+                for path in set(paths).union(removed):
                     conn.execute("DELETE FROM chunks WHERE source = ?", (path,))
+                for path in removed:
                     conn.execute("DELETE FROM files WHERE path = ?", (path,))
+                for path, mtime, size, rows in replacements:
+                    self._insert_file_rows(conn, path, mtime, size, rows, model, indexed_at)
                 conn.executemany(
                     "INSERT INTO meta(key, value) VALUES(?, ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     [("embedding_model", model), ("embedding_fingerprint", fingerprint),
                      ("embedding_generation_protocol", "atomic-v1"),
+                     ("chunk_id_protocol", CHUNK_ID_PROTOCOL),
                      ("last_indexed_at", indexed_at)],
                 )
 

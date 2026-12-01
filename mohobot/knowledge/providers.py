@@ -64,13 +64,37 @@ class EmbeddingProvider:
         vectors: list[list[float]] = []
         for start in range(0, len(texts), _CHUNK_BATCH):
             batch = list(texts[start:start + _CHUNK_BATCH])
-            resp = await self._client.embeddings.create(model=self.model, input=batch)
-            ordered = sorted(resp.data, key=lambda d: d.index)
-            if len(ordered) != len(batch):
+            # SDK 模型解析会把 true/"1" 等原始 JSON 转成 float/int；必须在
+            # 该转换前校验。显式请求 float，避免 SDK 默认 base64 自动解码。
+            resp = await self._client.embeddings.with_raw_response.create(
+                model=self.model, input=batch, encoding_format="float",
+            )
+            try:
+                payload = resp.http_response.json()
+            except (ValueError, UnicodeError) as exc:
+                raise RuntimeError("embedding 响应不是有效 JSON") from exc
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                raise RuntimeError("embedding 响应 data 必须是数组")
+            data = payload["data"]
+            if len(data) != len(batch):
                 raise RuntimeError(
-                    f"embedding 响应数量不符: 期望 {len(batch)}, 得到 {len(ordered)}"
+                    f"embedding 响应数量不符: 期望 {len(batch)}, 得到 {len(data)}"
                 )
-            vectors.extend(item.embedding for item in ordered)
+            ordered: list[list[float] | None] = [None] * len(batch)
+            for item in data:
+                if not isinstance(item, dict):
+                    raise RuntimeError("embedding 响应条目必须是对象")
+                index = item.get("index")
+                if type(index) is not int or not 0 <= index < len(batch):
+                    raise RuntimeError("embedding 响应 index 必须是批内有效整数")
+                if ordered[index] is not None:
+                    raise RuntimeError("embedding 响应 index 重复")
+                vector = item.get("embedding")
+                if not isinstance(vector, list):
+                    raise RuntimeError("embedding 响应向量必须是数组")
+                ordered[index] = vector
+            # 数量、范围、唯一性共同保证 index 恰为 0..len(batch)-1 的排列。
+            vectors.extend(validate_embeddings(ordered, len(batch)))
         return validate_embeddings(vectors, len(texts))
 
     async def close(self) -> None:

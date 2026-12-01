@@ -131,12 +131,15 @@ async def test_native_provider_validates_shape_and_dimensions_across_sdk_batches
             self.calls = 0
             self.vector = vector
             self.embeddings = self
+            self.with_raw_response = self
 
-        async def create(self, *, model, input):
+        async def create(self, *, model, input, encoding_format):
+            assert encoding_format == "float"
             self.calls += 1
             vector = [1.0, 0.0] if self.calls == 1 else self.vector
-            return SimpleNamespace(data=[SimpleNamespace(index=i, embedding=vector)
-                                         for i in range(len(input))])
+            payload = {"data": [{"index": i, "embedding": vector}
+                                for i in range(len(input))]}
+            return SimpleNamespace(http_response=SimpleNamespace(json=lambda: payload))
 
     for invalid in ([1.0, 0.0, 0.0], [], [[1.0, 0.0]], [float("nan"), 0.0],
                     [float("inf"), 0.0], [True, False], [True, 0.0],

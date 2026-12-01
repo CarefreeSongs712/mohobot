@@ -42,7 +42,7 @@ async def _cancelled_publication(gate_name):
         try:
             assert "error" not in await service.reindex()
             original = (service._store.replace_generation if gate_name == "commit_return"
-                        else service._refresh_lookup)
+                        else service._build_lookup)
 
             def delayed(*args):
                 result = original(*args)
@@ -54,7 +54,7 @@ async def _cancelled_publication(gate_name):
             if gate_name == "commit_return":
                 service._store.replace_generation = delayed
             else:
-                service._refresh_lookup = delayed
+                service._build_lookup = delayed
             provider.vector = [0.0, 0.0, 1.0]
             rebuilding = asyncio.create_task(service.reindex(force=True))
             await asyncio.wait_for(entered.wait(), 2)

@@ -28,10 +28,12 @@ import numpy as np
 from loguru import logger
 
 from mohobot.knowledge.chunker import (
-    Chunk, chunk_file, scan_source_dir,
+    CHUNK_ID_PROTOCOL, Chunk, chunk_file, scan_source_dir,
 )
 from mohobot.knowledge.index_store import KnowledgeIndexStore
-from mohobot.knowledge.providers import EmbeddingProvider, RerankProvider, embed_in_batches
+from mohobot.knowledge.providers import (
+    EmbeddingProvider, RerankProvider, embed_in_batches, validate_embeddings,
+)
 
 _EMBEDDING_KEY_ENV = "MOHOBOT_EMBEDDING_API_KEY"
 _RERANK_KEY_ENV = "MOHOBOT_RERANK_API_KEY"
@@ -124,7 +126,9 @@ class KnowledgeService:
             await asyncio.to_thread(self._store.open)
             await asyncio.to_thread(self._refresh_lookup)
         except Exception:
-            # 索引库打不开时回收已建好的 API 客户端再向上抛(main 降级)
+            # lookup 校验也可能在 SQLite 打开后失败；先回收库与已建客户端。
+            await asyncio.to_thread(self._store.close)
+            self._store = None
             await self._close_providers()
             raise
         logger.info(
@@ -360,7 +364,14 @@ class KnowledgeService:
         generation_protocol = await asyncio.to_thread(
             self._store.get_meta, "embedding_generation_protocol",
         )
-        reembed_all = model_changed or identity_changed or generation_protocol != "atomic-v1"
+        embedding_rebuild = model_changed or identity_changed or generation_protocol != "atomic-v1"
+        chunk_id_protocol = await asyncio.to_thread(
+            self._store.get_meta, "chunk_id_protocol",
+        )
+        chunk_id_changed = chunk_id_protocol != CHUNK_ID_PROTOCOL
+        # 旧的分隔符 ID 可能已经覆盖跨源数据；必须从源文件完整重嵌，不能
+        # 仅重标旧行或依赖未变化的 mtime/size，且 marker 与新代同事务提交。
+        reembed_all = embedding_rebuild or chunk_id_changed
 
         # 待重嵌文件: 新文件 / mtime+size 变化 / 强制 / embedding 向量空间变更
         changed = [
@@ -401,32 +412,42 @@ class KnowledgeService:
         chunks, matrix = self._build_matrix(candidate_rows)
         embedded_count = sum(len(rows) for rows in by_file.values())
         async def publish_generation():
-            await asyncio.to_thread(
-                self._store.replace_generation, replacements, removed,
-                embed_model, fingerprint, _now(),
-            )
-            # SQLite 成功后，在取消传播前发布同一份已验证内存快照。
-            self._publish_matrix(chunks, matrix, embedding_identity)
-            stats = {
-                "files": len(file_states),
-                "chunks": len(self._chunks),
-                "reembedded_files": len(changed),
-                "embedded_chunks": embedded_count,
-                "removed_files": len(removed),
-                "elapsed_sec": round(time.monotonic() - started, 2),
-                "model_changed": model_changed,
-                "embedding_space_changed": reembed_all,
-            }
-            self._state["error"] = None if chunks else "知识源为空(未产出任何知识块)"
-            self._state["ready"] = bool(chunks)
-            self._state["last_stats"] = stats
-            self._state["last_indexed_at"] = _now()
-            await asyncio.to_thread(self._refresh_lookup)
-            logger.info(f"知识库索引完成: {stats}")
-            return stats
+            try:
+                # lookup 先完整构建到局部变量；失败时 SQLite、矩阵、旧别名表
+                # 和成功统计均保持原代。线程不可改写可见列表。
+                lookup_entries = await asyncio.to_thread(self._build_lookup, source_dir)
+                indexed_at = _now()
+                stats = {
+                    "files": len(file_states),
+                    "chunks": len(chunks),
+                    "reembedded_files": len(changed),
+                    "embedded_chunks": embedded_count,
+                    "removed_files": len(removed),
+                    "elapsed_sec": round(time.monotonic() - started, 2),
+                    "model_changed": model_changed,
+                    "embedding_space_changed": embedding_rebuild,
+                    "chunk_id_protocol_changed": chunk_id_changed,
+                }
+                await asyncio.to_thread(
+                    self._store.replace_generation, replacements, removed,
+                    embed_model, fingerprint, indexed_at,
+                )
+                # SQLite 成功后同步发布整组已验证快照；中间没有 await 或 I/O。
+                self._publish_matrix(chunks, matrix, embedding_identity)
+                self._lookup_entries = lookup_entries
+                self._state["error"] = None if chunks else "知识源为空(未产出任何知识块)"
+                self._state["ready"] = bool(chunks)
+                self._state["last_stats"] = stats
+                self._state["last_indexed_at"] = indexed_at
+                logger.info(f"知识库索引完成: {stats}")
+                return stats
+            except Exception as exc:
+                # 调用方取消只改变其等待结果，不能掩盖所持 worker 的真实失败。
+                self._state["error"] = str(exc)
+                raise
 
         # 取消 asyncio await 不会停止 SQLite/lookup 线程。持有 reindex 锁和
-        # provider 租约，直到磁盘提交、内存发布和 lookup 尾部全部完成。
+        # provider 租约，直到 lookup 准备、磁盘提交和内存发布全部完成。
         commit = asyncio.create_task(publish_generation())
         cancelled = False
         while not commit.done():
@@ -448,6 +469,14 @@ class KnowledgeService:
         chunks: list[dict] = []
         matrix: np.ndarray | None = None
         if rows:
+            seen_ids: set[str] = set()
+            for row in rows:
+                chunk_id = row.get("chunk_id")
+                if not isinstance(chunk_id, str) or not chunk_id.strip():
+                    raise RuntimeError("索引中存在无效 chunk ID, 请重建索引")
+                if chunk_id in seen_ids:
+                    raise RuntimeError("索引中存在重复 chunk ID, 拒绝发布不一致的代次")
+                seen_ids.add(chunk_id)
             dim = None
             vectors: list[np.ndarray] = []
             for row in rows:
@@ -528,7 +557,7 @@ class KnowledgeService:
 
             self._acquire_provider(provider)
             try:
-                vec = (await provider.embed([query]))[0]
+                vec = validate_embeddings(await provider.embed([query]), 1)[0]
             except Exception as exc:
                 logger.warning(f"知识库查询嵌入失败: {exc}")
                 return {"error": f"查询嵌入失败: {exc}"}
@@ -553,9 +582,9 @@ class KnowledgeService:
         q = np.asarray(vec, dtype=np.float32)
         if q.shape[0] != matrix.shape[1]:
             return {"error": "查询向量维度与索引不一致(embedding 模型已变更?), 请重建索引"}
-        norm = float(np.linalg.norm(q))
+        norm = float(np.linalg.norm(q.astype(np.float64)))
         if norm > 0:
-            q = q / norm
+            q = (q.astype(np.float64) / norm).astype(np.float32)
         scores = matrix @ q
 
         top_k = max(1, int(self._cfg.search_top_k or 20))
@@ -604,33 +633,44 @@ class KnowledgeService:
     # ── 别名精确查询(knowledge_lookup) ────────────────────────
 
     def _refresh_lookup(self) -> None:
-        """从 index.json 重建名称/别名条目(启动与每次索引后调用)。"""
-        self._lookup_entries = []
-        index_path = Path(self._cfg.source_dir) / "index.json"
+        """启动时完整准备后一次性替换别名表；reindex 与其代次一起发布。"""
+        self._lookup_entries = self._build_lookup(self._cfg.source_dir)
+
+    def _build_lookup(self, source_dir: str | Path) -> list[dict]:
+        """只构建局部快照；解析或校验失败时不改写服务可见状态。"""
+        lookup_entries: list[dict] = []
+        index_path = Path(source_dir) / "index.json"
         try:
             data = json.loads(index_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
+        except FileNotFoundError:
+            return lookup_entries
         if not isinstance(data, dict):
-            return
+            raise ValueError("index.json 必须是对象")
         for kind, key in (("singer", "singers"), ("song", "songs"), ("producer", "producers")):
-            entries = data.get(key) or []
+            entries = data.get(key, [])
+            if entries is None:
+                entries = []
             if not isinstance(entries, list):
-                continue
+                raise ValueError(f"index.json {key} 必须是列表")
             for entry in entries:
                 if not isinstance(entry, dict):
-                    continue
+                    raise ValueError(f"index.json {key} 条目必须是对象")
                 name = str(entry.get("name") or entry.get("title") or "").strip()
                 if not name:
                     continue
-                aliases = [str(a) for a in (entry.get("aliases") or []) if str(a).strip()]
-                self._lookup_entries.append({
+                aliases = entry.get("aliases")
+                if aliases is None:
+                    aliases = []
+                if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
+                    raise ValueError(f"index.json {key} aliases 必须是字符串列表")
+                lookup_entries.append({
                     "type": kind,
                     "name": name,
                     "en_name": str(entry.get("en_name") or "").strip(),
-                    "aliases": aliases,
+                    "aliases": [a for a in aliases if a.strip()],
                     "data": entry,
                 })
+        return lookup_entries
 
     def lookup(self, name: str) -> dict:
         """名称/别名精确查询歌手/歌曲/P主档案; 未命中给语义检索提示。"""
