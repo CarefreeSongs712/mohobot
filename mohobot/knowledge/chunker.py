@@ -24,6 +24,8 @@ from pathlib import Path
 _MAX_SECTION_CHARS = 1000
 # README.md 是目录导航, 对问答无增益
 _SKIP_FILES = {"README.md"}
+# 写入索引 meta，旧 ID 协议由 service 在普通重建时整代升级。
+CHUNK_ID_PROTOCOL = "json-sha256-v2"
 
 
 @dataclass(frozen=True)
@@ -37,8 +39,9 @@ class Chunk:
 
 
 def _make_chunk_id(source: str, title: str, seq: int) -> str:
-    raw = f"{source}|{title}|{seq}".encode("utf-8")
-    return hashlib.sha1(raw).hexdigest()[:16]
+    # 路径和标题均可含分隔符；结构化编码避免不同元组拼成同一串。
+    raw = json.dumps([source, title, seq], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _split_long_body(body: str) -> list[str]:
