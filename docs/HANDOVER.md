@@ -16,11 +16,14 @@
 | [CONTRIBUTING](../CONTRIBUTING.md) | 分支/PR、Bug 修复流程与提交前检查 | 代码贡献者 |
 | [SPEC-TEMPLATE](SPEC-TEMPLATE.md) | 跨模块功能/行为变更的规格模板（验收标准/模块/接口） | 功能设计时 |
 | [DEPLOYMENT](DEPLOYMENT.md) | 新环境部署模板、网络边界和发布前检查 | 经授权的部署操作 |
-| [TODO](../TODO.md) | 有明确状态和验证方式的未完成项目，以及简要决策记录 | 维护者规划 |
+| [TODO](../TODO.md) | 需要维护者动作或决策的活动待办、决策记录与已交付索引（更新规则见其 §0） | 维护者规划 |
+| [DESIGN-INDEX](DESIGN-INDEX.md) | `docs/designs/` 与 `docs/superpowers/` 的状态口径、交付依据与索引 | 追溯设计/计划状态时 |
 | [历史缺陷审计](AUDIT-2026-10-12.md) | 绑定 `main/b63ad48`、日期为 2026-10-12 的历史发现与复现 | 仅供追溯，不代表当前缺陷清单 |
 | `plugins/*/README.md` 与 `docs/designs/` | 插件专属用法、历史设计或明确标注的提案 | 按文档标注的版本/状态阅读 |
 
 文档与实现冲突时，以目标分支的代码、配置模板、测试和 CI 定义为核对依据；不要把旧的交接快照、设计建议或 README 描述当成运行实例的实时状态。
+
+文档更新责任：行为变更 PR 同 PR 更新对应文档；新增 spec/plan 在 [DESIGN-INDEX](DESIGN-INDEX.md) 登记并写状态行；`dev → main` 的 release PR 合并前刷新 [TODO](../TODO.md) §1 与核对基点。历史设计稿只补注状态，不改写成当前状态。
 
 ## 2. 接手步骤
 
