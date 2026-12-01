@@ -11,8 +11,10 @@ PATH 可以是插件目录，也可以是 release 压缩包（.zip）。规则�
 分级：
     error  安装/加载会被拒绝，或命中安全红线（私钥、越界路径、符号链接、超限等）；
     warn   上架审核必须项或推荐项（README/LICENSE/测试/schema/依赖说明/导入边界等）。
+           目录名与仓库约定不一致的提示（layout/dir_name）只在本地检出/自动归档目录出现，
+           不影响安装（安装目录以清单 name 为准），因此 --strict 不据此阻断。
 
-退出码：0 通过；1 存在 error（--strict 下 warn 也算失败）；2 用法或环境错误。
+退出码：0 通过；1 存在 error（--strict 下 warn 也算失败，layout/dir_name 豁免）；2 用法或环境错误。
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import json
 import re
 import sys
 import tempfile
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -37,7 +40,18 @@ HOOKS = (
     "on_tick",
 )
 SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", ".ruff_cache"}
+# 不扫描内容的二进制/媒体/归档后缀；其余文件按文本扫描（含 .pem/.key/.sh 等容易漏掉的凭据载体）。
+BINARY_SUFFIXES = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".svgz",
+    ".zip", ".gz", ".tar", ".tgz", ".bz2", ".xz", ".7z", ".whl", ".egg",
+    ".so", ".pyd", ".dll", ".exe", ".bin", ".pyc", ".pyo", ".class", ".jar",
+    ".pdf", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".mp3", ".mp4", ".wav", ".ogg", ".flac", ".webm", ".avi", ".mov",
+    ".db", ".sqlite", ".sqlite3", ".pkl", ".pt", ".onnx",
+}
 MAX_SCAN_BYTES = 5 * 1024 * 1024
+# --strict 只对「需要作者修复的上架项」生效；目录名只是本地检出形态，不影响安装。
+STRICT_EXEMPT_CODES = {"layout/dir_name"}
 
 _SECRET_PATTERNS = (
     (
@@ -52,7 +66,7 @@ _SECRET_PATTERNS = (
     ),
     (
         "secrets/openai_key",
-        re.compile(r"\bsk-[A-Za-z0-9]{20,}"),
+        re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"),
         "文件包含疑似 API key（sk-…）",
     ),
     (
@@ -60,6 +74,13 @@ _SECRET_PATTERNS = (
         re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
         "文件包含疑似 AWS access key",
     ),
+)
+
+# 文档/示例里常见的占位符；命中时降级为 warn，避免 README 说明格式就阻断发布。
+_PLACEHOLDER_RE = re.compile(
+    r"(x{8,}|X{8,}|\*{8,}|\.{4,}|example|placeholder|dummy|fake|redacted|"
+    r"your[_-]?(?:key|token|secret)|<[^>]{1,40}>|…|\bTODO\b)",
+    re.IGNORECASE,
 )
 
 
@@ -76,6 +97,7 @@ class Report:
     manifest: object | None = None
     sha256: str = ""
     root: Path | None = None
+    archive: bool = False
     findings: list[Finding] = field(default_factory=list)
 
     def add(self, level: str, code: str, message: str) -> None:
@@ -87,10 +109,13 @@ class Report:
     def warnings(self) -> list[Finding]:
         return [item for item in self.findings if item.level == "warn"]
 
+    def strict_warnings(self) -> list[Finding]:
+        return [item for item in self.warnings() if item.code not in STRICT_EXEMPT_CODES]
+
     def ok(self, *, strict: bool = False) -> bool:
         if self.errors():
             return False
-        return not (strict and self.warnings())
+        return not (strict and self.strict_warnings())
 
 
 class HostRules:
@@ -168,29 +193,43 @@ def _read_text(path: Path) -> str | None:
         return None
 
 
+def _line_at(text: str, position: int) -> str:
+    start = text.rfind("\n", 0, position) + 1
+    end = text.find("\n", position)
+    return text[start:] if end == -1 else text[start:end]
+
+
 def _check_secrets(report: Report, root: Path) -> None:
     for path in _iter_files(root):
+        relative = path.relative_to(root)
         if path.name == ".env" or path.name.startswith(".env."):
-            report.add("warn", "secrets/env_file", f"{path.relative_to(root)}：不应提交 .env 文件")
+            report.add("warn", "secrets/env_file", f"{relative}：不应提交 .env 文件")
         if path.suffix.lower() == ".json" and re.search(r"(cookie|token|secret)", path.name, re.I):
             report.add(
                 "warn",
                 "secrets/credential_file",
-                f"{path.relative_to(root)}：疑似凭据文件，不应随插件发布",
+                f"{relative}：疑似凭据文件，不应随插件发布",
             )
-        if path.suffix.lower() not in {".py", ".yml", ".yaml", ".json", ".txt", ".md", ".toml", ".cfg", ".ini"}:
+        if path.suffix.lower() in BINARY_SUFFIXES:
             continue
         text = _read_text(path)
         if text is None:
             continue
         for code, pattern, message in _SECRET_PATTERNS:
-            match = pattern.search(text)
-            if match:
-                line = text.count("\n", 0, match.start()) + 1
-                report.add("error", code, f"{path.relative_to(root)}:{line} {message}")
+            for match in pattern.finditer(text):
+                line = _line_at(text, match.start())
+                line_number = text.count("\n", 0, match.start()) + 1
+                if _PLACEHOLDER_RE.search(line):
+                    report.add(
+                        "warn",
+                        f"{code}/placeholder",
+                        f"{relative}:{line_number} 疑似占位符而非真实凭据；发布前确认",
+                    )
+                else:
+                    report.add("error", code, f"{relative}:{line_number} {message}")
 
 
-def _check_imports(report: Report, root: Path) -> None:
+def _check_imports(report: Report, root: Path, skip_paths: set[Path]) -> None:
     offenders: list[str] = []
     for path in _iter_files(root):
         if path.suffix != ".py":
@@ -201,6 +240,8 @@ def _check_imports(report: Report, root: Path) -> None:
         try:
             tree = ast.parse(text)
         except SyntaxError:
+            if path.resolve() in skip_paths:
+                continue
             report.add("error", "code/syntax", f"{path.relative_to(root)}：Python 语法错误")
             continue
         for node in ast.walk(tree):
@@ -220,60 +261,103 @@ def _check_imports(report: Report, root: Path) -> None:
         report.add("warn", "imports/internal", f"{item}：外置插件应只导入 mohobot.api")
 
 
-def _plugin_class(tree: ast.Module) -> ast.ClassDef | None:
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == "Plugin":
-            return node
+def _collect_classes(tree: ast.Module) -> dict[str, ast.ClassDef]:
+    classes: dict[str, ast.ClassDef] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name not in classes:
+            classes[node.name] = node
+    return classes
+
+
+def _hook_sources(plugin_class: ast.ClassDef, classes: dict[str, ast.ClassDef]):
+    """收集 Plugin 及其可静态解析基类中的钩子定义，返回 (定义表, 未解析基类)。"""
+    found: dict[str, ast.AST] = {}
+    unresolved: set[str] = set()
+    seen: set[str] = set()
+
+    def visit(class_def: ast.ClassDef) -> None:
+        if class_def.name in seen:
+            return
+        seen.add(class_def.name)
+        for item in class_def.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name not in found:
+                found[item.name] = item
+        for base in class_def.bases:
+            if isinstance(base, ast.Name) and base.id in classes:
+                visit(classes[base.id])
+            elif isinstance(base, ast.Name) and base.id in {"object"}:
+                continue
+            else:
+                unresolved.add(ast.unparse(base) if hasattr(ast, "unparse") else "<base>")
+
+    visit(plugin_class)
+    return found, unresolved
+
+
+def _assignment_value(class_def: ast.ClassDef, name: str) -> ast.AST | None:
+    for item in class_def.body:
+        if isinstance(item, ast.Assign):
+            if any(isinstance(target, ast.Name) and target.id == name for target in item.targets):
+                return item.value
+        elif isinstance(item, ast.AnnAssign):
+            if isinstance(item.target, ast.Name) and item.target.id == name and item.value is not None:
+                return item.value
     return None
 
 
-def _check_hooks(report: Report, root: Path, manifest, host: HostRules) -> None:
+_UNSET = object()
+
+
+def _check_hooks(report: Report, root: Path, manifest) -> set[Path]:
+    """校验入口类与钩子声明；返回解析失败的入口路径，供导入扫描去重。"""
     entry = (root / manifest.entry).resolve()
     if root not in entry.parents and entry != root:
         report.add("error", "entry/outside", f"入口 {manifest.entry} 越出插件包根")
-        return
+        return set()
     text = _read_text(entry)
     if text is None:
         report.add("error", "entry/unreadable", f"无法读取入口文件 {manifest.entry}")
-        return
+        return set()
     try:
         tree = ast.parse(text)
     except SyntaxError as exc:
         report.add("error", "code/syntax", f"入口 {manifest.entry} 语法错误：{exc}")
-        return
-    plugin_class = _plugin_class(tree)
+        return {entry}
+
+    classes = _collect_classes(tree)
+    plugin_class = classes.get("Plugin")
     if plugin_class is None:
-        report.add("error", "hooks/class_missing", f"入口 {manifest.entry} 缺少顶层 class Plugin")
-        return
-    for item in plugin_class.body:
-        if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        name = item.name
-        is_async = isinstance(item, ast.AsyncFunctionDef)
-        if name in HOOKS and not is_async:
-            report.add("error", "hooks/not_async", f"{name} 必须声明为 async def")
-        elif name == "on_config_update" and is_async:
-            report.add("error", "hooks/config_update_async", "on_config_update 必须是同步函数")
-    has_tick = any(
-        isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == "on_tick"
-        for item in plugin_class.body
-    )
-    for item in plugin_class.body:
-        targets = []
-        if isinstance(item, ast.Assign):
-            targets = item.targets
-            value = item.value
-        elif isinstance(item, ast.AnnAssign) and item.target is not None and item.value is not None:
-            targets = [item.target]
-            value = item.value
-        else:
-            continue
-        if not any(isinstance(t, ast.Name) and t.id == "interval_sec" for t in targets):
-            continue
-        if isinstance(value, ast.Constant) and isinstance(value.value, (int, float)) and not isinstance(
-            value.value, bool
-        ):
-            if value.value <= 0:
+        report.add(
+            "error",
+            "hooks/class_missing",
+            f"入口 {manifest.entry} 缺少 class Plugin（必须定义在入口模块内）",
+        )
+        return set()
+
+    found, unresolved = _hook_sources(plugin_class, classes)
+    for hook_name in HOOKS:
+        node = found.get(hook_name)
+        if node is not None and not isinstance(node, ast.AsyncFunctionDef):
+            report.add("error", "hooks/not_async", f"{hook_name} 必须声明为 async def")
+    updater = found.get("on_config_update")
+    if isinstance(updater, ast.AsyncFunctionDef):
+        report.add("error", "hooks/config_update_async", "on_config_update 必须是同步函数")
+    if unresolved:
+        report.add(
+            "warn",
+            "hooks/base_unchecked",
+            f"Plugin 的基类 {sorted(unresolved)} 无法静态解析，钩子声明需人工确认",
+        )
+
+    interval_value = _assignment_value(plugin_class, "interval_sec")
+    has_tick = "on_tick" in found
+    if interval_value is not None:
+        try:
+            literal = ast.literal_eval(interval_value)
+        except (ValueError, SyntaxError):
+            literal = _UNSET
+        if isinstance(literal, (int, float)) and not isinstance(literal, bool):
+            if literal <= 0:
                 report.add("error", "hooks/interval_invalid", "interval_sec 必须是正数")
         elif has_tick:
             report.add(
@@ -281,6 +365,7 @@ def _check_hooks(report: Report, root: Path, manifest, host: HostRules) -> None:
                 "hooks/interval_unchecked",
                 "interval_sec 不是字面量，无法静态校验；请在运行期确认它为正数",
             )
+    return set()
 
 
 def _check_schema(report: Report, root: Path) -> None:
@@ -307,7 +392,7 @@ def _check_schema(report: Report, root: Path) -> None:
                 report.add("warn", "schema/field", f"{where}：字段定义必须是对象")
                 continue
             stype = spec.get("type", "string")
-            if stype not in ALLOWED_SCHEMA_TYPES:
+            if not isinstance(stype, str) or stype not in ALLOWED_SCHEMA_TYPES:
                 report.add(
                     "warn",
                     "schema/type",
@@ -336,7 +421,21 @@ def _check_schema(report: Report, root: Path) -> None:
     walk(schema, "")
 
 
-def _check_package_contents(report: Report, root: Path, manifest, *, archive: bool) -> None:
+def _check_package_contents(report: Report, root: Path, manifest, host: HostRules, *, archive: bool) -> None:
+    if not archive:
+        total = 0
+        for path in _iter_files(root):
+            try:
+                total += path.stat().st_size
+            except OSError:
+                continue
+        if total > host.max_uncompressed_bytes:
+            report.add(
+                "error",
+                "archive/uncompressed_too_large",
+                f"目录内容合计约 {total / 1024 / 1024:.1f} MiB，超过解压上限 "
+                f"{host.max_uncompressed_bytes // 1024 // 1024} MiB；打包后会被宿主拒绝",
+            )
     if not (root / "README.md").is_file():
         report.add("warn", "docs/readme", "缺少 README.md：上架审核要求安装/配置/命令/数据路径/权限说明")
     if not (root / "LICENSE").is_file():
@@ -364,7 +463,8 @@ def _check_package_contents(report: Report, root: Path, manifest, *, archive: bo
         report.add(
             "warn",
             "layout/dir_name",
-            f"目录名 {source_dir} 与插件名 {manifest.name} 不一致；安装目录名以清单 name 为准",
+            f"目录名 {source_dir} 与插件名 {manifest.name} 不一致；安装目录名以清单 name 为准，"
+            "本地检出/自动归档目录属预期情况",
         )
     if not archive and any(path.is_symlink() for path in _iter_files(root)):
         report.add("warn", "layout/symlink", "包内存在符号链接：压缩包安装会拒绝符号链接，发布资产不应包含")
@@ -403,12 +503,19 @@ def check_package(path: str | Path, *, strict: bool = False) -> Report:
         )
         return report
     report.sha256 = host.sha256_file(package)
+    report.archive = True
     with tempfile.TemporaryDirectory(prefix="mohobot-plugin-check-") as temp:
         staging = Path(temp)
         try:
             manifest, root = host.extract_plugin_archive(package, staging)
         except host.install_error as exc:
             report.add("error", "archive/invalid", str(exc))
+            return report
+        except (zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
+            report.add("error", "archive/invalid", f"无法解压插件包（不是有效 zip 或已损坏）：{exc}")
+            return report
+        except OSError as exc:
+            report.add("error", "archive/invalid", f"无法读取插件包：{exc}")
             return report
         report.manifest = manifest
         report.root = root
@@ -430,10 +537,10 @@ def _check_loaded(report: Report, host: HostRules, root: Path, *, archive: bool,
         report.manifest = manifest
         report.root = root
     _check_manifest(report, host, manifest)
-    _check_hooks(report, root, manifest, host)
+    syntax_failures = _check_hooks(report, root, manifest)
     _check_schema(report, root)
-    _check_package_contents(report, root, manifest, archive=archive)
-    _check_imports(report, root)
+    _check_package_contents(report, root, manifest, host, archive=archive)
+    _check_imports(report, root, skip_paths=syntax_failures)
     _check_secrets(report, root)
 
 
@@ -449,6 +556,7 @@ def format_report(report: Report, *, strict: bool = False) -> str:
         lines.append(f"SHA256: {report.sha256}")
     warnings = report.warnings()
     errors = report.errors()
+    strict_warnings = report.strict_warnings()
     if warnings:
         lines.append("")
         lines.append(f"警告（{len(warnings)} 条，上架审核必须项/推荐项）：")
@@ -459,14 +567,16 @@ def format_report(report: Report, *, strict: bool = False) -> str:
         lines.extend(f"  [error] {item.code}: {item.message}" for item in errors)
     lines.append("")
     if report.ok(strict=strict):
-        suffix = "；--strict 下警告视为失败" if strict and warnings else ""
+        suffix = ""
+        if warnings:
+            suffix = "；--strict 下警告视为失败（目录名提示除外）" if strict else ""
         lines.append(f"结论: 通过（{len(warnings)} 条警告{suffix}）")
     else:
         reasons = []
         if errors:
             reasons.append(f"{len(errors)} 条错误")
-        if strict and warnings:
-            reasons.append(f"{len(warnings)} 条警告（--strict）")
+        if strict and strict_warnings:
+            reasons.append(f"{len(strict_warnings)} 条警告（--strict）")
         lines.append("结论: 未通过（" + "，".join(reasons) + "）")
     return "\n".join(lines)
 
@@ -475,8 +585,10 @@ def report_as_dict(report: Report, *, strict: bool = False) -> dict:
     manifest = report.manifest
     return {
         "ok": report.ok(strict=strict),
+        "strict_ok": report.ok(strict=True),
         "path": str(report.path),
-        "root": str(report.root) if report.root else "",
+        "root": "" if report.archive else (str(report.root) if report.root else ""),
+        "archive": report.archive,
         "sha256": report.sha256,
         "manifest": (
             {
@@ -503,7 +615,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("path", help="插件目录或 .zip 压缩包")
     parser.add_argument("--json", action="store_true", help="输出 JSON，便于 CI 处理")
-    parser.add_argument("--strict", action="store_true", help="把 warn 也视为失败")
+    parser.add_argument("--strict", action="store_true", help="把 warn 也视为失败（目录名提示除外）")
     args = parser.parse_args(argv)
     try:
         report = check_package(args.path, strict=args.strict)

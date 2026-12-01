@@ -268,3 +268,162 @@ def test_cli_json_and_strict_exit_codes(tmp_path: Path) -> None:
     )
     assert strict_run.returncode == 1
     assert "未通过" in strict_run.stdout
+
+
+def test_corrupt_zip_is_reported_instead_of_traceback(tmp_path: Path) -> None:
+    archive = tmp_path / "broken.zip"
+    archive.write_bytes(b"not a zip file")
+    report = MODULE.check_package(archive)
+    assert "archive/invalid" in _codes(report)
+    assert report.ok() is False
+    assert MODULE.report_as_dict(report)["ok"] is False
+
+
+def test_schema_non_string_type_does_not_crash(tmp_path: Path) -> None:
+    package = _make_package(tmp_path, schema=json.dumps({"mode": {"type": ["string"], "default": "x"}}))
+    report = MODULE.check_package(package)
+    assert "schema/type" in _codes(report)
+    assert report.ok() is True
+
+
+def test_private_key_and_shell_token_are_errors(tmp_path: Path) -> None:
+    package = _make_package(tmp_path)
+    (package / "server.pem").write_text(
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----\n", encoding="utf-8"
+    )
+    (package / "deploy.sh").write_text(
+        "export TOKEN=ghp_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6\n", encoding="utf-8"
+    )
+    report = MODULE.check_package(package)
+    codes = _codes(report)
+    assert "secrets/private_key" in codes
+    assert "secrets/github_token" in codes
+    assert report.ok() is False
+
+
+def test_secret_placeholders_are_warnings(tmp_path: Path) -> None:
+    readme = "# demo\n\n设置 API_KEY=sk-" + "x" * 32 + "\n示例 AKIAIOSFODNN7EXAMPLE\n"
+    package = _make_package(tmp_path, readme=readme)
+    report = MODULE.check_package(package)
+    assert report.errors() == []
+    codes = _codes(report)
+    assert "secrets/openai_key/placeholder" in codes
+    assert "secrets/aws_key/placeholder" in codes
+
+
+def test_directory_over_uncompressed_limit_is_error(tmp_path: Path) -> None:
+    package = _make_package(tmp_path)
+    with (package / "big.bin").open("wb") as handle:
+        handle.truncate(101 * 1024 * 1024)
+    report = MODULE.check_package(package)
+    assert "archive/uncompressed_too_large" in _codes(report)
+    assert report.ok() is False
+
+
+def test_negative_interval_with_tick_is_error(tmp_path: Path) -> None:
+    main = MAIN.replace(
+        "    async def on_shutdown",
+        "    interval_sec = -5\n\n"
+        "    async def on_tick(self) -> None:\n"
+        "        return None\n\n"
+        "    async def on_shutdown",
+    )
+    package = _make_package(tmp_path, main=main)
+    report = MODULE.check_package(package)
+    assert "hooks/interval_invalid" in _codes(report)
+    assert report.ok() is False
+
+
+def test_plugin_class_inside_conditional_block_is_accepted(tmp_path: Path) -> None:
+    main = (
+        "from __future__ import annotations\n\n"
+        "if True:\n"
+        "    class Plugin:\n"
+        "        async def on_message(self, bot_id, event, raw):\n"
+        "            return (False, None)\n"
+    )
+    package = _make_package(tmp_path, main=main)
+    report = MODULE.check_package(package)
+    assert "hooks/class_missing" not in _codes(report)
+    assert report.errors() == []
+
+
+def test_base_class_sync_hook_is_error(tmp_path: Path) -> None:
+    main = (
+        "from __future__ import annotations\n\n"
+        "class Base:\n"
+        "    def on_message(self, bot_id, event, raw):\n"
+        "        return (False, None)\n\n"
+        "class Plugin(Base):\n"
+        "    pass\n"
+    )
+    package = _make_package(tmp_path, main=main)
+    report = MODULE.check_package(package)
+    assert "hooks/not_async" in _codes(report)
+    assert report.ok() is False
+
+
+def test_logo_missing_warns(tmp_path: Path) -> None:
+    package = _make_package(tmp_path, manifest=MANIFEST + "logo: logo.png\n")
+    report = MODULE.check_package(package)
+    assert "manifest/logo_missing" in _codes(report)
+    assert report.errors() == []
+
+
+def test_directory_symlink_warns(tmp_path: Path) -> None:
+    package = _make_package(tmp_path)
+    (package / "linked.md").symlink_to(package / "README.md")
+    report = MODULE.check_package(package)
+    assert "layout/symlink" in _codes(report)
+
+
+def test_requirements_and_invalid_schema_warn(tmp_path: Path) -> None:
+    package = _make_package(tmp_path)
+    (package / "requirements.txt").write_text("requests\n", encoding="utf-8")
+    (package / "_conf_schema.json").write_text("{not json", encoding="utf-8")
+    report = MODULE.check_package(package)
+    codes = _codes(report)
+    assert "deps/requirements" in codes
+    assert "schema/invalid_json" in codes
+    assert report.errors() == []
+
+
+def test_repo_naming_mismatch_warns(tmp_path: Path) -> None:
+    manifest = MANIFEST.replace(
+        "repo: https://github.com/demo-user/mohobot-plugin-demo",
+        "repo: https://github.com/demo-user/other-repo",
+    )
+    package = _make_package(tmp_path, manifest=manifest)
+    report = MODULE.check_package(package)
+    assert "manifest/repo_naming" in _codes(report)
+    assert report.errors() == []
+
+
+def test_non_zip_file_is_error(tmp_path: Path) -> None:
+    path = tmp_path / "plugin.txt"
+    path.write_text("x", encoding="utf-8")
+    report = MODULE.check_package(path)
+    assert "path/type" in _codes(report)
+
+
+def test_strict_exempts_directory_name_hint(tmp_path: Path) -> None:
+    package = _make_package(tmp_path, dir_name="demo-main")
+    report = MODULE.check_package(package)
+    assert "layout/dir_name" in _codes(report)
+    assert report.ok(strict=True) is True
+
+
+def test_strict_fails_on_missing_readme(tmp_path: Path) -> None:
+    package = _make_package(tmp_path, readme=None)
+    report = MODULE.check_package(package)
+    assert report.ok(strict=True) is False
+
+
+def test_zip_json_root_is_not_stale_temp_path(tmp_path: Path) -> None:
+    package = _make_package(tmp_path)
+    archive = _make_zip(package, tmp_path / "demo-1.0.0.zip", entry_prefix="mohobot-plugin-demo")
+    report = MODULE.check_package(archive)
+    payload = MODULE.report_as_dict(report)
+    assert payload["archive"] is True
+    assert payload["root"] == ""
+    assert len(payload["sha256"]) == 64

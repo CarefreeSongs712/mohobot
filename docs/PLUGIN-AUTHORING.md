@@ -93,20 +93,18 @@ sha256sum demo-1.0.0.zip
 
 | 钩子 | 触发 | 返回 | 要求 |
 |---|---|---|---|
-| `on_message` | 消息进入插件拦截器 | `(handled: bool, reply: str \| None)` | `async def` |
+| `on_message` | 消息进入插件拦截器 | `(handled: bool, reply: str \| list[dict] \| None)` | `async def` |
 | `on_message_observed` | 群消息在 gate 前（含未 @bot） | 同上；只消费明确匹配的消息 | `async def` |
 | `on_notice` | 群/好友通知 | `None` | `async def` |
 | `on_meta` | 元事件（如心跳） | `None` | `async def` |
 | `on_request` | 好友申请/群邀请 | `bool`（接管后框架不再自动同意） | `async def` |
 | `on_perception` | 感知注入 | `str` | `async def` |
 | `on_tick` | 周期任务 | `None` | `async def`，配合正数 `interval_sec` |
-| `on_startup` | 插件激活 | `None` | `async def`，上限 30 秒 |
-| `on_shutdown` | 停用/重载/退出 | `None` | `async def`，上限 30 秒 |
+| `on_startup` | 插件激活 | `None` | async 或 sync 均可；异步执行上限 30 秒 |
+| `on_shutdown` | 停用/重载/退出 | `None` | async 或 sync 均可；异步执行上限 30 秒 |
 | `on_config_update` | 配置保存后 | `None` | **必须同步**，不要 `async def` |
 
 类属性（框架读取）：`global_triggers`（群内多 bot 去重，不注册命令）、`no_prefix_triggers`（无 `/` 前缀触发）、`bind_bots`（限定 bot）、`interval_sec`（配合 `on_tick`）、`info`（面板命令说明）。
-
-插件不得在导入期启动不可取消的后台任务；需要后台任务时使用注入的 `TaskSupervisor`（`create_task(coro, name=..., owner=...)`），重载与退出会按 `plugin:{name}` 命名空间取消。
 
 ### 3.5 API 版本
 
@@ -168,9 +166,9 @@ python -m pytest -q tests
 
 - **导入边界**：只 `from mohobot.api import ...`；需要宿主私有能力时先在主仓库提 issue 讨论，不要直接 import 内部模块。
 - **文件 I/O**：使用 `json_read`/`json_write`/`json_update`/`JSONLWriter`；同一文件的读改写用 `json_update`，关键数据自行用临时文件加 `os.replace`。
-- **后台任务**：注入 `TaskSupervisor`，用固定 `owner`；不要 `asyncio.create_task` 裸跑。
+- **后台任务**：注入 `TaskSupervisor`，用固定 `owner`（`create_task(coro, name=..., owner=...)`）；不要 `asyncio.create_task` 裸跑。重载与退出会按 `plugin:{name}` 命名空间取消任务，因此不要在导入期启动不可取消的后台任务。
 - **资源清理**：在 `on_shutdown` 中关闭网络会话/写入器/外部进程，避免重载后泄漏。
-- **日志**：使用注入的 `logger`，带插件名前缀；异常日志包含可定位的上下文，不打印密钥。
+- **日志**：使用 `mohobot.api.logger`，带插件名前缀；异常日志包含可定位的上下文，不打印密钥。
 - **多 bot 去重**：群内命令用 `global_triggers` 声明，避免多 bot 重复响应。
 - **配置**：在 `_conf_schema.json` 声明默认值与类型；`on_config_update` 中刷新派生缓存；不要依赖宿主自动影响已构造实例。
 - **数据生命周期**：为已发送消息 ID、缓存、临时文件设计容量上限或过期清理，避免长期运行无限增长。
@@ -214,10 +212,12 @@ python -m pytest -q tests
 .venv/bin/python scripts/check_plugin_package.py /path/to/mohobot-plugin-demo --strict
 ```
 
-- 退出码：`0` 通过；`1` 存在 `error`（`--strict` 时 `warn` 也算失败）；`2` 用法/环境错误。
+- 退出码：`0` 通过；`1` 存在 `error`（`--strict` 时 `warn` 也算失败，目录名提示除外）；`2` 用法/环境错误。
 - `error`：安装/加载会被拒绝，或命中安全红线，发布前必须修复。
 - `warn`：上架审核必须项或推荐项，建议修复；`--strict` 用于发布门禁。
 - 对压缩包会输出 SHA256，可直接填入市场索引。
+- 目录模式会按文件总大小估算解压上限（100 MiB）；压缩包模式由宿主在解压时强制校验 50 MiB 归档 / 100 MiB 解压上限。
+- 密钥扫描覆盖代码、文本、证书与脚本文件；文档中的示例占位符（如 `sk-xxxx…`、`AKIA…EXAMPLE`）会降级为 `warn`，发布前仍需确认不是真实凭据。
 
 示例输出：
 
@@ -232,7 +232,7 @@ SHA256: 3f2c...（压缩包时显示）
 结论: 通过（1 条警告）
 ```
 
-路径与命名说明：本地仓库目录名为 `mohobot-plugin-demo` 时不会有目录名告警；从 GitHub 下载的 `demo-main` 之类目录会提示目录名与插件名不一致，这是预期行为，不影响安装（安装目录以清单 `name` 为准）。
+路径与命名说明：本地仓库目录名为 `mohobot-plugin-demo` 时不会有目录名告警；从 GitHub 下载的 `demo-main` 之类目录会提示目录名与插件名不一致，这是预期行为，不影响安装（安装目录以清单 `name` 为准）。`--strict` 只对需要作者修复的上架项生效：目录名提示（`layout/dir_name`）不会阻断发布，其余 `warn` 会阻断。
 
 ### 8.3 CI 示例
 
@@ -274,7 +274,7 @@ jobs:
       - run: python .mohobot/scripts/check_plugin_package.py . --strict
 ```
 
-若测试本身要 import 插件（进而 import `mohobot.api`），给 pytest 加上 `PYTHONPATH=.mohobot`。
+若测试本身要 import 插件（进而 import `mohobot.api`），除了给 pytest 加上 `PYTHONPATH=.mohobot`，还要安装主仓库依赖（`pip install -r .mohobot/requirements.txt`；`mohobot.api` 会拉入 loguru、Pillow 等宿主依赖）。
 
 ## 9. 发布与索引提交
 
