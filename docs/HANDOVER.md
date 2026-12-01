@@ -11,6 +11,8 @@
 | [DEVELOPMENT](DEVELOPMENT.md) | 当前代码结构、扩展契约、配置、测试与 CI 开发说明 | 代码贡献者 |
 | [CODE-MAP](CODE-MAP.md) | 模块定位、关键调用链与修改入口（不复制签名/配置/测试结果） | 定位代码时 |
 | [PLUGINS](PLUGINS.md) | 内置插件命令与配置入口 | 使用者与插件维护者 |
+| [PLUGIN-MARKET-GUIDE](PLUGIN-MARKET-GUIDE.md) | 面板安装/更新/卸载、插件源管理与排障（使用者视角） | 使用者与管理员 |
+| [PLUGIN-AUTHORING](PLUGIN-AUTHORING.md) | 社区插件制作分级要求、CI 基线、发布与索引提交流程（作者视角） | 插件作者与审核者 |
 | [PLUGIN-MARKET](PLUGIN-MARKET.md) | 官方/自定义源、安装更新卸载事务与恢复、面板接口与发布流程 | 使用者、插件维护者 |
 | [ADMIN](ADMIN.md) | 配置、管理员权限、用户可感知行为与备份边界 | 使用者与管理员 |
 | [CONTRIBUTING](../CONTRIBUTING.md) | 分支/PR、Bug 修复流程与提交前检查 | 代码贡献者 |

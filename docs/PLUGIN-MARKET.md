@@ -1,5 +1,7 @@
 # 插件市场
 
+> 读者入口：安装/更新/卸载/换源与排障的操作说明见[插件市场使用指南](PLUGIN-MARKET-GUIDE.md)；社区插件制作与上架要求见[社区插件制作与提交要求](PLUGIN-AUTHORING.md)。本文描述索引与来源、事务与恢复、面板接口等机制。
+
 ## 索引格式
 
 官方索引仓库为 `mohobot-plugin-index`，入口 `index.json`：
@@ -88,7 +90,7 @@
 
 ## 外部仓库发布
 
-每个插件一个公开仓库，仓库名 `mohobot-plugin-<slug>`。发布前补齐 `metadata.yaml`、README、LICENSE、测试与 CI。CI 检出主仓库并设置 `PYTHONPATH` 后运行插件测试；不要依赖 `pip install mohobot`（主仓库未提供可安装包）。
+每个插件一个公开仓库，仓库名 `mohobot-plugin-<slug>`。发布前补齐 `metadata.yaml`、README、LICENSE、测试与 CI。CI 基线为 `ruff --select E9,F63,F7`、`compileall` 与 `pytest` 通过；主仓库包检查脚本（`scripts/check_plugin_package.py`）是推荐项，可在作者自行检出主仓库后运行。不要依赖 `pip install mohobot`（主仓库未提供可安装包）。完整要求、发布与索引提交流程见[社区插件制作与提交要求](PLUGIN-AUTHORING.md)。
 
 索引更新步骤：
 

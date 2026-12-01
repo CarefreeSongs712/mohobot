@@ -48,6 +48,8 @@ OneBot 客户端连接 `ws://<主机>:8081/ws`（端口以 `server.port` 为准�
 | [开发指南](docs/DEVELOPMENT.md) | 代码结构、配置、插件与 LLM 工具开发、测试与 CI |
 | [代码地图](docs/CODE-MAP.md) | 模块定位、关键调用链与修改入口 |
 | [插件速查](docs/PLUGINS.md) | 内置插件命令与配置入口 |
+| [插件市场使用指南](docs/PLUGIN-MARKET-GUIDE.md) | 面板安装/更新/卸载、插件源管理与排障 |
+| [插件作者要求](docs/PLUGIN-AUTHORING.md) | 社区插件制作分级要求、CI 基线、发布与上架流程 |
 | [插件市场](docs/PLUGIN-MARKET.md) | 官方/自定义源、安装/更新/卸载事务、面板接口与发布流程 |
 | [配置与管理员参考](docs/ADMIN.md) | 配置入口、管理员权限、常用命令、数据与备份边界 |
 | [部署指南](docs/DEPLOYMENT.md) | 新环境部署、systemd 模板与发布前检查 |

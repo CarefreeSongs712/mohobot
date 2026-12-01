@@ -2,7 +2,7 @@
 
 本文件承接 README 的能力概览，记录各内置插件的命令与配置入口。命令细节以 `/help` 输出、各插件 `_conf_schema.json` 与源码为准；权限说明中的「管理员」均为全局 `admins`。
 
-插件开发与市场发布细节见 [PLUGIN-API.md](PLUGIN-API.md) 与 [PLUGIN-MARKET.md](PLUGIN-MARKET.md)。
+插件开发与市场发布细节见 [PLUGIN-API.md](PLUGIN-API.md)、[插件市场机制](PLUGIN-MARKET.md)、[社区插件制作与提交要求](PLUGIN-AUTHORING.md) 与[市场使用指南](PLUGIN-MARKET-GUIDE.md)。
 
 ## 插件一览
 
