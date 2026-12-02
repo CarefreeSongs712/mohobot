@@ -146,6 +146,7 @@ python -m pytest -q tests
 
 - 宿主**不会**自动执行 `requirements.txt` 或 `pip install`；插件不能假设依赖已被安装。
 - 优先只使用标准库与宿主已提供的依赖；确需第三方库时，在 README 写明安装命令与版本范围，并尽量提供缺失依赖时的降级或清晰报错。
+- `check_plugin_package.py` 发现包根存在 `requirements.txt` 时会报告 `deps/requirements` 警告，即使 README 已写安装步骤；这是提醒作者“宿主不会自动安装”，在 `--strict` 下会阻断发布。若插件只依赖宿主已有库，可不分发该文件，并在 README 写明宿主版本要求；若确实需要额外库，应保留声明并把警告视为人工审核项。
 - 发布资产中不要包含 `venv/`、`node_modules/`、缓存或本地配置。
 
 ### 4.5 命名与唯一性

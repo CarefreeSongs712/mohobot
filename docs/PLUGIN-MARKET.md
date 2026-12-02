@@ -90,7 +90,7 @@
 
 ## 外部仓库发布
 
-每个插件一个公开仓库，仓库名 `mohobot-plugin-<slug>`。发布前补齐 `metadata.yaml`、README、LICENSE、测试与 CI。CI 基线为 `ruff --select E9,F63,F7`、`compileall` 与 `pytest` 通过；主仓库包检查脚本（`scripts/check_plugin_package.py`）是推荐项，可在作者自行检出主仓库后运行。不要依赖 `pip install mohobot`（主仓库未提供可安装包）。完整要求、发布与索引提交流程见[社区插件制作与提交要求](PLUGIN-AUTHORING.md)。
+每个插件一个公开仓库，仓库名 `mohobot-plugin-<slug>`。发布前补齐 `metadata.yaml`、README、LICENSE、测试与 CI。CI 基线为 `ruff --select E9,F63,F7`、`compileall` 与 `pytest` 通过；主仓库包检查脚本（`scripts/check_plugin_package.py`）是推荐项，可在作者自行检出主仓库后运行。不要依赖 `pip install mohobot`（主仓库未提供可安装包）。脚本对包根 `requirements.txt` 会给出 `deps/requirements` 提示，因为宿主不会自动安装依赖；需要 `--strict` 通过时，应优先复用宿主依赖并在 README 声明版本，或保留文件并把该提示交给人工审核。完整要求、发布与索引提交流程见[社区插件制作与提交要求](PLUGIN-AUTHORING.md)。
 
 索引更新步骤：
 
