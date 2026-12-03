@@ -18,7 +18,7 @@ Mohobot 是基于 Python asyncio 与 OneBot v11 反向 WebSocket 的多机器人
 - **LLM 对话**：OpenAI 兼容接口、流式分段回复、工具调用与视觉输入。
 - **群聊路由**：@ 或引用定向、命令、`ping` 触发；多 Bot 全局指令去重。
 - **上下文与归档**：私聊多会话、群聊单会话；工作上下文、SQLite 对话记录与 JSONL 原始归档分开管理。
-- **知识与插件**：虚拟歌手 RAG 知识库、歌曲识别；插件支持消息钩子、配置 schema 与 LLM 工具注册。
+- **知识与插件**：虚拟歌手 RAG 知识库、歌曲识别；插件支持消息钩子、配置 schema 与 LLM 工具注册，并可从官方/自定义源安装、更新、卸载（含来源记录与事务恢复）。
 - **管理与审核**：FastAPI Web 面板；可选的独立审核面板只读访问消息归档。
 
 ## 安装与最小启动
@@ -48,12 +48,15 @@ OneBot 客户端连接 `ws://<主机>:8081/ws`（端口以 `server.port` 为准�
 | [开发指南](docs/DEVELOPMENT.md) | 代码结构、配置、插件与 LLM 工具开发、测试与 CI |
 | [代码地图](docs/CODE-MAP.md) | 模块定位、关键调用链与修改入口 |
 | [插件速查](docs/PLUGINS.md) | 内置插件命令与配置入口 |
+| [插件市场使用指南](docs/PLUGIN-MARKET-GUIDE.md) | 面板安装/更新/卸载、插件源管理与排障 |
+| [插件作者要求](docs/PLUGIN-AUTHORING.md) | 社区插件制作分级要求、CI 基线、发布与上架流程 |
+| [插件市场](docs/PLUGIN-MARKET.md) | 官方/自定义源、安装/更新/卸载事务、面板接口与发布流程 |
 | [配置与管理员参考](docs/ADMIN.md) | 配置入口、管理员权限、常用命令、数据与备份边界 |
 | [部署指南](docs/DEPLOYMENT.md) | 新环境部署、systemd 模板与发布前检查 |
 | [贡献指南](CONTRIBUTING.md) | 分支与 PR 流程、提交前检查 |
 | [开发守则](AGENTS.md) | 数据、生命周期、扩展与授权的硬性约束 |
 | [安全策略](SECURITY.md) | 漏洞的私密报告渠道 |
-| [待办清单](TODO.md) | 未完成事项与决策记录 |
+| [待办清单](TODO.md) | 活动待办、决策记录与已交付索引 |
 
 插件另有[表情包](plugins/meme_stealer/README.md)与[主动聊天](plugins/proactive_chat/README.md)独立文档。
 

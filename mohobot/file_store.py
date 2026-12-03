@@ -7,6 +7,7 @@ concurrent write corruption while allowing parallel access to different files.
 from __future__ import annotations
 
 import json
+import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -18,17 +19,67 @@ import aiofiles.os
 
 # ── Lock Registry ─────────────────────────────────────────────
 
-_file_locks: dict[str, "asyncio.Lock"] = {}
-"""Registry of per-file locks. Keyed by absolute file path."""
+_file_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
+"""Registry of per-file locks. Keyed by absolute file path.
+
+弱引用(#137): 没有协程持有/等待、也没有 JSONLWriter 等长生命周期对象
+引用时, 锁随垃圾回收自动释放, 不再按历史唯一路径无界增长; 活跃锁始终
+有强引用(局部变量/实例属性/async with), 互斥与等待语义不变。
+"""
 
 
 def _get_lock(file_path: str) -> "asyncio.Lock":
     """Get or create an asyncio.Lock for the given file path."""
     import asyncio
 
-    if file_path not in _file_locks:
-        _file_locks[file_path] = asyncio.Lock()
-    return _file_locks[file_path]
+    lock = _file_locks.get(file_path)
+    if lock is None:
+        # 先由局部变量持有强引用再登记: WeakValueDictionary 不保留值, 直接
+        # 写入临时对象会在返回前被回收。
+        lock = asyncio.Lock()
+        _file_locks[file_path] = lock
+    return lock
+
+
+async def snapshot_jsonl(file_path: str | Path, destination: str | Path) -> None:
+    """Copy a flushed, complete-line prefix without retiring live writers.
+
+    Appends queued on the same path lock resume against the live file after the
+    copy. A cancelled backup still drains its copy before releasing that lock.
+    """
+    import asyncio
+
+    path, target = Path(file_path), Path(destination)
+    lock = _get_lock(str(path.absolute()))
+
+    def copy_complete_lines():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        complete = 0
+        offset = 0
+        with path.open("rb") as source, target.open("wb") as output:
+            while chunk := source.read(64 * 1024):
+                output.write(chunk)
+                newline = chunk.rfind(b"\n")
+                if newline >= 0:
+                    complete = offset + newline + 1
+                offset += len(chunk)
+            output.truncate(complete)
+
+    async with lock:
+        task = asyncio.create_task(asyncio.to_thread(copy_complete_lines))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not task.cancelled():
+                task.result()
+            raise
 
 
 # ─── Path helpers ──────────────────────────────────────────────
@@ -74,6 +125,7 @@ class JSONLWriter:
         self._path = Path(file_path)
         self._lock = _get_lock(str(self._path.absolute()))
         self._file = None  # Lazy-open for append
+        self._retired = False
 
     async def _ensure_open(self):
         if self._file is None or self._file.closed:
@@ -82,7 +134,11 @@ class JSONLWriter:
 
     async def append(self, data: dict[str, Any]) -> None:
         """Append one JSON line to the file (thread-safe)."""
+        if self._retired:
+            return
         async with self._lock:
+            if self._retired:
+                return
             await self._ensure_open()
             line = json.dumps(data, ensure_ascii=False) + "\n"
             await self._file.write(line)
@@ -90,15 +146,50 @@ class JSONLWriter:
 
     async def append_batch(self, batch: list[dict[str, Any]]) -> None:
         """Append multiple lines atomically."""
+        if self._retired:
+            return
         async with self._lock:
+            if self._retired:
+                return
             await self._ensure_open()
             lines = "\n".join(json.dumps(d, ensure_ascii=False) for d in batch) + "\n"
             await self._file.write(lines)
             await self._file.flush()
 
+    def retire(self) -> None:
+        """Permanently skip queued/new appends; close() still drains active I/O.
+
+        This synchronous admission fence lets archive owners retire every cached
+        writer before yielding. A retired writer must never reopen after thaw.
+        Ordinary close() deliberately leaves non-retired writers reusable.
+        """
+        self._retired = True
+
+    async def _close_locked(self) -> None:
+        async with self._lock:
+            if self._file is not None:
+                if not self._file.closed:
+                    await self._file.close()
+                self._file = None
+
     async def close(self) -> None:
-        if self._file and not self._file.closed:
-            await self._file.close()
+        """Drain accepted writes and close, even if the caller is cancelled."""
+        import asyncio
+
+        closing = asyncio.create_task(self._close_locked())
+        cancelled = False
+        while not closing.done():
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                break
+        try:
+            closing.result()
+        finally:
+            if cancelled:
+                raise asyncio.CancelledError()
 
     @property
     def path(self) -> Path:
@@ -108,13 +199,27 @@ class JSONLWriter:
 # ── JSON Reader / Writer (full-file, lock-protected) ──────────
 
 
-async def json_read(file_path: str | Path) -> Any:
-    """Read and parse a JSON file with lock protection."""
+_NO_INITIAL_VALUE = object()
+
+
+async def json_read(file_path: str | Path, *, create_if_missing: Any = _NO_INITIAL_VALUE) -> Any:
+    """Read under the file lock, optionally seeding only a missing archive."""
     path = Path(file_path)
     lock = _get_lock(str(path.absolute()))
     async with lock:
         if not await aiofiles.os.path.exists(path):
-            return None
+            if create_if_missing is _NO_INITIAL_VALUE:
+                return None
+            content = json.dumps(create_if_missing, ensure_ascii=False, indent=2)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # The small initial write cannot outlive a cancelled startup's lock.
+            try:
+                with path.open("x", encoding="utf-8") as f:
+                    f.write(content)
+            except FileExistsError:
+                pass  # Another process created it; read it rather than overwrite it.
+            else:
+                return create_if_missing
         async with aiofiles.open(path, "r", encoding="utf-8") as f:
             content = await f.read()
         if not content.strip():
@@ -176,6 +281,8 @@ async def json_update(
 
 # ── JSONL Reader (read-only, lock-protected) ──────────────────
 
+_TAIL_READ_CHUNK = 64 * 1024  # jsonl_read_tail 反向分块读取的块大小(字节)
+
 
 async def jsonl_read_all(file_path: str | Path) -> list[dict[str, Any]]:
     """Read all lines from a JSONL file with lock protection."""
@@ -197,22 +304,55 @@ async def jsonl_read_all(file_path: str | Path) -> list[dict[str, Any]]:
 
 
 async def jsonl_read_tail(file_path: str | Path, n: int = 10) -> list[dict[str, Any]]:
-    """Read the last N lines from a JSONL file efficiently."""
+    """Read the last N lines from a JSONL file without loading the whole file.
+
+    Reads backwards in fixed-size chunks until N complete nonblank logical
+    lines are found. Only the unfinished line spans chunks, so a long blank
+    suffix is processed once rather than repeatedly copied/scanned. UTF-8
+    fragments are joined before decoding, including very long final lines.
+    Semantics are kept identical to the previous full-read version: same
+    per-path lock, blank lines skipped, malformed JSON lines skipped, the last
+    line is returned even without a trailing newline, and universal newlines
+    (``\r\n``, lone ``\r``, ``\n``) all delimit lines.
+    """
     path = Path(file_path)
+    if n <= 0:
+        return []
     lock = _get_lock(str(path.absolute()))
     async with lock:
         if not await aiofiles.os.path.exists(path):
             return []
 
-        async with aiofiles.open(path, "r", encoding="utf-8") as f:
-            # 注: 当前实现为整文件读入后取尾部(不是 seek); 大文件场景
-            # 调用方(chat_manager)应优先用 review loader 的增量索引。
-            content = await f.read()
+        async with aiofiles.open(path, "rb") as f:
+            await f.seek(0, 2)
+            pos = await f.tell()
+            lines: list[str] = []  # newest first, including malformed nonblank lines
+            fragments: list[bytes] = []  # unfinished line, rightmost fragment first
 
-    lines = [line.strip() for line in content.split("\n") if line.strip()]
-    tail = lines[-n:]
+            def finish_line(part: bytes) -> None:
+                fragments.append(part)
+                line = b"".join(reversed(fragments)).decode("utf-8", "replace").strip()
+                fragments.clear()
+                if line:
+                    lines.append(line)
+
+            while pos > 0 and len(lines) < n:
+                step = min(_TAIL_READ_CHUNK, pos)
+                pos -= step
+                await f.seek(pos)
+                # CRLF yields one extra empty piece, which blank filtering ignores.
+                pieces = (await f.read(step)).replace(b"\r", b"\n").split(b"\n")
+                for part in reversed(pieces[1:]):
+                    finish_line(part)
+                    if len(lines) == n:
+                        break
+                if len(lines) < n:
+                    fragments.append(pieces[0])
+            if pos == 0 and len(lines) < n:
+                finish_line(b"")
+
     result: list[dict[str, Any]] = []
-    for line in tail:
+    for line in reversed(lines):
         try:
             result.append(json.loads(line))
         except json.JSONDecodeError:

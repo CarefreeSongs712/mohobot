@@ -339,7 +339,9 @@ class BanPipelineTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(private=private):
                 event, raw = await self.dispatch(message, private=private)
-                self.assertTrue(event.message[-1]["data"]["url"].startswith("data:"))
+                self.assertEqual(event.message, raw["message"])
+                normalized = self.llm.calls[-1]["event"].message
+                self.assertTrue(normalized[-1]["data"]["url"].startswith("data:"))
                 self.assertEqual(self.archive(private=private)[-1]["message"], raw["message"])
                 self.assertNotIn("url", raw["message"][-1]["data"])
         # 私聊归一化 1 次; 群聊归一化 + 最近消息图片解析各 1 次。

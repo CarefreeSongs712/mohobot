@@ -42,7 +42,7 @@ from mohobot.music_knowledge.knowledge_service import (
     get_song_detail,
 )
 from mohobot.music_knowledge.normalize import bracket_core, normalize_name
-from mohobot.music_knowledge.pool import ensure_init, get_session
+from mohobot.music_knowledge.pool import acquire_session_factory, get_session
 from mohobot.music_knowledge.song_database import Song
 
 # 歌词倒排的 gram 长度(参与缓存指纹; 改变时必须同时递增
@@ -248,13 +248,13 @@ class _IndexSnapshot:
     fingerprint: str = ""
 
 
-def _load_song_rows() -> List[Tuple[str, str, str]]:
+def _load_song_rows(session_factory=None) -> List[Tuple[str, str, str]]:
     """一次查出 (uuid, name, lyrics), 保持数据库返回顺序。
 
     缓存必须复用同一顺序: ``LyricGramIndex`` 的整数 doc id 按传入顺序
     分配, ``_find_by_lyrics`` 也按此顺序返回第一首命中。
     """
-    with get_session() as db:
+    with (session_factory() if session_factory is not None else get_session()) as db:
         rows = db.query(Song.uuid, Song.name, Song.lyrics).all()
     return [
         (str(uuid), name or "", lyrics or "")
@@ -293,6 +293,7 @@ class SongInfoMatcher:
         index_cache: Optional[Dict[str, Any]] = None,
         build: Optional[Dict[str, Any]] = None,
     ):
+        db_folder = os.path.abspath(db_folder)
         self._db_folder = db_folder
         self._db_file = db_file
         self._db_path = os.path.join(db_folder, db_file)
@@ -340,7 +341,7 @@ class SongInfoMatcher:
         self._snapshot: Optional[_IndexSnapshot] = None
         self._snapshot_source = "pending"
         self._ready = threading.Event()
-        self._build_thread: Optional[threading.Thread] = None
+        self._build_threads: set[threading.Thread] = set()
         self._building = False
         self._dirty = False
         self._build_reason = ""
@@ -355,7 +356,7 @@ class SongInfoMatcher:
         self._cache_size = cache_size
         self._lock = threading.RLock()
 
-        ensure_init(db_folder, db_file)
+        self._session_factory = acquire_session_factory(db_folder, db_file)
 
         if (
             self._build_mode == "sync"
@@ -419,7 +420,7 @@ class SongInfoMatcher:
         rows: List[Tuple[str, str, str]] = []
         for _ in range(max(1, attempts)):
             before = self._safe_fingerprint()
-            rows = _load_song_rows()
+            rows = _load_song_rows(self._session_factory)
             after = self._safe_fingerprint()
             if before == after:
                 return rows, after
@@ -623,12 +624,18 @@ class SongInfoMatcher:
                 name=f"song-index-build-{reason}",
                 daemon=True,
             )
-            self._build_thread = thread
+            # Retain threads until they exit, even after the worker clears _building.
+            self._build_threads = {t for t in self._build_threads if t.is_alive()}
+            try:
+                thread.start()
+            except Exception:
+                self._building = False
+                raise
+            self._build_threads.add(thread)
         logger.info(
             f"歌曲索引后台构建已调度(reason={reason}, mode={self._build_mode}, "
             f"yield_every={self._yield_every})"
         )
-        thread.start()
 
     def request_rebuild(self, *, reason: str = "manual") -> None:
         """非阻塞地请求重建索引。
@@ -667,22 +674,27 @@ class SongInfoMatcher:
         snap = self._snapshot
         return len(snap.index) if snap is not None else 0
 
-    def close(self, timeout: float = 5.0) -> None:
-        """请求后台构建停止并等待线程退出(进程内重启时避免双构建)。
+    def close(self, timeout: float = 5.0) -> bool:
+        """停止接收后台构建请求，返回所有构建线程是否已退出。
 
-        构建线程是纯 CPU 循环, 只能在每 ``yield_every`` 首的让出点响应取消;
-        超时后不杀线程(daemon), 但会在下一个让出点抛 _BuildCancelled 退出。
+        构建线程在让出点响应取消。关闭超时后可以再次调用以等待剩余线程。
         """
-        self._closing = True
+        deadline = time.monotonic() + timeout
         with self._lock:
-            thread = self._build_thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout)
-        if thread is not None and thread.is_alive():
-            logger.warning(
-                f"歌曲索引构建线程未在 {timeout:.1f}s 内退出, "
-                "将在下一个让出点取消"
-            )
+            self._closing = True
+            threads = tuple(self._build_threads)
+        current = threading.current_thread()
+        for thread in threads:
+            if thread is not current:
+                thread.join(max(0.0, deadline - time.monotonic()))
+        with self._lock:
+            self._build_threads = {t for t in self._build_threads if t.is_alive()}
+            remaining = len(self._build_threads)
+        if remaining:
+            logger.warning(f"歌曲索引仍有 {remaining} 个构建线程未在 {timeout:.1f}s 内退出")
+        else:
+            self._session_factory.close()
+        return remaining == 0
 
     def _build_worker(self, reason: str) -> None:
         current = reason
@@ -707,7 +719,6 @@ class SongInfoMatcher:
             with self._lock:
                 if self._closing or not self._dirty:
                     self._building = False
-                    self._build_thread = None
                     return
                 self._dirty = False
                 current = "dirty"
@@ -973,7 +984,7 @@ class SongInfoMatcher:
         与部分站点字符需谨慎, 因此先做不区分大小写的全等, 再做包含。
         """
         try:
-            with get_session() as db:
+            with self._session_factory() as db:
                 from mohobot.music_knowledge.song_database import Song
                 # 先精确(全等), 再包含; 分开查保证精确优先, 避免长名抢先
                 exact = (
@@ -1007,7 +1018,7 @@ class SongInfoMatcher:
         用户只说《九九八十一》也应命中; 但核名与原文同长时优先原文。
         """
         try:
-            with get_session() as db:
+            with self._session_factory() as db:
                 from sqlalchemy import func
 
                 rows = (
@@ -1078,7 +1089,7 @@ class SongInfoMatcher:
 
     def _query_detail(self, name: str) -> Dict[str, str]:
         try:
-            with get_session() as db:
+            with self._session_factory() as db:
                 return get_song_detail(db, name)
         except Exception as e:
             logger.debug(f"歌曲详情查询失败 {name}: {e}")
@@ -1119,15 +1130,19 @@ def build_song_index_cache(
     if not fuzzy:
         # 没有 gram 索引时缓存收益很低, 与 matcher 的同步降级保持一致。
         return None
-    ensure_init(db_folder, db_file)
+    db_folder = os.path.abspath(db_folder)
     db_path = os.path.join(db_folder, db_file)
 
     def _fp() -> str:
         return compute_fingerprint(db_path, gram_size=gram_size, fuzzy=fuzzy)
 
-    before = _fp()
-    rows = _load_song_rows()
-    fingerprint = _fp()
+    session_factory = acquire_session_factory(db_folder, db_file)
+    try:
+        before = _fp()
+        rows = _load_song_rows(session_factory)
+        fingerprint = _fp()
+    finally:
+        session_factory.close()
     if before != fingerprint:
         logger.info("歌曲库在子进程读取索引行期间发生变化, 放弃写缓存")
         return None

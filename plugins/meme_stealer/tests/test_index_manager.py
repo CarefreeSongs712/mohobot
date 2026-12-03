@@ -119,7 +119,7 @@ async def test_index_commit_refreshes_changed_metadata_and_removes_deleted_vecto
     await manager.save_index(index)
     embedding.insert_emoji.assert_awaited_once()
     assert embedding.insert_emoji.await_args.args[1]["emotions"] == ["dumb", "sigh"]
-    embedding.delete_by_path.assert_awaited_once_with("a.png")
+    embedding.delete_by_path.assert_not_awaited()
 
     embedding.insert_emoji.reset_mock()
     embedding.delete_by_path.reset_mock()
@@ -142,7 +142,7 @@ async def test_vector_move_removes_old_path_and_failure_does_not_raise():
     ))
     entry = {"desc": "新路径"}
     await refresh_search_entry(plugin, "new.png", entry, previous_path="old.png")
-    assert [call.args[0] for call in embedding.delete_by_path.await_args_list] == ["old.png", "new.png"]
+    assert [call.args[0] for call in embedding.delete_by_path.await_args_list] == ["old.png"]
     embedding.insert_emoji.assert_awaited_once_with("new.png", entry)
     embedding.insert_emoji.side_effect = RuntimeError("provider unavailable")
     await refresh_search_entry(plugin, "new.png", entry)

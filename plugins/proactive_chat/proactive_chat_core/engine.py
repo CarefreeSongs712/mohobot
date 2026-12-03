@@ -310,12 +310,6 @@ class ProactiveEngine:
     # ── 单会话主动消息流程 ────────────────────────────────
 
     async def _run_session(self, key: str, cfg: dict, now: float) -> None:
-        # 封禁检查(issue #9 第 2 点): 用户可能在排队/冷却期间被封禁,
-        # 到期后不得再生成或发送主动消息(否则绕过封禁策略)。
-        if await self._is_banned_key(key):
-            await self._mutate_state(lambda st: st.get("sessions", {}).pop(key, None))
-            logger.debug(f"[主动消息] 跳过已封禁会话: {key}")
-            return
         bot_id, _, user_id = key.partition(":")
         if user_id in self._exclude_set():
             return
@@ -326,19 +320,39 @@ class ProactiveEngine:
             if not isinstance(entry, dict) or "next_trigger_time" not in entry:
                 return  # 生成排队期间被用户消息取消/重排
 
+            # 查询异常与确认封禁不同：都禁止本次生成/发送，但前者保留会话重试。
+            banned = await self._is_banned_key(key)
+            if banned is None:
+                await self._mutate_state(_set_next_trigger_if_idle(
+                    key, max(entry["next_trigger_time"], now + self.tick_interval()),
+                    entry.get("last_message_time", 0),
+                ))
+                return
+            if banned:
+                await self._mutate_state(lambda st: st.get("sessions", {}).pop(key, None))
+                logger.debug(f"[主动消息] 跳过已封禁会话: {key}")
+                return
+
             bot_manager = self._ref("bot_manager")
             instance = bot_manager.get(bot_id) if bot_manager else None
-            if instance is None:
+            # issue #131: 禁用/已被重连替换的连接不得再生成主动消息(禁用 bot
+            # 的入站事件会被丢弃, 但主动聊天是独立定时器, 必须自己查开关)。
+            if (
+                instance is None
+                or getattr(instance, "stale", False)
+                or not self._bot_enabled(instance)
+            ):
                 # bot 离线: 顺延而不是反复消耗窗口, 避免重连后过期补发
                 overdue = now - entry["next_trigger_time"]
                 if overdue > _OFFLINE_POSTPONE_SECONDS:
-                    logger.info(f"[主动消息] {key} bot 未连接, 顺延 {_OFFLINE_POSTPONE_SECONDS}s")
+                    logger.info(f"[主动消息] {key} bot 未连接/已停用, 顺延 {_OFFLINE_POSTPONE_SECONDS}s")
                     await self._mutate_state(_set_next_trigger(key, now + _OFFLINE_POSTPONE_SECONDS))
                 return
 
+            bot_config = deepcopy(getattr(instance, "config", None))
             llm = self._ref("llm_service")
-            # LLMService._available 即 _chat_client is not None; 这里直接判客户端
-            if llm is None or getattr(llm, "_chat_client", None) is None:
+            # 与普通聊天共用 provider / bot override / 旧配置的解析顺序。
+            if llm is None or not llm.is_chat_available(bot_config):
                 if now - entry["next_trigger_time"] > _OFFLINE_POSTPONE_SECONDS:
                     logger.warning(f"[主动消息] {key} LLM 未就绪, 顺延 {_OFFLINE_POSTPONE_SECONDS}s")
                     await self._mutate_state(_set_next_trigger(key, now + _OFFLINE_POSTPONE_SECONDS))
@@ -380,7 +394,6 @@ class ProactiveEngine:
             event, prompt = self._build_synthetic_event(
                 instance, user_id, entry, unanswered_count,
             )
-            bot_config = deepcopy(getattr(instance, "config", None))
             persona = persona_service.resolve(bot_config, session.get("persona_id", ""))
             try:
                 reply, _tool_results = await llm.chat(
@@ -450,6 +463,33 @@ class ProactiveEngine:
                         logger.info(f"[主动消息] {key} 模型判断对方不希望被打扰, 暂停主动消息(对方回复后恢复)")
                     return
                 reply = reply_after_marker or reply
+
+            # issue #131: 生成/决策是长等待, 期间 bot 可能被禁用、插件可能被
+            # 关闭、用户可能被封禁。实际发送前必须重验, 否则停用后仍会发出
+            # 生成中的主动消息, 绕过开关与封禁策略。
+            if not self._cfg().get("enable", True):
+                logger.info(f"[主动消息] {key} 插件生成期间已停用, 丢弃本次主动消息")
+                return
+            current_manager = self._ref("bot_manager")
+            current_instance = current_manager.get(bot_id) if current_manager else None
+            if (
+                current_instance is None
+                or getattr(current_instance, "stale", False)
+                or not self._bot_enabled(current_instance)
+            ):
+                logger.info(f"[主动消息] {key} bot 生成期间离线/被停用, 丢弃本次主动消息")
+                return
+            banned = await self._is_banned_key(key)
+            if banned is None:
+                await self._mutate_state(_set_next_trigger_if_idle(
+                    key, self._clock() + self.tick_interval(), gen_start_message_time,
+                ))
+                return
+            if banned:
+                await self._mutate_state(
+                    lambda st: st.get("sessions", {}).pop(key, None))
+                logger.info(f"[主动消息] {key} 发送前检测到封禁, 丢弃本次主动消息")
+                return
 
             display = await self._send(bot_id, user_id, event, reply)
             if not display:
@@ -668,8 +708,14 @@ class ProactiveEngine:
             return kind, remaining  # 标记附带正文: 按正文发送
         return kind, ""
 
-    async def _is_banned_key(self, key: str) -> bool:
-        """该会话键是否对应已被全局封禁的用户/群(未注入 BanStore 时返回 False)。"""
+    @staticmethod
+    def _bot_enabled(instance: Any) -> bool:
+        """bot 配置开关(config.enabled); 实例/配置缺失时保守视为不可发送。"""
+        config = getattr(instance, "config", None)
+        return config is not None and bool(getattr(config, "enabled", True))
+
+    async def _is_banned_key(self, key: str) -> bool | None:
+        """True=确认封禁、False=未封禁、None=查询失败(本轮禁止发送并重试)。"""
         store = self._ref("ban_store")
         if store is None:
             return False
@@ -685,9 +731,11 @@ class ProactiveEngine:
             scope, target = "private", parts[-1]
         try:
             banned, _reason = await store.is_banned(f"{scope}:{target}", str(target))
-        except Exception as exc:  # noqa: BLE001 - 查询失败不阻断发送
-            logger.debug(f"[主动消息] 封禁检查失败({key}): {exc}")
-            return False
+        except Exception as exc:  # noqa: BLE001 - 查询失败时保守跳过
+            # issue #131: 封禁状态未知时 fail-closed(旧实现 fail-open 会
+            # 绕过封禁继续发送), 并升为 warning 便于发现 BanStore 故障。
+            logger.warning(f"[主动消息] 封禁检查失败, 保留会话稍后重试({key}): {exc}")
+            return None
         return bool(banned)
 
     async def _send(self, bot_id: str, user_id: str, event: PrivateMessageEvent,
@@ -702,6 +750,13 @@ class ProactiveEngine:
                 return ""
         ws_server = self._ref("ws_server")
         if ws_server is None:
+            return ""
+        # issue #131: 兜底 WS 直发也必须过统一 enabled 保护, 否则插件/handler
+        # 装配异常时会绕过 bot 开关向已停用账号发消息。
+        bot_manager = self._ref("bot_manager")
+        instance = bot_manager.get(bot_id) if bot_manager else None
+        if instance is None or getattr(instance, "stale", False) or not self._bot_enabled(instance):
+            logger.info(f"[主动消息] {bot_id}:{user_id} bot 未连接/已停用, 兜底发送跳过")
             return ""
         # 已知缺口: 兜底 WS 直发不经过 MessageHandler 的 OOC 三防。仅当
         # message_handler 未注入或没有 send_proactive_reply 时走到这里;

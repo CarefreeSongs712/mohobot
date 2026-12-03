@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import os
 import threading
+import weakref
+from contextlib import contextmanager
 from typing import Optional
 
 from sqlalchemy import create_engine, event
@@ -25,22 +27,79 @@ from mohobot.music_knowledge.song_database import (
     Base, _configure_sqlite, migrate_song_schema,
 )
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 _engine = None
 _SessionLocal: Optional[sessionmaker] = None
 _engine_url: str = ""
+_leases: dict = {}
+_retired: set = set()
 
 
-def ensure_init(db_folder: str, db_file: str) -> None:
-    """初始化歌曲库连接池(幂等; 换路径时重连)。"""
+def _retire_engine(engine) -> None:
+    """Called under _lock; active owners retain the engine until their last use."""
+    if _leases.get(engine, 0):
+        _retired.add(engine)
+    else:
+        engine.dispose()
+
+
+def _release_engine(engine) -> None:
+    with _lock:
+        count = _leases[engine] - 1
+        if count:
+            _leases[engine] = count
+        else:
+            del _leases[engine]
+            if engine in _retired:
+                _retired.remove(engine)
+                engine.dispose()
+
+
+class _SessionFactoryLease:
+    """A bound factory owner plus short leases for its in-flight sessions."""
+
+    def __init__(self, factory):
+        self._factory = factory
+        self._engine = factory.kw["bind"]
+        self._closed = False
+        _leases[self._engine] = _leases.get(self._engine, 0) + 1
+        self._finalizer = weakref.finalize(self, _release_engine, self._engine)
+
+    @contextmanager
+    def __call__(self):
+        with _lock:
+            if self._closed:
+                raise RuntimeError("song database factory lease is closed")
+            _leases[self._engine] = _leases.get(self._engine, 0) + 1
+        try:
+            with self._factory() as session:
+                yield session
+        finally:
+            _release_engine(self._engine)
+
+    def close(self) -> None:
+        with _lock:
+            self._closed = True
+            self._finalizer()
+
+
+def acquire_session_factory(db_folder: str, db_file: str) -> _SessionFactoryLease:
+    """Acquire an explicit owner unaffected by later global database switches."""
+    with _lock:
+        return _SessionFactoryLease(ensure_init(db_folder, db_file))
+
+
+def ensure_init(db_folder: str, db_file: str) -> sessionmaker:
+    """初始化全局池并返回绑定本次路径的 factory；已有使用者不会随切库漂移。"""
     global _engine, _SessionLocal, _engine_url
+    db_folder = os.path.abspath(db_folder)
     os.makedirs(db_folder, exist_ok=True)
     url = f"sqlite:///{os.path.join(db_folder, db_file)}"
     with _lock:
         if _engine is not None and _engine_url == url:
-            return
+            return _SessionLocal
         if _engine is not None:
-            _engine.dispose()
+            _retire_engine(_engine)
         # 每线程独立连接: 线程池内各线程各持一个, 天然线程安全
         _engine = create_engine(
             url,
@@ -53,13 +112,21 @@ def ensure_init(db_folder: str, db_file: str) -> None:
         migrate_song_schema(_engine)
         _SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=_engine)
         _engine_url = url
+        return _SessionLocal
+
+
+def get_session_if_initialized() -> Session | None:
+    """从已发布的连接池取会话，不初始化或切换数据库。"""
+    factory = _SessionLocal
+    return factory() if factory is not None else None
 
 
 def get_session() -> Session:
     """获取一个 SQLAlchemy Session(线程内安全; 调用方负责 close/with)。"""
-    if _SessionLocal is None:
+    db = get_session_if_initialized()
+    if db is None:
         raise RuntimeError("music_knowledge pool 未初始化, 请先调用 pool.ensure_init()")
-    return _SessionLocal()
+    return db
 
 
 def close_all() -> None:
@@ -67,7 +134,7 @@ def close_all() -> None:
     global _engine, _SessionLocal, _engine_url
     with _lock:
         if _engine is not None:
-            _engine.dispose()
+            _retire_engine(_engine)
             _engine = None
         _SessionLocal = None
         _engine_url = ""

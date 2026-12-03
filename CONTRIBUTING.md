@@ -26,7 +26,7 @@
 
 ### 新功能
 
-- 明确目标、场景与验收标准；只有**跨模块、行为有歧义或影响多个入口**时才按 [docs/SPEC-TEMPLATE.md](docs/SPEC-TEMPLATE.md) 写 spec（放 `docs/designs/`，标注草案/已评审），其余直接提 issue/PR。
+- 明确目标、场景与验收标准；只有**跨模块、行为有歧义或影响多个入口**时才按 [docs/SPEC-TEMPLATE.md](docs/SPEC-TEMPLATE.md) 写 spec（放 `docs/designs/`，状态口径见 [docs/DESIGN-INDEX.md](docs/DESIGN-INDEX.md)），其余直接提 issue/PR。
 - 评审后建分支实现；大功能可拆多个 PR。
 
 ### Bug 修复
@@ -41,7 +41,8 @@
 
 ### 规格生命周期
 
-- 进行中的 spec 标“草案/已评审”，实现完成后补交付记录并标“已实现（历史）”。
+- 设计与计划文件首部写明 `> 状态：… · 日期：… · 基线/交付：…`，状态取值与登记规则见 [docs/DESIGN-INDEX.md](docs/DESIGN-INDEX.md)；新建 spec/plan 时在同一个 PR 登记索引。
+- 进行中的 spec 标“提案 / 已批准·实施中”，实现完成后更新为“已实现·已合入（PR）”或“已实现·待合入（PR 评审中）”。
 - 已完成的历史设计**不删除**：本仓库保留 `docs/designs/` 作为决策历史，但不得把历史设计当作当前行为说明；持久约束由测试和 [AGENTS](AGENTS.md) 承载。
 
 ## 提交前检查
@@ -57,8 +58,11 @@
 - 用户/管理员：README、[docs/ADMIN.md](docs/ADMIN.md)、[docs/PLUGINS.md](docs/PLUGINS.md)；
 - 开发与架构：docs/DEVELOPMENT.md、docs/CODE-MAP.md；
 - 部署与发布：docs/DEPLOYMENT.md；
-- 未完成事项与决策：TODO.md；
+- 未完成事项与决策：[TODO.md](TODO.md)（更新规则见其 §0）；
+- 设计/计划状态：[docs/DESIGN-INDEX.md](docs/DESIGN-INDEX.md)；
 - 历史审计与设计稿：保持日期/版本标注，不改写成“当前状态”。
+
+更新要求：行为变更的同 PR 更新受影响文档；新增 spec/plan 登记设计索引；`dev → main` 的 release PR 前刷新 TODO 的核对基点与活动项；纯文档 PR 至少检查相对链接与格式。
 
 ## 关于 AI 辅助
 

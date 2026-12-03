@@ -11,11 +11,11 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
-    Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text,
-    UniqueConstraint, create_engine, event, text,
+    Column, DateTime, Float, ForeignKey, Integer, String, Text,
+    UniqueConstraint, create_engine, event,
 )
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import declarative_base, relationship, sessionmaker
+from sqlalchemy.orm import declarative_base, sessionmaker
 
 Base = declarative_base()
 
@@ -119,6 +119,9 @@ _SessionLocal: sessionmaker | None = None
 def init_sql_db(db_folder: str = "data/database", db_file: str = "mohobot.db") -> Engine:
     """初始化 SQLite 引擎(独立库, 参数与 Agent-LuoTianyi 风格一致)。"""
     global _engine, _SessionLocal
+    from mohobot.db.maintenance import database_gate
+
+    gate = database_gate(os.path.join(db_folder, db_file))
     if not os.path.exists(db_folder):
         os.makedirs(db_folder, exist_ok=True)
 
@@ -129,13 +132,34 @@ def init_sql_db(db_folder: str = "data/database", db_file: str = "mohobot.db") -
         isolation_level="AUTOCOMMIT",
     )
 
+    @event.listens_for(_engine, "do_connect")
+    def _open_connection(dialect, connection_record, cargs, cparams):
+        # Even creating a missing SQLite file must stay outside a restore's
+        # absent-target compensation window.
+        with gate.shared():
+            return dialect.connect(*cargs, **cparams)
+
     @event.listens_for(_engine, "connect")
     def _set_sqlite_pragma(dbapi_connection, connection_record):
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA synchronous=NORMAL")
-        cursor.execute("PRAGMA busy_timeout=15000")
-        cursor.close()
+        with gate.shared():
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA synchronous=NORMAL")
+                cursor.execute("PRAGMA busy_timeout=15000")
+            finally:
+                cursor.close()
+
+    @event.listens_for(_engine, "checkout")
+    def _admit_connection(dbapi_connection, connection_record, connection_proxy):
+        gate.acquire_shared()
+        connection_record.info["mohobot_maintenance_gate"] = gate
+
+    @event.listens_for(_engine, "checkin")
+    def _release_connection(dbapi_connection, connection_record):
+        lease = connection_record.info.pop("mohobot_maintenance_gate", None)
+        if lease is not None:
+            lease.release_shared()
 
     _SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=_engine)
     Base.metadata.create_all(bind=_engine)

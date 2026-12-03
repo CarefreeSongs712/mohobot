@@ -44,6 +44,8 @@ QQ 协议端(NapCat 等) ──反向WS──▶ WSServer ──▶ MessageHandl
 | `mohobot/knowledge/` | 虚拟歌手知识库（RAG 文档分块 + 向量索引 + 语义检索与 Rerank） |
 | `mohobot/db/` | 独立 SQLite（`conversations` 表） |
 | `mohobot/web_panel/` | 主管理面板（FastAPI + 单文件前端 `static/index.html`） |
+| `mohobot/plugin_market/` | 插件市场：索引/来源、安装更新卸载事务（journal）与启动恢复 |
+| `mohobot/plugins/` | 插件导入跟踪（`imports.py`）、安装器与来源记录 |
 | `plugins/` | 动态加载插件 |
 | `review/` | 聊天记录审核面板（半独立进程） |
 | `tests/` | 原生 runner 与 pytest 双入口回归测试 |
@@ -140,22 +142,27 @@ python tests/mock_persona_ab_panel.py --port 19091  # 临时模拟 WebPanel，�
 
 ### GitHub Actions CI
 
-`.github/workflows/ci.yml` 在 PR、`push main` / `push dev` 和手工触发时执行。只读仓库权限，不使用生产密钥；仅 PR 上同一分支的新运行会取消旧运行。pytest、插件重载、并发专项随 workflow 执行；legacy `tests/_run_all.py` 仅在 `push main` 时额外运行。
+`.github/workflows/ci.yml` 在 PR、`push main` / `push dev` 和手工触发时执行。只读仓库权限，不使用生产密钥；同一 PR 或 `dev` 分支的新运行会取消旧运行，`push main` 不取消旧运行。pytest、插件重载、并发专项随 workflow 执行；legacy `tests/_run_all.py` 仅在 `push main` 时额外运行。
 
 | job | 范围 | 是否阻塞 PR |
 |---|---|---|
-| Tests (Python 3.12) | compileall、逐用例 pytest（排除并发文件）、插件热重载专项、并发专项；legacy runner 仅在 `push main` 运行 | 是 |
+| Tests (Python 3.12) | compileall、逐用例 pytest（排除并发文件）、插件热重载专项、mock 启停、并发专项；legacy runner 仅在 `push main` 运行 | 是 |
+| Panel DOM tests (Windows venv) | Windows 标准 `.venv/Scripts/python.exe` 与 Node 22 执行 `tests/test_plugin_config_webui.py`；仅需 pytest，无业务配置 | 是 |
+| Minimum dependency floor (websockets 13.0) | 固定声明的最低 websockets 版本，执行 `pip check` 及导入/构造回归 | 是 |
+| Lint changed Python files (new code) | 相对本次 base 的改动 Python 文件执行 Ruff `E4,E7,E9,F`（忽略 `E402`），并检查 diff 空白错误；无 base 的手动运行跳过改动文件检查 | 是 |
 | Syntax and control-flow checks | 全仓 Ruff `E9,F63,F7` | 是 |
 | Meme plugin regression | 插件自己的 pytest 和现有 lint 规则 | 是 |
 | Ruff debt report | Ruff `E4,E7,E9,F`（忽略 `E402`）的既有告警，写入 step summary 并上传 artifact | 否（job 保持绿色，见下） |
 
 阻塞 job 是 PR 的合并信号；它们失败就是真的失败。pytest 进程带 `timeout` 与 `faulthandler_timeout`；其他步骤分别使用 workflow 中配置的命令/超时。
 
-`Ruff debt report` 是**信息性**的：它报告较宽规则集（忽略 `E402`）下的 lint 结果，但不阻塞 PR；报告写入 step summary，并作为 `ruff-debt-report` artifact 上传。具体条目数随代码变化，应查看对应 Actions 运行，不在此固定数字。阻塞门禁仍是上表列出的 `E9,F63,F7` 规则。
+`Ruff debt report` 是**信息性**的：它报告较宽规则集（忽略 `E402`）下的 lint 结果，但不阻塞 PR；报告写入 step summary，并作为 `ruff-debt-report` artifact 上传。具体条目数随代码变化，应查看对应 Actions 运行，不在此固定数字。全仓语法门禁使用 `E9,F63,F7`，改动 Python 文件另受上表较宽规则集约束。
 
 **Python 兼容性策略：只支持 3.12+。** 当前 CI 使用 Python 3.12；仓库未承诺 3.10/3.11 兼容。过去版本的兼容测试记录仅适用于当时提交，不代表当前支持范围。
 
-仓库管理员还需设置分支保护并选择上面三个阻塞检查，workflow 本身不会修改保护设置。
+仓库管理员还需在分支保护或规则集中逐项选择当前 workflow 的阻塞 job；新增或重命名 job 后同步规则，不能只固定最早的三个检查。workflow 本身不会修改保护设置，也不能仅凭全部 job 绿色断言分支保护已启用。
+
+发布前先固定候选提交 SHA，再对同一合成版本执行完整验收：根 pytest、legacy runner、并发、封禁链、插件重载、mock 启停、独立 meme 套件及其 lint、全仓语法与改动文件 lint、编译、涉及页面的行为回归，以及临时数据上的升级/恢复检查。单个 PR 的绿色结果不能替代最终候选的验收；候选内容发生变化后，重跑受影响的检查并记录新 SHA。CI 不包含的专项仍由维护者执行，命令和覆盖边界见上文。验收后通过 `dev → main` 的 release PR 发布。
 
 meme 插件应在独立目录执行，避免与根测试命名空间混用：
 
@@ -231,12 +238,12 @@ if __name__ == "__main__":
 | 4 | `LLMService`；把 `summarize_context` 注入 ContextManager + `set_trim_config(...)` |
 | 4b | 情感系统 `EmotionManager`（`emotion.enabled` 为真才建，失败降级） |
 | 4c | `ImageCache`；TTS `TTSService`（`tts.enabled` + `base_url`，失败降级） |
-| 5 | `PluginSystem` + 注入点设置 → `load_plugins()` |
+| 5 | 创建 `PluginSystem`，准备管理员配置、任务监督器、歌曲匹配器和可选 Anysearch 客户端；此时不激活插件 |
 | 6 | `DatabaseManager`（`database.enabled`）→ `MessageHandler(...)` |
 | 7 | 拦截器：`BanStore`/`BanInterceptor`、`CommandHandler`、`KeywordFilter` |
-| 8 | `WSServer` → 回填循环引用（`message_handler._ws`、`command_handler._ws`） |
-| 8b | TTS 注入 ws + `start()`；插件 `set_runtime_refs(ws_server=...)` + `apply_injections()` |
-| 9 | `ws_server.set_event_callback(message_handler.handle_event)` → `ws_server.start()` |
+| 8 | `WSServer` → 回填循环引用（`message_handler._ws`、`command_handler._ws`）；若启用 TTS，注入 WS 并启动 TTS；最后连接入站回调 |
+| 8b | `PluginSystem.set_runtime_refs(...)` → `load_plugins()`；先注入，再调用 `on_startup` |
+| 9 | `ws_server.start()`，此时才开始接收入站事件 |
 | 10 | `WebPanel` 创建 + 作为受监管任务启动 |
 | 11 | 上下文周期压缩任务 `context-sweep` |
 | 12 | `_maybe_start_review_panel()` 拉起审核面板独立进程 |
@@ -251,6 +258,12 @@ interceptors = [ban_filter, plugin_system, command_handler, keyword_filter]
 **事件回调**：`WSServer._dispatch` 把事件作为**独立 task** 派发（`owner="events"`），慢处理器不会阻塞 WS 连接。
 
 **优雅关闭**：`shutdown()` 顺序为 WebPanel → 插件 `on_shutdown` + 取消 owner `plugins` → 取消 `context-sweep` → 情感 flush → TTS stop → WS stop → LLM close → ImageCache close → MessageHandler.close()（刷文件 writer）→ UsageRecorder close → supervisor shutdown。
+
+关闭阶段发生普通异常时仍继续清理其他服务，最后报告失败；已完成的阶段按资源实例记录，重试只处理尚未完成的阶段。情感落盘失败时保留原 manager 和 dirty 状态；监管器仍有在途任务也视为关闭未完成。`startup()` 在关闭成功前拒绝重新装配，修复存储故障后可重试关闭/重启，不能用新实例覆盖未落盘状态。
+
+`WSServer.stop()` 先关闭新事件/消息准入并排空出站队列，再结清在途发送和归档，最后关闭 WebSocket 与归档 writer。已派发消息的归档由传输层持有，supervisor 取消发送调用方时不取消归档；关闭期间仍接收已有发送的 echo，超时才使用 `local:` 身份。私聊合并转发与普通消息走同一禁用检查、队列、追踪和归档路径。
+
+应用进入关闭时先同步退休当前插件代，封闭事件、配置变更和工具准入；工具排空超时、调用方取消或在途激活/回滚都不能重新开放该代。旧实例与任务仍保留供重试，成功退休后重新装配的新代可正常启用。普通热重载在退休前排空失败时仍恢复旧代准入。
 
 > **关键约束（`main.py:551-557` 有注释警告）**：`startup()` 和 `run_forever()` 必须共享**同一个 event loop**。曾用两次 `asyncio.run()` 导致服务器全部死亡。
 
@@ -528,12 +541,15 @@ OOC 治理分两层: `reply.ooc_guard_enabled` 在发送口(含 TTS 文案)删�
 ### 6.1 形态与加载
 
 - **单文件插件**：`plugins/xxx.py` → 插件名 `xxx`。
-- **目录插件**：`plugins/xxx/main.py` → 插件名 `xxx`（目录里**必须有 `main.py`**，否则整个目录被跳过）。
-- 跳过规则：以 `_` 开头、`__pycache__`、没有 `main.py` 的目录。
+- **目录插件**：默认入口 `plugins/xxx/main.py`；有清单时可指定相对于包根的入口（如 `src/worker.py`），内置插件名取清单 `name`。外置插件要求清单名与安装目录名一致；不一致时不执行入口，错误条目以安装目录名作为配置、重载与卸载的操作身份，列表错误说明同时给出目录与声明名。可选的 `_conf_schema.json` 放包根，加载失败时仍可读取合法 schema。外置插件另见[插件 API 与清单](PLUGIN-API.md)。
+- 跳过规则：以 `_` 或 `.` 开头的目录、没有所选入口文件的目录。
   > 现状：`plugins/feed/` 是只剩 `__pycache__` 的空目录（已删插件的残留），加载器会静默跳过。
-- 导入方式：`importlib.util.spec_from_file_location(f"mohobot_plugin_{name}", ...)`，**不注册进 `sys.modules`**；类必须是该模块内定义的、字面名为 `Plugin` 的类。
-- 目录插件会把自己的目录插进 `sys.path`，所以 `main.py` 里可以 `import xxx_core`（wifepicker / relationship / qzone 都这样组织）。
-- **热重载**：`reload_plugins()` = `shutdown_plugins()` + 清空 + 重新 `load_plugins()`（内含 `apply_injections` / `startup_plugins` / `start_tick_tasks`）。**没有文件监听 watchdog**，由面板按钮或 `set_enabled` 触发。
+- 导入方式：入口以 `mohobot_plugin_{name}` 载入 `sys.modules`；类必须是该入口模块内定义的、字面名为 `Plugin` 的类。
+- 目录插件的导入根是包根，即使入口在子目录，也可用根相对导入或现有的 `import xxx_core` 形式（wifepicker / relationship / qzone 都这样组织）。
+- **热重载**：`reload_plugins()` 退役旧实例后重新扫描；`reload_plugin(name)` 只针对指定插件。冷启动和热重载都先注入，再运行 `on_startup`；成功的实例才开始接收事件和运行 tick。**没有文件监听 watchdog**，由面板操作触发。
+- **子模块与导入跟踪**：`mohobot/plugins/imports.py` 按插件包根记录其导入的模块；卸载/重载时从 `sys.modules` 移除该插件自有模块（改 helper/core 子模块后重载即可生效），只共享同一根路径且仍被其它插件引用的模块，不全局清理无关依赖。
+- **市场安装**：`data/plugins/` 中的外置插件优先于主仓库 `plugins/` 的同名内置副本。安装/更新/卸载由 `mohobot/plugin_market/` 的 journal 事务承载，未完成操作在插件发现前恢复，证据不可调和时拒绝加载并报错（面板映射 409）。索引格式、来源、信任边界与发布流程见[插件市场](PLUGIN-MARKET.md)。
+- **市场生命周期**：先同时封闭旧代事件与 LLM 工具准入并排空调用，再运行关闭与任务收尾；候选启动钩子仍存活时保留归属并阻止回滚覆盖。候选工具在磁盘提交前只暂存并预留名称，提交后才与事件同步发布。卸载在退休完成后记录待删除配置/数据的最终身份；代码更新不回滚运行期配置，默认配置只在提交后补建缺失文件。
 - **启停状态**：`data/plugins_state.json`，格式 `{plugin_name: {"enabled": bool}}`，缺省为启用。
 
 ### 6.2 钩子契约全表
@@ -574,11 +590,13 @@ self._daily_task = self._task_supervisor.create_task(
 | `help_category` | 可选，`/help` 分类：`内置/会话/情感/封禁/工具/娱乐/管理`；不声明时按内置映射表兜底（未知插件归「工具」）。 |
 | `interval_sec` | 配合 `on_tick`。 |
 
-**群内多 bot 去重机制**：`message_handler._should_defer_global_command` 收集内置 `{"/help","/tts"}` + 所有插件的 `global_triggers` + 前缀集 `("/ban","/pass","/dec-")`，命中后调 `BotManager.pick_bot_for_group(group_id, message_id)` 抽签 —— 抽签结果按 `(群号, message_id)` 缓存 60 秒，所以同一条消息触发的多个 bot 协程得到**同一个**结果，不会出现都回或都不回。
+**群内多 bot 去重机制**：`message_handler._should_defer_global_command` 收集内置 `{"/help","/tts"}` + 所有插件的 `global_triggers` + 前缀集 `("/ban","/pass","/dec-")`，命中后调 `BotManager.claim_global_command(group_id, group_message_fingerprint(event))` 认领 —— 指纹由「发送者+时间+消息签名」组成，不含账号独有的 `message_id`，因此同一条物理消息经多个账号推送时得到**同一个 owner**，不会出现都回或都不回。认领结果在 TTL 内复用；owner 离线/被禁用/离开该群时按实时候选重选。只有具备发送能力（Event+API，或 Universal）的 bot 才进入候选，Event-only 连接不参与，避免选中后发送必然失败。
 
 **@ 定向优先于抽签**：消息里只要 @ 了具体 bot（`at` 段的 `qq` 不是 `all`），就只由被 @ 的 bot 执行指令；@ 多只则多只都执行；未被 @ 的 bot 静默。此时不抽签、不合并回复。未 @ 任何 bot 时才走上面的抽签。`qq=0`（未绑定）的 bot 不会被 `@0` 命中。
 
 实现位置：`BotManager.bot_ids_for_qqs()`（QQ→bot_id，只认已绑定且在线的）、`extract_at_targets()`（CQ/数组两种格式解析）、`MessageHandler._mention_restricts_command()`。
+
+**CQ 与数组消息**：框架路由、引用 ID、命令/封禁正文、ping、最近图片读取共用 `utils/cq_code.py` 的段视图。CQ 先识别控制段再单层解码实体；数组字段不重复解码，转义的 CQ 字样保持普通文本。引用 ID 支持 OneBot 负数，群引用触发仍只认当前 bot 在当前群登记过的发送 ID；不通过 `get_msg` 推测门控归属。图片归一化/私聊限流只修改请求内事件与段副本，不覆盖调用方事件或原始 history。插件自己的私有解析器仍须自行兼容两种协议表示。
 
 **`/help` 与 `/status` 卡片**：`/help` 由 `command_handler._build_help_sections` 按固定分类聚会，`_build_help_pages` 处理权限折叠与每页 30 条拆分；渲染在 `mohobot/utils/image_card.py`，按字体实际宽度换行/截断，不在命令或括号中间硬切。`/status` 是目录插件 `plugins/status/`，数据采集在 `main.py`，排版在 `mohobot/utils/status_card.py`。两者共用 `mohobot/utils/contact_info.py` 解析联系方式；`/help` 通过 `plugin_system.get_plugin_config("status")` 读取同一份配置，插件未加载时回退默认值。`status.admin_qqs` 只用于卡片展示「联系管理员」，命令权限始终由全局 `admins` 决定；`community_group`/`help_url` 由两卡共用。`/status` 内存条用 `free/buffers/cached` 做版本无关分解（应用 + 缓存 + 空闲 == 总量），`available` 单列展示，不参与堆叠加法。修改卡片布局时优先调渲染模块并补 `tests/test_status_help_redesign.py` 的边界断言。
 
@@ -631,7 +649,9 @@ def inject_admin_ids(cls, admin_ids) -> None: ...          # list[str]，注意�
 }
 ```
 
-加载器行为：`object` 递归 `items`；`list → []`；`bool → False`；`int → 0`；`float → 0.0`；**其余（含 `text`）→ `""`**（除非给了 `default`）。保存时会做类型强转（`list` 接受 JSON 数组或逗号分隔字符串；`bool` 接受 `"true"/"1"/"yes"/"on"`），合并是 schema 默认值深合并提交值，写入 `data/plugins_config/{name}.json`（首次运行会把默认值落盘，便于面板编辑）。
+加载器行为：`object` 递归 `items`；`list → []`；`bool → False`；`int → 0`；`float → 0.0`；**其余（含 `text`）→ `""`**（除非给了 `default`）。读取配置时组合 schema 默认值与存档的有效视图；保存时按 schema 强转提交字段（`list` 接受 JSON 数组或逗号分隔字符串；`bool` 接受 `"true"/"1"/"yes"/"on"`），把补丁深合并进最新的 `data/plugins_config/{name}.json`，保留未提交字段与插件私有值。首次激活可写入默认配置。
+
+面板递归检查 object 的可编辑后代：空 `items`、全部 `invisible` 或仅含这些嵌套分组时显示只读说明，不生成控件，也不提交空对象。混合分组只提交实际修改的可见叶子；保存或无改动反馈列出未提交的只读分组路径，原存档保持不变。提示不展示隐藏字段名或值；标签、说明、路径与控件值按 HTML 上下文转义，反馈使用 `textContent`。`invisible` 仅控制表单可见性，不构成配置 API 的秘密掩码。
 
 ### 6.6 发消息 / 调 OneBot
 
@@ -837,6 +857,9 @@ registry.register(LLMTool(
 - 缓存命中：优先 OpenAI `prompt_tokens_details.cached_tokens`，否则 DeepSeek `prompt_cache_hit_tokens`。
 - **没有金额成本模型**，只有 token / 字符计数。
 - 聚合接口：`get_session_usage_stats`（按会话）、`get_user_usage_stats`（按用户）、`get_module_usage_stats`（按 bot×module）、`get_usage_stats`（全局）。区间语法 `today|7d|30d|Nd|Nh`（`\d{1,4}[dh]`）。JSONL 读取按文件 offset 增量解析新增行；文件截断时重置并重读。聚合结果短缓存 15 秒。
+- `UsageRecorder.health_snapshot()` 提供本进程成功/失败/连续失败次数、最近成功/失败 Unix 时间及异常类型；`idle` 表示尚无完成的记录尝试，`degraded` 表示最近记录失败，下一次成功转为 `ok` 并保留累计失败。`usage=None` 且无字符用量不计数；取消向上传播。故障仍不阻断聊天与上下文/SQL/情感回写。
+- 首次故障立即 WARNING，同一故障期每 30 秒至多再告警一次；恢复时 INFO 一次。健康与告警不包含原始异常字符串、请求正文或完整 usage payload。
+- 装配入口把 LLM/TTS 共用的记录器注入面板；已认证的 `/api/health`、`/api/dashboard`、三个 `/api/usage/*` 视图增加 `usage_health`，在返回聚合结果后即时读取，不进入 15 秒统计缓存。未注入时 `status=not_configured`；健康接口原有顶层 `status/time` 保持兼容。总览与用量页展示故障、累计失败和恢复提示；故障期统计可能缺失，计数只覆盖本进程，不能解释为零消耗。
 
 ### 7.5 总结压缩接口
 
@@ -918,7 +941,7 @@ await supervisor.shutdown()
 
 ### 8.6 歌曲知识 `music_knowledge/`
 
-- SQLite 事实库 `data/song_knowledge/knowledge_db.db`：`songs` 宽表保存合并后的字段（`name/safe_name/uploader/singers/lyricist/composer/arranger/mixer/tuner/mastering/pv/illustrator/year/introduction/lyrics`，另有 `aliases/bvid/lang/normalized_name/primary_source/updated_at`）；`song_sources` 存每个来源的原始记录（溯源、内容哈希、未对齐原因）；`sync_state` 存各来源断点与游标。
+- SQLite 事实库默认位于 `<data_dir>/song_knowledge/knowledge_db.db`：启动匹配器、事实查询和手动/定时同步共用解析后的绝对路径；显式配置 `music_knowledge.song_database.db_folder/db_file` 时按配置使用，不自动移动旧库。`songs` 宽表保存合并后的字段（`name/safe_name/uploader/singers/lyricist/composer/arranger/mixer/tuner/mastering/pv/illustrator/year/introduction/lyrics`，另有 `aliases/bvid/lang/normalized_name/primary_source/updated_at`）；`song_sources` 存每个来源的原始记录（溯源、内容哈希、未对齐原因）；`sync_state` 存各来源断点与游标。
 - **匹配（保守优先）**：`《歌名》` → 裸歌名（长度 ≥3 且含语境词，含"库里只有《X(歌手)》而用户只说《X》"的核名）→ 歌词片段（10 字精确滑窗）→ 模糊层（歌名 Damerau 距离 ≤1 且唯一；歌词 6-gram 倒排，长歌词 `cov≥0.3 且 hits≥4`、短歌词 `cov≥0.4 且 hits≥5`）。模糊命中带 `confidence`，低于 `min_confidence` 或候选歧义时不注入。
 - **注入预算**：命中后 `build_annotation(max_chars=…)` 生成 `【歌曲信息】…`；`injection.max_chars > 0` 时只给「介绍摘要 + 歌词命中处前后 N 行」，并提示可用 `song_get_lyrics` 取全文；`max_chars=0` 保留旧的完整歌词行为。注解**只拼进本轮主系统提示，不写 context**。
 - **多来源同步**（`sources/` + `merge.py` + `sync.py`）：
@@ -937,7 +960,7 @@ await supervisor.shutdown()
   - `build.mode` 支持 `thread`、`subprocess`、`sync`；应用装配显式传入配置时默认使用 `thread`，未传 build 配置的兼容调用退回 `sync`。后台线程构建通过 `gc_control` 暂停/恢复循环 GC，按 `build.yield_every`（默认 500）让出执行并以进度回调记录构建进度；子进程模式写缓存后由主进程加载，失败时回退线程构建。关闭缓存或选择同步模式会走同步构建路径。`song_sync` 完成后调用 `request_rebuild(reason="song_sync")`。
   - 加载紧凑索引时按小样本 benchmark 在两种等价的倒排布局间选择：`dict[str, memoryview]`（查询 O(1)、加载要逐 gram 插入）或有序 `grams_blob` + 二分（加载近零成本、内存更低）。选择结果与耗时见 `LyricGramIndex.last_load_stats` / 启动日志。
   - 配置：`music_knowledge.index_cache {enabled, dir, keep}` 与 `music_knowledge.build {mode, yield_every}`；缓存默认 `./data/cache/song_index`（备份默认跳过该子目录，恢复时保留现有缓存），整目录删除等同强制重建。
-  - 一致性/生命周期：读行前后各取一次 DB 指纹，不一致不写缓存（避免旧行配新指纹被长期命中）；后台构建线程支持 `close()` 取消并在 `shutdown()` 调用，失败自动退避重试一次；匹配缓存只接受当前快照的结果。
+  - 一致性/生命周期：匹配器持有绑定本次数据库的 session factory 租约，全局池切换路径后，读行、详情查询与指纹仍指向同一物理库。切库/关闭全局池时旧 engine 延后到最后一个 owner 和在途会话退出才释放；匹配器关闭后不再准入新查询，构建排空超时仍保留原租约。读行前后各取一次 DB 指纹，不一致不写缓存（避免旧行配新指纹被长期命中）；后台构建线程支持 `close()` 取消并在 `shutdown()` 调用，失败自动退避重试一次；匹配缓存只接受当前快照的结果。
 - 许可：VCPedia / voca.wiki 为 CC BY-NC-SA 4.0，萌娘百科为 CC BY-NC-SA 3.0 CN；适配器把来源与协议写进 `song_sources.license`，本库为本地非商业自用。
 
 ### 8.7 知识库 `knowledge/`（虚拟歌手 RAG）
@@ -945,7 +968,7 @@ await supervisor.shutdown()
 - 数据：知识源 `data/knowledge_db/`（markdown 条目 + `index.json`，不入 git）；派生向量索引 `data/knowledge_index/knowledge.db`（可整目录删除重建）。
 - 切块（`chunker.py`）：md 按二级标题切（超长按空行再切）、`index.json` 的 singers/songs/producers 逐条成卡（同时是别名来源）、README 跳过。**嵌入输入是「标题\n正文」**（标题不含在正文里）。
 - 检索（`service.py`）：query 嵌入 → numpy 余弦 top_k → 配置了 `rerank_model` 时 POST `/rerank`（硅基流动格式，非 OpenAI 标准）→ 截断 top_n。rerank 失败自动回退 embedding 排序。
-- 增量：`files` 表记录 (mtime,size)，文件变化整文件重嵌，消失即清理；embedding 模型变更 → 强制全量重嵌（`meta.embedding_model` 只在成功后写入）。
+- 增量：`files` 表记录 (mtime,size)，文件变化整文件重嵌，消失即清理；embedding 模型或端点身份变更 → 强制全量重嵌。网络嵌入完成后，以单个短事务发布本轮全部文件、删除项与模型/指纹；失败整轮回滚，取消等待提交线程结束后才释放重建锁与 provider 租约。旧索引缺少 `embedding_generation_protocol=atomic-v1` 时首次完整重嵌，修复旧逐文件提交可能遗留的混合向量。
 - 工具：`knowledge_search`（语义）/ `knowledge_lookup`（名称+别名精确查档案，支持「洛神」「404」等）。未就绪/失败返回错误 JSON，不影响主聊天路径。
 - 密钥回退：`embedding_api_key` → `MOHOBOT_EMBEDDING_API_KEY` → chat key；`rerank_api_key` → `MOHOBOT_RERANK_API_KEY` → embedding key。
 - 生命周期：`knowledge.enabled` **启动时读取**；初始化失败降级（工具摘除，正常聊天不受影响）；启动后台增量索引（owner=`knowledge`）；其余字段 WebUI 热同步，embedding 模型变更自动重建。面板「知识库」页：状态/强制重建/测试检索。
@@ -976,6 +999,10 @@ Anysearch MCP JSON-RPC over httpx。`safe_search()` 失败返回 `""`（不阻�
 - **密钥掩码 + 留空保留**：`GET` 时 `llm/anysearch/tts` 中含 `key|token|secret|password` 的字段返回 `********`；保存时提交空串或掩码则**保留原值**。
 - **路径安全**：所有 `bot_id` 路径参数过 `_safe_id`（`^[A-Za-z0-9_-]{1,128}$`）。
 - 备份/恢复/清理需再次输入账号密码；zip 恢复有 zip-slip 防护。
+- **在线一致性（issue #126）**：backup 不使用破坏性 history freeze；`file_store.snapshot_jsonl()` 与 `JSONLWriter` 共用路径锁，先等待完整 append/flush，再复制完整行前缀，同文件后续写入排队而不是跳过。persona/context 仍按维护锁复制静态快照。新 contexts 包带 `mohobot-backup.json`（format/version），现代包缺成员拒绝；无标记旧包仅兼容未物化的默认 `sess_main`，其他悬空会话或非法引用仍拒绝。
+- **主库恢复租约**：`db/maintenance.py` 按规范化的 SQLite 绝对路径登记共享 gate；SQLAlchemy 连接从创建/借出到归还参与租约，完成轮次从 context append 到两条 DB 写入另持外层共享租约，`to_thread` 接收到稳定 admission token 可在排他等待时续完该轮。restore 持 persona 锁校验后，先取得数据库排他、再取 context maintenance，排他覆盖补偿快照、发布与失败补偿。取消尚未取得的准入立即撤销；已运行的线程必须排空才释放租约。同步 event-loop DB 调用遇维护等待抛可重试 busy，异步写入在线程等待；外部进程/自开 SQLite 连接不受此进程内协议保护，存在它们时离线恢复。
+- **慢总结不持数据库租约**：主链使用任务局部 `ContextManager.defer_compaction()` 把 append 的压缩尾部延后，完成 DB 持久化并释放租约后才调用原 `_compact()`；网络总结不占数据库或 context 维护锁，合并时仍重验 generation。
+- **恢复取消与补偿**：`database` 使用 SQLite backup API；一次解析的目标路径用于预备快照、恢复及补偿。请求首次取消会取消异步事务，所有 SQLite 工作线程均先结束，再执行文件、人设和数据库补偿；后续取消只等待收尾。维护互斥、persona/context 锁、history 冻结与上传临时目录保留至事务结束，补偿失败明确报错。原先不存在的数据库恢复失败后会移除本次创建的库及其日志文件；若缺库但已有 WAL/SHM/journal，则恢复前拒绝覆盖。此协议为单进程内的异常/取消补偿，不提供进程崩溃原子性，也不阻止其他进程写库，数据库恢复仍应安排低峰或停写窗口。
 - 审计：除登录外所有 POST/PUT/PATCH/DELETE 写 `data/audit/web_admin.jsonl`，敏感 key 递归打码。
 - 板块与端点（实际 11 个，docstring 里写「7 个」已过时）：
 
@@ -985,11 +1012,12 @@ Anysearch MCP JSON-RPC over httpx。`safe_search()` 失败返回 `""`（不阻�
 | 配置文件 | `GET/PUT /api/config`；bot `GET/POST /api/bots`、`PUT /api/bots/{id}/bind`、`POST .../unbind`、`GET/PUT .../config` |
 | 模型配置 | `GET/PUT /api/models` |
 | TTS 语音 | `GET /api/tts/{status,config}`、`PUT /api/tts/config` |
-| 插件管理 | `GET /api/plugins`、`POST /api/plugins/{toggle,reload}`、`GET/POST /api/plugins/{name}/config` |
+| 插件管理 | `GET /api/plugins`、`POST /api/plugins/{toggle,reload}`、`POST /api/plugins/{name}/reload`、`DELETE /api/plugins/{name}`、`GET/POST /api/plugins/{name}/config` |
+| 插件市场 | `GET /api/plugins/market`、`POST /api/plugins/market/{refresh,install,update}`、`GET/POST /api/plugin-sources`、`DELETE /api/plugin-sources/{id}` |
 | 对话数据 | `GET /api/contexts`、`.../{bot}/{type}/{id}`、session 增删切、message 编辑、reset |
 | 实时日志 | `POST /api/logs/ticket`、`GET /api/logs/stream` |
 | 系统设置 | `PUT /api/settings/password`、`POST /api/settings/restart` |
-| 数据管理 | `POST /api/data/{backup,restore,cleanup}`（scope: cache/history/contexts/ban） |
+| 数据管理 | `POST /api/data/{backup,restore,cleanup}`（scope: cache/history/contexts/ban/personas/database；database 用 SQLite 一致性快照，不支持在线清理） |
 | 封禁管理 | `GET /api/ban`、`POST /api/ban/operate` |
 | 情感管理 | `GET /api/emotion/status`（队列/burst/熔断/存储快照）、`GET /api/emotion/states?bot_id=`（按好感降序、跳过零互动用户）、`POST /api/emotion/operate`（action=set_favor/set_intimacy/set_attitude/reset_user/clear_bot）、`GET /api/emotion/memory?bot_id=&user_id=`（只读记忆） |
 
@@ -1005,7 +1033,8 @@ Anysearch MCP JSON-RPC over httpx。`safe_search()` 失败返回 `""`（不阻�
 - **群聊审核范围（面板侧过滤，归档保持完整）**：只审 bot 发言（`message_sent`）与用户 @ 某只 bot（`at` 段 qq == 该 bot 的 self_id）或引用某只 bot 发言（`reply` 段 id ∈ 该 bot 已归档发言 mid 集合）的消息；私聊全部审（按 bot 独立会话）。
 - **群聊单文件会话**：群聊归档本身已合并存储（`history/group/{群号}.jsonl`，见 §4.6），session_key 仍固定 `"_merged/group/{群号}"`（兼容 review.db 既有结论）。bot 发言按行内 `bot_id` 归属（旧数据无该字段时按 self_id 反查 bots 配置）；用户消息命中 @/引用 时归属到对应 bot（同时命中多只取 bot_id 排序最前者）。按 bot 的 mid 集合（`bot_mids_by_bot`）与 self_id（文件内 message_sent 行自带 ∪ bots 配置）做过滤。用户消息无 id 时按 time+uid+text 兜底去重；bot 发言不做内容级去重。
 - `WSServer` 出站层把 bot 发送的消息以 `post_type: "message_sent"` 追加进同一个 history JSONL（`ws_server._write_archive_line`，echo 超时用 `local:` id 兜底；发送明确失败不归档；`base64://` 大字段净化为占位）。
-- 加载器对 history 文件做**增量解析**（记录 offset，只读新增字节，mtime/size 失效；文件被截断时全量重读）。
+- 加载器对 history 文件做**增量解析**（记录 offset，只读新增字节）。增长时先流式校验已消费前缀的完整 SHA-256，摘要不符（截断/替换/就地改写）即全量重读，纯追加才继续增量；已观察到删除时主动撤销该文件及派生缓存。等长且落在同一时间戳粒度内的就地改写仍属已披露的检测边界。
+- 待审列表/统计/明细使用同一把 store 锁内的 `statuses_snapshot`（状态、计数、revision 同代返回；写时复制 + `PRAGMA data_version` 检测外部提交），计数缓存 key 含各会话的 fingerprint 集合，避免“同条数换 fingerprint”后持续返回旧计数。大文件尾读按逻辑非空行计数并有界读取，兼容 CR/LF/CRLF。
 - 会话明细接口分页（`?page=&page_size=`，默认锚定第一条待审所在页；判定后重开自动跳下一批）。
 - 审核状态存自己的库（`reviewed_entries` / `abnormal_records` / `review_log`）。
 - 多用户支持，改密码时**按行替换 `config.yaml` 的 `password_hash:` 行以保留注释**（`_write_user_password`，结构不符时兜底整体重写、注释会丢）。
@@ -1033,6 +1062,9 @@ Anysearch MCP JSON-RPC over httpx。`safe_search()` 失败返回 `""`（不阻�
 8. **`config.log_dir` 不生效**：`main.py` 固定以 `./logs` 初始化日志，改配置不会移动日志目录；需要别的路径时改装配代码。
 9. **`GlobalConfig.save()` 会重写配置并丢失注释**：保存走 `yaml.dump`，手写的注释与字段顺序不会保留；手改 `global.yaml` 后若经面板保存，内容会变成纯序列化输出。
 10. **`plugins/feed/` 是已移除插件的空目录**：只存在于工作区、不入库，可直接删除。
+11. **插件工具 owner/stage 生命周期**：预加载的内置插件工具在入口执行前被接管进当前加载 attempt 的 stage；禁用、卸载、关闭与失败重载必须清理 stage、import 工具快照与绑定实例，否则会出现工具残留、旧 handler 被复用或插件实例无法回收（见 `llm_tools.py`、`plugin_system.py` 的统一卸载路径）。
+12. **出站最终门控**：TTS、主动聊天等排队操作不仅要在 scheduler 派发前重验 `enabled`/generation，还要在实际 socket 发送取得连接发送锁后再次校验；已进入 socket 写入的消息不可撤回，取消只应影响尚未开始写入的消息，且不能产生幽灵归档或残留发送指纹。
+13. **审核缓存身份是完整前缀 SHA-256**：增长时逐块校验已消费前缀（`review/loader.py`，`_CACHE_VERSION=13`），旧 sidecar 会作废；v12 重建 v11 可能错误保留的晚到引用重复行，按最早有效归档位置去重；v13 使用运行时共用的 CQ 解析，重建字符串消息中曾遗漏的用户提问和引用。不要再用“尾部 64B 相同”推断纯追加。等长且同一时间戳粒度内的就地改写仍是已披露边界。
 
 源码与配置会持续演进；本节仅保留稳定约束，具体行为以相应实现为准。
 

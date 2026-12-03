@@ -1,5 +1,7 @@
 # REQ-7 Bot OOC 行为分析与系统性缓解技术方案
 
+> 状态：已实现·已合入 · 日期：未标注 · 交付：dev
+> 说明：过滤与参数入口已实现；模型行为改善程度需样例评估。
 > 对应 Issue: [#57](https://github.com/CarefreeSongs712/mohobot/issues/57)
 > 对应需求: REQ-7 (Bot OOC 行为分析与缓解方案)
 

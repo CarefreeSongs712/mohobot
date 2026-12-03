@@ -22,7 +22,6 @@ from mohobot.models.config import GlobalConfig, BotConfig, LLMConfig
 from mohobot.models.onebot import (
     GroupMessageEvent,
     MessageEvent,
-    MessageSegment,
     PrivateMessageEvent,
 )
 from mohobot.utils.cq_code import extract_plain_text, extract_image_urls
@@ -32,6 +31,18 @@ from mohobot.utils.llm_diagnostic import LLMDiagnostic
 
 # 历史符号条目在占位文本里最多复现的原文长度(超出截断)
 _HISTORY_SYMBOL_MAX_CHARS = 40
+
+# 图片转述预算(issue #128): 下载 + phash 去重 + 视觉描述整体有界;
+# 视觉回调本身 30s 超时, 这里覆盖下载/排队等前置等待, 防止一条坏图把
+# 整轮对话无限期挂起。
+_IMAGE_DESCRIBE_TIMEOUT = 75.0
+# 描述超时后只读探测缓存的额外小预算, 不无限等待文件锁/I/O。
+_IMAGE_CACHE_PEEK_TIMEOUT = 0.1
+
+# 用量明细内存窗口(#137): 只常驻最近 7 天(且不超过 5 万条)的记录。更早的记录
+# 仍完整落在 llm_usage.jsonl, 长范围聚合时流式回读文件, 避免全历史常驻内存。
+_USAGE_RECORD_WINDOW_SECONDS = 7 * 86400
+_USAGE_RECORD_MAX_ENTRIES = 50_000
 
 # 全局语言约束(2026-10 漂移治理): 紧跟人设、先于环境/上下文, 不被长上下文稀释。
 # 措辞用"使用简体中文"而非"禁止英文", 车名/歌名/专有名词的合法使用不受影响。
@@ -424,6 +435,10 @@ class LLMService:
             if default_model and not (bot_config and getattr(bot_config, "chat_model_override", "")):
                 model = default_model
         return client, model, provider_id
+
+    def is_chat_available(self, bot_config=None) -> bool:
+        """Check chat readiness using the same per-bot target resolver as chat()."""
+        return bool(self._available and self._resolve_chat_target(bot_config)[0] is not None)
 
     def _resolve_vision_target(self, bot_config=None) -> tuple[Any, str, str]:
         client, provider_id = self._resolve_role("vision", bot_config)
@@ -975,10 +990,85 @@ class LLMService:
             if excluded:
                 new_records = [r for r in new_records if str(r.get("model", "")) not in excluded]
             self._usage_records_cache.extend(new_records)
+            self._trim_usage_cache()
             self._usage_file_state = {
                 "size": size, "mtime_ns": mtime_ns, "offset": new_offset,
             }
             return self._filter_usage_records(self._usage_records_cache)
+
+    def _trim_usage_cache(self) -> None:
+        """裁剪常驻用量明细, 只保留最近窗口 + 条数上限(#137)。
+
+        文件 offset 已推进到末尾, 裁剪只释放内存、不丢文件数据: 更早范围的
+        聚合由 _iter_usage_records 流式回读。记录按写入时间近似有序, 二分
+        定位窗口起点后再向前留 2000 条兜住乱序写入。
+        """
+        records = self._usage_records_cache
+        if len(records) <= 1:
+            return
+        from bisect import bisect_left
+        cutoff = time.time() - _USAGE_RECORD_WINDOW_SECONDS
+        start = bisect_left(records, cutoff, key=lambda r: r.get("time") or 0)
+        start = max(0, start - 2000)
+        if start > 0:
+            del records[:start]
+        overflow = len(records) - _USAGE_RECORD_MAX_ENTRIES
+        if overflow > 0:
+            del records[:overflow]
+
+    async def _iter_usage_records(self, since: float) -> AsyncGenerator[dict, None]:
+        """按时间范围产出用量记录, 内存不常驻全历史(#137)。
+
+        常驻缓存覆盖 since(记录起点早于 since)时直接切片复用; 更长范围
+        (如 30d)则流式回读 llm_usage.jsonl, 逐行解析、逐条产出。
+        """
+        records = await self._load_usage_records()
+        if records and float(records[0].get("time", 0) or 0) <= since:
+            for rec in records[self._usage_range_start(records, since):]:
+                yield rec
+            return
+        async for rec in self._iter_usage_file(since):
+            yield rec
+
+    async def _iter_usage_file(self, since: float) -> AsyncGenerator[dict, None]:
+        """逐行流式读取用量文件(不整体载入), 按 since 与排除模型过滤。"""
+        usage_file = Path(self._cfg.data_dir) / "stats" / "llm_usage.jsonl"
+        excluded = self._usage_excluded()
+        try:
+            async with aiofiles.open(usage_file, "r", encoding="utf-8", errors="replace") as f:
+                async for line in f:
+                    rec = self._parse_usage_line(line)
+                    if rec is None:
+                        continue
+                    if float(rec.get("time", 0) or 0) < since:
+                        continue
+                    if excluded and str(rec.get("model", "")) in excluded:
+                        continue
+                    yield rec
+        except OSError:
+            return
+
+    @staticmethod
+    def _parse_usage_line(line: str) -> dict | None:
+        line = line.strip()
+        if not line:
+            return None
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        return rec if isinstance(rec, dict) else None
+
+    @staticmethod
+    def _usage_range_start(records: list[dict], since: float, buffer: int = 2000) -> int:
+        """时间范围聚合的起点下标。
+
+        记录按写入时间近似有序(append-only), 二分定位 time >= since 的起点,
+        再向前多收容 buffer 条兜住写入时刻的轻微乱序; 范围极长时回到全量。
+        """
+        from bisect import bisect_right
+        idx = bisect_right(records, since, key=lambda r: r.get("time") or 0)
+        return max(0, idx - buffer)
 
     async def _cached_usage_agg(self, kind: str, range_key: str, builder) -> dict:
         """聚合结果短缓存(15s): 同一 kind/range 且用量文件未变化时直接复用。
@@ -1046,23 +1136,8 @@ class LLMService:
     async def _compute_session_usage(self, range_key: str) -> dict[str, Any]:
         since = self._range_since(range_key)
 
-    @staticmethod
-    def _usage_range_start(records: list[dict], since: float, buffer: int = 2000) -> int:
-        """时间范围聚合的起点下标。
-
-        记录按写入时间近似有序(append-only), 二分定位 time >= since 的起点,
-        再向前多收容 buffer 条兜住写入时刻的轻微乱序; 范围极长时回到全量。
-        """
-        from bisect import bisect_right
-        idx = bisect_right(records, since, key=lambda r: r.get("time") or 0)
-        return max(0, idx - buffer)
-
-    async def _compute_session_usage(self, range_key: str) -> dict[str, Any]:
-        since = self._range_since(range_key)
-
-        records = await self._load_usage_records()
         sessions: dict[tuple[str, str, str], dict] = {}
-        for rec in records[self._usage_range_start(records, since):]:
+        async for rec in self._iter_usage_records(since):
             if rec.get("time", 0) < since:
                 continue
             pt = int(rec.get("prompt_tokens", 0) or 0)
@@ -1114,9 +1189,8 @@ class LLMService:
 
     async def _compute_user_usage(self, range_key: str) -> dict[str, Any]:
         since = self._range_since(range_key)
-        records = await self._load_usage_records()
         users: dict[str, dict] = {}
-        for rec in records[self._usage_range_start(records, since):]:
+        async for rec in self._iter_usage_records(since):
             if rec.get("time", 0) < since:
                 continue
             pt = int(rec.get("prompt_tokens", 0) or 0)
@@ -1167,9 +1241,8 @@ class LLMService:
 
     async def _compute_module_usage(self, range_key: str) -> dict[str, Any]:
         since = self._range_since(range_key)
-        records = await self._load_usage_records()
         bots: dict[str, dict] = {}
-        for rec in records[self._usage_range_start(records, since):]:
+        async for rec in self._iter_usage_records(since):
             if rec.get("time", 0) < since:
                 continue
             pt = int(rec.get("prompt_tokens", 0) or 0)
@@ -1788,10 +1861,29 @@ class LLMService:
             return ""
         if self._image_cache is not None:
             try:
-                _, description = await self._image_cache.get_or_describe(
-                    url, vision_callback=self._vision_callback(bot_config),
+                _, description = await asyncio.wait_for(
+                    self._image_cache.get_or_describe(
+                        url, vision_callback=self._vision_callback(bot_config),
+                    ),
+                    timeout=_IMAGE_DESCRIBE_TIMEOUT,
                 )
                 return description or ""
+            except asyncio.TimeoutError:
+                # 迟到结果不阻塞本轮对话: 共享识别任务仍在后台继续, 之后
+                # 的同图请求会命中其缓存结果(issue #128)。
+                logger.warning(
+                    f"ImageCache describe timeout after "
+                    f"{_IMAGE_DESCRIBE_TIMEOUT:.0f}s: {url[:120]}"
+                )
+                peek = getattr(self._image_cache, "peek_description", None)
+                if callable(peek):
+                    try:
+                        return await asyncio.wait_for(
+                            peek(url), timeout=_IMAGE_CACHE_PEEK_TIMEOUT,
+                        ) or ""
+                    except Exception:  # noqa: BLE001 - 降级路径不掩盖主流程
+                        pass
+                return ""
             except Exception as e:
                 logger.warning(f"ImageCache failed in _build_messages: {e}")
                 return ""
