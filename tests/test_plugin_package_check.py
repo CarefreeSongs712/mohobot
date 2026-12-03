@@ -348,6 +348,42 @@ def test_plugin_class_inside_conditional_block_is_accepted(tmp_path: Path) -> No
     assert report.errors() == []
 
 
+def test_unbound_nested_plugin_class_is_error(tmp_path: Path) -> None:
+    main = "def factory():\n    class Plugin:\n        pass\n"
+    package = _make_package(tmp_path, main=main)
+    assert "hooks/class_missing" in _codes(MODULE.check_package(package))
+
+
+def test_unreachable_plugin_class_is_error(tmp_path: Path) -> None:
+    main = "if False:\n    class Plugin:\n        pass\n"
+    package = _make_package(tmp_path, main=main)
+    assert "hooks/class_missing" in _codes(MODULE.check_package(package))
+
+
+def test_inherited_interval_uses_nearest_class_assignment(tmp_path: Path) -> None:
+    main = (
+        "class Base:\n"
+        "    interval_sec = -5\n"
+        "    async def on_tick(self):\n"
+        "        pass\n\n"
+        "class Plugin(Base):\n"
+        "    pass\n"
+    )
+    package = _make_package(tmp_path, main=main)
+    assert "hooks/interval_invalid" in _codes(MODULE.check_package(package))
+    _write(package / "main.py", main + "    interval_sec = 2\n")
+    assert MODULE.check_package(package).ok(strict=True)
+
+
+def test_oversized_text_is_reported_as_unscanned(tmp_path: Path) -> None:
+    package = _make_package(tmp_path)
+    with (package / "large.py").open("wb") as handle:
+        handle.truncate(MODULE.MAX_SCAN_BYTES + 1)
+    report = MODULE.check_package(package)
+    assert {"secrets/scan_skipped", "code/scan_skipped"} <= set(_codes(report))
+    assert not report.ok(strict=True)
+
+
 def test_base_class_sync_hook_is_error(tmp_path: Path) -> None:
     main = (
         "from __future__ import annotations\n\n"

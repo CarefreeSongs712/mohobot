@@ -218,7 +218,7 @@ python -m pytest -q tests
 - `warn`：上架审核必须项或推荐项，建议修复；`--strict` 用于发布门禁。
 - 对压缩包会输出 SHA256，可直接填入市场索引。
 - 目录模式会按文件总大小估算解压上限（100 MiB）；压缩包模式由宿主在解压时强制校验 50 MiB 归档 / 100 MiB 解压上限。
-- 密钥扫描覆盖代码、文本、证书与脚本文件；文档中的示例占位符（如 `sk-xxxx…`、`AKIA…EXAMPLE`）会降级为 `warn`，发布前仍需确认不是真实凭据。
+- 密钥扫描覆盖代码、文本、证书与脚本文件；单文件超过 5 MiB 或无法读取时会提示扫描未完成，并导致 `--strict` 不通过。需要通过严格门禁时，应拆分或移除该文件。文档中的示例占位符（如 `sk-xxxx…`、`AKIA…EXAMPLE`）会降级为 `warn`，发布前仍需确认不是真实凭据。
 
 示例输出：
 
@@ -293,20 +293,23 @@ jobs:
 
 ```json
 {
-  "demo": {
-    "author": "your-github-login",
-    "name": "demo",
-    "display_name": "演示插件",
-    "version": "1.0.0",
-    "description": "一句话说明",
-    "repo": "https://github.com/your-github-login/mohobot-plugin-demo",
-    "download_url": "https://github.com/your-github-login/mohobot-plugin-demo/releases/download/v1.0.0/demo-1.0.0.zip",
-    "sha256": "<实际资产的 64 位十六进制>",
-    "api_version": 1,
-    "mohobot_version": ">=0.1.0",
-    "license": "MIT",
-    "tags": ["demo"],
-    "updated_at": "2026-12-01"
+  "$meta": {"schema_version": 1},
+  "plugins": {
+    "your-github-login/demo": {
+      "author": "your-github-login",
+      "name": "demo",
+      "display_name": "演示插件",
+      "version": "1.0.0",
+      "description": "一句话说明",
+      "repo": "https://github.com/your-github-login/mohobot-plugin-demo",
+      "download_url": "https://github.com/your-github-login/mohobot-plugin-demo/releases/download/v1.0.0/demo-1.0.0.zip",
+      "sha256": "<实际资产的 64 位十六进制>",
+      "api_version": 1,
+      "mohobot_version": ">=0.1.0",
+      "license": "MIT",
+      "tags": ["demo"],
+      "updated_at": "2026-12-01"
+    }
   }
 }
 ```

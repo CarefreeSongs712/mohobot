@@ -226,6 +226,11 @@ def _check_secrets(report: Report, root: Path) -> None:
             continue
         text = _read_text(path)
         if text is None:
+            report.add(
+                "warn",
+                "secrets/scan_skipped",
+                f"{relative}：无法完整读取文本，密钥扫描未完成；请人工检查",
+            )
             continue
         for code, pattern, message in _SECRET_PATTERNS:
             for match in pattern.finditer(text):
@@ -248,6 +253,11 @@ def _check_imports(report: Report, root: Path, skip_paths: set[Path]) -> None:
             continue
         text = _read_text(path)
         if text is None:
+            report.add(
+                "warn",
+                "code/scan_skipped",
+                f"{path.relative_to(root)}：无法完整读取 Python 文件，静态语法与导入检查未完成",
+            )
             continue
         try:
             tree = ast.parse(text)
@@ -275,9 +285,15 @@ def _check_imports(report: Report, root: Path, skip_paths: set[Path]) -> None:
 
 def _collect_classes(tree: ast.Module) -> dict[str, ast.ClassDef]:
     classes: dict[str, ast.ClassDef] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name not in classes:
-            classes[node.name] = node
+
+    def visit(body: list[ast.stmt]) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                classes[node.name] = node
+            elif isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
+                visit(node.body if node.test.value else node.orelse)
+
+    visit(tree.body)
     return classes
 
 
@@ -307,7 +323,7 @@ def _hook_sources(plugin_class: ast.ClassDef, classes: dict[str, ast.ClassDef]):
 
 
 def _assignment_value(class_def: ast.ClassDef, name: str) -> ast.AST | None:
-    for item in class_def.body:
+    for item in reversed(class_def.body):
         if isinstance(item, ast.Assign):
             if any(isinstance(target, ast.Name) and target.id == name for target in item.targets):
                 return item.value
@@ -318,6 +334,27 @@ def _assignment_value(class_def: ast.ClassDef, name: str) -> ast.AST | None:
 
 
 _UNSET = object()
+
+
+def _interval_source(plugin_class: ast.ClassDef, classes: dict[str, ast.ClassDef]):
+    current = plugin_class
+    seen: set[str] = set()
+    while current.name not in seen:
+        seen.add(current.name)
+        value = _assignment_value(current, "interval_sec")
+        if value is not None:
+            return value
+        if not current.bases:
+            return None
+        if len(current.bases) != 1 or not isinstance(current.bases[0], ast.Name):
+            break
+        base = current.bases[0].id
+        if base == "object":
+            return None
+        if base not in classes:
+            break
+        current = classes[base]
+    return _UNSET
 
 
 def _check_hooks(report: Report, root: Path, manifest) -> set[Path]:
@@ -342,7 +379,7 @@ def _check_hooks(report: Report, root: Path, manifest) -> set[Path]:
         report.add(
             "error",
             "hooks/class_missing",
-            f"入口 {manifest.entry} 缺少 class Plugin（必须定义在入口模块内）",
+            f"入口 {manifest.entry} 缺少可静态识别的模块级 class Plugin",
         )
         return set()
 
@@ -361,22 +398,27 @@ def _check_hooks(report: Report, root: Path, manifest) -> set[Path]:
             f"Plugin 的基类 {sorted(unresolved)} 无法静态解析，钩子声明需人工确认",
         )
 
-    interval_value = _assignment_value(plugin_class, "interval_sec")
-    has_tick = "on_tick" in found
-    if interval_value is not None:
-        try:
-            literal = ast.literal_eval(interval_value)
-        except (ValueError, SyntaxError):
-            literal = _UNSET
-        if isinstance(literal, (int, float)) and not isinstance(literal, bool):
-            if literal <= 0:
-                report.add("error", "hooks/interval_invalid", "interval_sec 必须是正数")
-        elif has_tick:
+    if "on_tick" in found:
+        interval_value = _interval_source(plugin_class, classes)
+        literal = _UNSET
+        if isinstance(interval_value, ast.AST):
+            try:
+                literal = ast.literal_eval(interval_value)
+            except (ValueError, SyntaxError):
+                pass
+        if interval_value is not None and literal is _UNSET:
             report.add(
                 "warn",
                 "hooks/interval_unchecked",
-                "interval_sec 不是字面量，无法静态校验；请在运行期确认它为正数",
+                "无法静态校验 interval_sec；请在运行期确认它为正数",
             )
+        elif interval_value is not None and literal is not None:
+            try:
+                invalid = float(literal) <= 0
+            except (TypeError, ValueError, OverflowError):
+                invalid = True
+            if invalid:
+                report.add("error", "hooks/interval_invalid", "interval_sec 必须是正数")
     return set()
 
 
