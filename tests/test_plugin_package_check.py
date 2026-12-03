@@ -370,11 +370,22 @@ def test_logo_missing_warns(tmp_path: Path) -> None:
     assert report.errors() == []
 
 
-def test_directory_symlink_warns(tmp_path: Path) -> None:
+def test_file_symlink_warns(tmp_path: Path) -> None:
     package = _make_package(tmp_path)
     (package / "linked.md").symlink_to(package / "README.md")
     report = MODULE.check_package(package)
     assert "layout/symlink" in _codes(report)
+
+
+def test_directory_symlink_warns(tmp_path: Path) -> None:
+    package = _make_package(tmp_path)
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "secret.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (package / "linked_dir").symlink_to(target, target_is_directory=True)
+    report = MODULE.check_package(package, strict=True)
+    assert "layout/symlink" in _codes(report)
+    assert report.ok(strict=True) is False
 
 
 def test_requirements_and_invalid_schema_warn(tmp_path: Path) -> None:

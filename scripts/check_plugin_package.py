@@ -184,6 +184,18 @@ def _iter_files(root: Path):
             yield path
 
 
+def _has_symlink(root: Path) -> bool:
+    # rglob yields a symlinked directory itself but does not recurse into its
+    # target; inspect every path instead of relying on the file-only iterator.
+    for path in root.rglob("*"):
+        relative = path.relative_to(root)
+        if any(part in SKIP_DIRS for part in relative.parts):
+            continue
+        if path.is_symlink():
+            return True
+    return False
+
+
 def _read_text(path: Path) -> str | None:
     try:
         if path.stat().st_size > MAX_SCAN_BYTES:
@@ -466,7 +478,7 @@ def _check_package_contents(report: Report, root: Path, manifest, host: HostRule
             f"目录名 {source_dir} 与插件名 {manifest.name} 不一致；安装目录名以清单 name 为准，"
             "本地检出/自动归档目录属预期情况",
         )
-    if not archive and any(path.is_symlink() for path in _iter_files(root)):
+    if not archive and _has_symlink(root):
         report.add("warn", "layout/symlink", "包内存在符号链接：压缩包安装会拒绝符号链接，发布资产不应包含")
 
 
