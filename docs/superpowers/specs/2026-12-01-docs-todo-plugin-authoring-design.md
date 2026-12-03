@@ -1,6 +1,6 @@
 # 文档体系收口与插件市场作者指南设计
 
-> 状态：已批准·实施中 · 日期：2026-12-01（Asia/Shanghai） · 交付：#204、#205
+> 状态：已实现·待合入（PR 评审中） · 日期：2026-12-01（Asia/Shanghai） · 交付：#204、#205
 > 基线：`origin/dev` `432d7a38c76414b3bed7ae32495db93cf85099af`
 > 范围：TODO 与文档治理、插件市场使用指南、社区插件制作与提交要求、插件包校验脚本。本文不授权合并、发布、部署或修改生产；交付物为两个面向 `dev` 的 PR。
 
@@ -97,7 +97,7 @@
 | `docs/superpowers/specs/2026-11-23-plugin-market-transaction-design.md` | 已实现·已合入 | #172 |
 | `docs/superpowers/specs/2026-11-24-market-runtime-recovery-design.md` | 已实现·已合入 | #172 批次（dev 历史） |
 | `docs/superpowers/specs/2026-11-30-n1-n2-maintenance-barriers-design.md` | 未入库 | 本地候选分支 `bugfix/release201-n1-n2-maintenance`（`4dc1dd1`，未推送、无 PR）；推送开 PR 后改为「已实现·待合入」 |
-| `docs/superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md` | 已批准·实施中 | 本设计（两个文档/工具 PR） |
+| `docs/superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md` | 已实现·待合入（PR 评审中） | 本设计（两个文档/工具 PR；实现已在开放 PR 中） |
 | `docs/superpowers/plans/2026-11-23-plugin-config-save-implementation.md` | 已实现·已合入 | #170 |
 | `docs/superpowers/plans/2026-11-23-plugin-entry-root-implementation.md` | 已实现·已合入 | #171 |
 | `docs/superpowers/plans/2026-11-23-plugin-market-transaction-implementation.md` | 已实现·已合入 | #172 |

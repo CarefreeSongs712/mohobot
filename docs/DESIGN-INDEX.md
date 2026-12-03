@@ -2,7 +2,7 @@
 
 `docs/designs/` 与 `docs/superpowers/` 中设计稿、规格与实施计划的状态汇总。历史文档只保留决策追溯，**不代表当前行为**；当前行为以目标分支代码、配置模板与测试为准。
 
-> 核对基点：2026-12-01（Asia/Shanghai），`dev` = `432d7a38`。状态来源：文档自身状态行、对应 PR/issue 记录与 `dev` 提交历史。
+> 核对基点：2026-12-03（Asia/Shanghai），`dev` = `bd384aa23ea4058dc3dba9c831a6889a80024d5d`。状态来源：文档自身状态行、对应 PR/issue 记录与 `dev` 提交历史。
 
 ## 状态口径
 
@@ -36,7 +36,7 @@
 | [superpowers/specs/2026-11-23-plugin-entry-root-design.md](superpowers/specs/2026-11-23-plugin-entry-root-design.md) | 设计 | 已实现·已合入 | 2026-11-23 | #171 | 嵌套入口按包根解析 |
 | [superpowers/specs/2026-11-23-plugin-market-transaction-design.md](superpowers/specs/2026-11-23-plugin-market-transaction-design.md) | 设计 | 已实现·已合入 | 2026-11-23 | #172 | 市场安装/更新/卸载事务 |
 | [superpowers/specs/2026-11-24-market-runtime-recovery-design.md](superpowers/specs/2026-11-24-market-runtime-recovery-design.md) | 设计 | 已实现·已合入 | 2026-11-24 | #172 批次（dev 历史） | 卸载/退役恢复所有权与清理 |
-| [superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md](superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md) | 设计 | 已批准·实施中 | 2026-12-01 | #204、#205 | TODO 治理、市场使用指南与作者要求、包校验脚本 |
+| [superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md](superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md) | 设计 | 已实现·待合入（PR 评审中） | 2026-12-01 | #204、#205 | TODO 治理、市场使用指南与作者要求、包校验脚本；实现已在两个开放 PR，状态以 GitHub 为准 |
 
 说明：`2026-11-30-n1-n2-maintenance-barriers-design.md` 目前只存在于本地候选分支 `bugfix/release201-n1-n2-maintenance`（`4dc1dd1`），未推送、无 PR、未进入 `dev`；该分支推送并开 PR 后再按「已实现·待合入」登记，合入后转为「已实现·已合入」。
 
