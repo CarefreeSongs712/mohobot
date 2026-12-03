@@ -56,7 +56,7 @@ OneBot 客户端连接 `ws://<主机>:8081/ws`（端口以 `server.port` 为准�
 | [贡献指南](CONTRIBUTING.md) | 分支与 PR 流程、提交前检查 |
 | [开发守则](AGENTS.md) | 数据、生命周期、扩展与授权的硬性约束 |
 | [安全策略](SECURITY.md) | 漏洞的私密报告渠道 |
-| [待办清单](TODO.md) | 未完成事项与决策记录 |
+| [待办清单](TODO.md) | 活动待办、决策记录与已交付索引 |
 
 插件另有[表情包](plugins/meme_stealer/README.md)与[主动聊天](plugins/proactive_chat/README.md)独立文档。
 

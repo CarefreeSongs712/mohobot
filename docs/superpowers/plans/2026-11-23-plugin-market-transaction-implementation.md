@@ -1,5 +1,7 @@
 # #144–#147 插件市场事务实施计划
 
+> 状态：已实现·已合入 · 日期：2026-11-23 · 交付：#172
+
 依据[已确认规格](../specs/2026-11-23-plugin-market-transaction-design.md)。在隔离市场分支实现；前置 PR 未在 `dev` 稳定之前不推送本堆叠。每一步先加失败用例、在同一隔离基线上确认失败原因，再实现并复跑控制用例。
 
 1. **归档校验 #145。** 抽出可复用的归档 staging 原语，不改手工安装器公开形态。市场验证压缩包实际 SHA256、包根入口、清单身份、版本、兼容性，进 live 路径前准备好同卷候选；更新用实际旧清单判断版本。不匹配时断言 stop hook 未调用、旧目录和来源逐字节不变。运行 `tests/test_plugin_market_service.py`、`tests/test_plugin_installer.py`、`tests/test_plugin_entry_root.py`。
