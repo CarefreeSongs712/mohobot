@@ -1,5 +1,7 @@
 # 插件 API 与清单
 
+> 上架审核要求（清单之外的强制项、CI 基线、发布与索引流程）见[社区插件制作与提交要求](PLUGIN-AUTHORING.md)；市场操作见[插件市场使用指南](PLUGIN-MARKET-GUIDE.md)。
+
 ## 目录约定
 
 内置插件放在主仓库 `plugins/`，从市场安装的插件放在 `data/plugins/{name}/`。内置插件支持单文件和目录两种形态；市场安装统一使用目录形态，包根必须包含 `metadata.yaml`（或 `metadata.yml`）。入口类字面名为 `Plugin`，默认入口是包根下的 `main.py`，也可在清单中指定 `entry: src/worker.py` 这样的包根相对路径。

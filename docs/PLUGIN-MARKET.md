@@ -1,5 +1,7 @@
 # 插件市场
 
+> 读者入口：安装/更新/卸载/换源与排障的操作说明见[插件市场使用指南](PLUGIN-MARKET-GUIDE.md)；社区插件制作与上架要求见[社区插件制作与提交要求](PLUGIN-AUTHORING.md)。本文描述索引与来源、事务与恢复、面板接口等机制。
+
 ## 索引格式
 
 官方索引仓库为 `mohobot-plugin-index`，入口 `index.json`：
@@ -34,7 +36,7 @@
 - 官方源固定为 `https://raw.githubusercontent.com/CarefreeSongs712/mohobot-plugin-index/main/index.json`，只读。
 - 自定义源保存在 `data/plugin_registries.json`，可增删，禁止覆盖或删除官方源。
 - 源新增/删除成功但领域审计无法写入时，接口仍返回成功并带 `audit: "not_written"`；面板显示“操作已完成，审计未记录”并刷新实际源列表。无需重复提交已完成的增删。业务校验失败仍返回 HTTP 400，失败审计记录认证账号、操作与目标；审计存储故障不覆盖原业务错误。
-- 索引请求优先走全局配置 `plugin_market_proxy` 指定的代理，默认 `https://v4.gh-proxy.org/`；设为空字符串即直连。该值在进程启动时读取，修改后需重启生效。代理只用于 raw、归档与 git，不用于 GitHub API。
+- 索引请求优先走全局配置 `plugin_market_proxy` 指定的代理，默认 `https://v4.gh-proxy.org/`；设为空字符串即直连。该值在进程启动时读取，修改后需重启生效。代理只用于索引 raw 与归档下载。
 - 索引缓存写入 `data/cache/plugin_market/`，远端失败时回退最近缓存。
 - 信任模型：代理是为网络可达性加入的便利通道，不是信任锚。当前索引没有签名或独立哈希校验；代理被劫持时可以同时篡改索引与归档。需要更强保证时，应改为直连 GitHub、对索引做签名，或把索引哈希固定在主仓库。
 
@@ -88,7 +90,7 @@
 
 ## 外部仓库发布
 
-每个插件一个公开仓库，仓库名 `mohobot-plugin-<slug>`。发布前补齐 `metadata.yaml`、README、LICENSE、测试与 CI。CI 检出主仓库并设置 `PYTHONPATH` 后运行插件测试；不要依赖 `pip install mohobot`（主仓库未提供可安装包）。
+每个插件一个公开仓库，仓库名 `mohobot-plugin-<slug>`。发布前补齐 `metadata.yaml`、README、LICENSE、测试与 CI。CI 基线为 `ruff --select E9,F63,F7`、`compileall` 与 `pytest` 通过；主仓库包检查脚本（`scripts/check_plugin_package.py`）是推荐项，可在作者自行检出主仓库后运行。不要依赖 `pip install mohobot`（主仓库未提供可安装包）。脚本对包根 `requirements.txt` 会给出 `deps/requirements` 提示，因为宿主不会自动安装依赖；需要 `--strict` 通过时，应优先复用宿主依赖并在 README 声明版本，或保留文件并把该提示交给人工审核。完整要求、发布与索引提交流程见[社区插件制作与提交要求](PLUGIN-AUTHORING.md)。
 
 索引更新步骤：
 
