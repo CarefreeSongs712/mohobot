@@ -256,7 +256,7 @@ jobs:
       - run: python -m pytest -q tests
 ```
 
-可选的包检查 job（推荐，需要检出主仓库；主仓库未提供可安装包，不要 `pip install mohobot`）：
+可选的包检查 job（推荐，需要检出主仓库；主仓库未提供可安装包，不要 `pip install mohobot`）。必须先将插件的 Git 跟踪内容暂存到 `RUNNER_TEMP`，再把该干净目录交给检查器；不能直接检查工作区根目录，因为其中的 `.mohobot` 宿主源码会被递归扫描为插件文件并触发 `imports/internal` 告警。
 
 ```yaml
   package-check:
@@ -272,10 +272,17 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pyyaml packaging
-      - run: python .mohobot/scripts/check_plugin_package.py . --strict
+      - name: Stage tracked plugin files outside the host checkout
+        env:
+          PACKAGE_DIR: ${{ runner.temp }}/mohobot-plugin-demo
+        run: |
+          mkdir -p "$PACKAGE_DIR"
+          git archive --format=tar HEAD | tar -xf - -C "$PACKAGE_DIR"
+      - name: Check plugin package
+        run: python .mohobot/scripts/check_plugin_package.py "$RUNNER_TEMP/mohobot-plugin-demo" --strict
 ```
 
-若测试本身要 import 插件（进而 import `mohobot.api`），除了给 pytest 加上 `PYTHONPATH=.mohobot`，还要安装主仓库依赖（`pip install -r .mohobot/requirements.txt`；`mohobot.api` 会拉入 loguru、Pillow 等宿主依赖）。
+将包暂存于宿主 checkout 之外，可避免检查器把 `.mohobot` 及其内部导入误认为插件内容；`git archive HEAD` 也让 CI 检查当前提交的 Git 跟踪文件，而不是本地缓存或未提交文件。若测试本身要 import 插件（进而 import `mohobot.api`），除了给 pytest 加上 `PYTHONPATH=.mohobot`，还要安装主仓库依赖（`pip install -r .mohobot/requirements.txt`；`mohobot.api` 会拉入 loguru、Pillow 等宿主依赖）。
 
 ## 9. 发布与索引提交
 
