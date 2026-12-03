@@ -48,7 +48,7 @@
 改版后的固定结构：
 
 - `§0 使用与维护规则`：状态枚举（`待决策`/`可执行`/`被阻塞`/`观察中`）、优先级（P0–P3）、每条必填字段（来源、边界、验证方式、完成条件）、更新时机（release PR 前、issue 关闭时、复审结束时）、与 GitHub 的关系（不复制 PR/CI 状态）。
-- `§1 活动待办`：`1.1 待决策`（需要维护者拍板）、`1.2 待跟进 bug/增强`（仅 OPEN issue，带链接）、`1.3 复审观察`（待转 issue，写明来源 review/PR）、`1.4 技术债/可选`。
+- `§1 活动待办`：`1.1 待决策`（需要维护者拍板）、`1.2 可执行任务`（无关联 issue 的明确任务）、`1.3 待跟进 issue`（仅 OPEN issue，带链接）、`1.4 复审观察`（待转 issue，写明来源 review/PR）、`1.5 技术债/可选`。
 - `§2 已交付索引`：按日期批次记录方向与关键 PR，仅索引，不重复状态表。
 - `§3 历史决策与基准`：带日期的决策与性能数据，标注「仅描述当时环境」。
 - `§4 测试与 CI 口径`：保留指向 `AGENTS.md`、`DEVELOPMENT.md`、`ci.yml` 的入口，不固定通过数量。
@@ -88,7 +88,7 @@
 |---|---|---|
 | `docs/designs/logger_newline_bug.md` | 历史记录（已修复） | PR #93 |
 | `docs/designs/REQ-3_meme_stealer_refactor_design.md` | 历史记录（实施前设计） | PR #61/#64 |
-| `docs/designs/REQ-6_news_feature_design.md` | 已实现·已合入 | REQ-6；注入窗口见 TODO §1.1 |
+| `docs/designs/REQ-6_news_feature_design.md` | 已实现·已合入 | REQ-6；注入窗口见 TODO §1.2 |
 | `docs/designs/REQ-7_OOC_mitigation_design.md` | 已实现·已合入 | REQ-7 |
 | `docs/designs/singing_backend.md` | 提案（未实施） | — |
 | `docs/designs/song_index_cache_async_build_design.md` | 历史记录（已交付） | PR #98 |
