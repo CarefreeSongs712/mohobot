@@ -2,7 +2,7 @@
 
 `docs/designs/` 与 `docs/superpowers/` 中设计稿、规格与实施计划的状态汇总。历史文档只保留决策追溯，**不代表当前行为**；当前行为以目标分支代码、配置模板与测试为准。
 
-> 核对基点：2026-12-03（Asia/Shanghai），`dev` = `bd384aa23ea4058dc3dba9c831a6889a80024d5d`。状态来源：文档自身状态行、对应 PR/issue 记录与 `dev` 提交历史。
+> 核对基点：2026-12-05（Asia/Shanghai），`dev` = `dbecd02ef8891f48284844199ca10549b8704154`，`main` = `47a42bc4f32d4c9822a75c35d23fb69809aa6047`，内容树一致。状态来源：文档状态行、Git 远端与合并历史、GitHub issue/PR；新增文档的提交不代表功能实施获批。
 
 ## 状态口径
 
@@ -36,7 +36,8 @@
 | [superpowers/specs/2026-11-23-plugin-entry-root-design.md](superpowers/specs/2026-11-23-plugin-entry-root-design.md) | 设计 | 已实现·已合入 | 2026-11-23 | #171 | 嵌套入口按包根解析 |
 | [superpowers/specs/2026-11-23-plugin-market-transaction-design.md](superpowers/specs/2026-11-23-plugin-market-transaction-design.md) | 设计 | 已实现·已合入 | 2026-11-23 | #172 | 市场安装/更新/卸载事务 |
 | [superpowers/specs/2026-11-24-market-runtime-recovery-design.md](superpowers/specs/2026-11-24-market-runtime-recovery-design.md) | 设计 | 已实现·已合入 | 2026-11-24 | #172 批次（dev 历史） | 卸载/退役恢复所有权与清理 |
-| [superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md](superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md) | 设计 | 已实现·待合入（PR 评审中） | 2026-12-01 | #204、#205 | TODO 治理、市场使用指南与作者要求、包校验脚本；实现已在两个开放 PR，状态以 GitHub 为准 |
+| [superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md](superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md) | 设计 | 已实现·已合入 | 2026-12-01 | [#204](https://github.com/CarefreeSongs712/mohobot/pull/204)、[#205](https://github.com/CarefreeSongs712/mohobot/pull/205) | 2026-12-03 合入 dev：市场指南/作者要求/包校验与文档治理；本次只校准状态行，保留历史正文 |
+| [superpowers/specs/2026-12-04-status-card-browser-design.md](superpowers/specs/2026-12-04-status-card-browser-design.md) | 设计提案 | 提案（未实施） | 2026-12-04（12-05 更新） | main `47a42bc` / dev `dbecd02` | P2 后续功能；当前故障、资源增长、新闻与数据护栏、持久化优先。归属结合 #207 确认，具体浏览器设计尚未批准 |
 
 说明：`2026-11-30-n1-n2-maintenance-barriers-design.md` 目前只存在于本地候选分支 `bugfix/release201-n1-n2-maintenance`（`4dc1dd1`），未推送、无 PR、未进入 `dev`；该分支推送并开 PR 后再按「已实现·待合入」登记，合入后转为「已实现·已合入」。
 
@@ -48,6 +49,7 @@
 | [superpowers/plans/2026-11-23-plugin-config-save-implementation.md](superpowers/plans/2026-11-23-plugin-config-save-implementation.md) | 已实现·已合入 | 2026-11-23 | #170 | 插件配置保存事务；计划引用的规格文件未进入 `dev`（存在于隔离分支 `bae3c02`），实施记录见 #170 |
 | [superpowers/plans/2026-11-23-plugin-entry-root-implementation.md](superpowers/plans/2026-11-23-plugin-entry-root-implementation.md) | 已实现·已合入 | 2026-11-23 | #171 | 包根入口实施 |
 | [superpowers/plans/2026-11-23-plugin-market-transaction-implementation.md](superpowers/plans/2026-11-23-plugin-market-transaction-implementation.md) | 已实现·已合入 | 2026-11-23 | #172 | 市场事务实施 |
+| [superpowers/plans/2026-12-04-next-stage-roadmap.md](superpowers/plans/2026-12-04-next-stage-roadmap.md) | 提案（未实施） | 2026-12-04（12-05 更新） | main `47a42bc` / dev `dbecd02` | T00–T15 的顺序、估算、依赖、验收与决策；已整合 [TODO](../TODO.md)，/status 后移，#207 设计/盘点先行。文档交付不代表功能实施 |
 
 ## 维护
 
