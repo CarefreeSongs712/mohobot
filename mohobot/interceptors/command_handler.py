@@ -376,9 +376,15 @@ class CommandHandler(Interceptor):
     ) -> str | None:
         """Forget last N messages in current session."""
         chat_type, chat_id, _ = await self._get_target_info(event)
-        n = int(args[0]) if args else 1
+        if args:
+            try:
+                n = int(args[0])
+            except ValueError:
+                return "请输入正整数，例如 /forget 2。"
+        else:
+            n = 1
         if n <= 0:
-            return "请输入正数。"
+            return "请输入正整数，例如 /forget 2。"
         result = await self._ctx_mgr.forget_last_n(bot_id, chat_type, chat_id, n)
         if result > 0:
             return f"已删除最近 {result} 条对话记录。"
