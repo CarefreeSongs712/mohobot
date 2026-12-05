@@ -1,6 +1,6 @@
 # 文档体系收口与插件市场作者指南设计
 
-> 状态：已实现·待合入（PR 评审中） · 日期：2026-12-01（Asia/Shanghai） · 交付：#204、#205
+> 状态：已实现·已合入 · 日期：2026-12-01（Asia/Shanghai） · 交付：[#204](https://github.com/CarefreeSongs712/mohobot/pull/204)、[#205](https://github.com/CarefreeSongs712/mohobot/pull/205)，2026-12-03 合入 dev；2026-12-05 校准状态，正文保留为实施前设计。
 > 基线：`origin/dev` `432d7a38c76414b3bed7ae32495db93cf85099af`
 > 范围：TODO 与文档治理、插件市场使用指南、社区插件制作与提交要求、插件包校验脚本。本文不授权合并、发布、部署或修改生产；交付物为两个面向 `dev` 的 PR。
 
