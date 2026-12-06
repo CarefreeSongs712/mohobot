@@ -68,7 +68,6 @@ async def test_perception_content():
     inst = mod.Plugin()
     ws = GroupInfoWS()
     inst._ws_server = ws
-    mod._GROUP_NAME_CACHE.clear()
 
     # 群聊 + 图片(星期/工作日动态计算, 避免日期依赖)
     from mohobot.utils.time_utils import format_utc8
@@ -95,7 +94,6 @@ async def test_perception_disabled():
     mod = load_perception()
     inst = mod.Plugin()
     inst._ws_server = GroupInfoWS()
-    mod._GROUP_NAME_CACHE.clear()
     # 全部关闭 → 只有时间
     inst.plugin_config = {k: False for k in inst._DEFAULTS}
     text = await inst.on_perception("bot_001", make_group_event(2001, "hi"), {})
