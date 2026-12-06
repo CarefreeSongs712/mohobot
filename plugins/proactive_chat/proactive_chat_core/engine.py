@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 from loguru import logger
 
-from mohobot.file_store import json_update
+from .state_store import ProactiveStateStore
 from mohobot.models.onebot import PrivateMessageEvent, Sender
 from mohobot.utils.llm_diagnostic import LLMDiagnostic
 from mohobot.utils.time_utils import TZ_UTC8
@@ -100,22 +100,38 @@ class ProactiveEngine:
         get_ref: Callable[[str], Any],
         clock: Callable[[], float] = time.time,
     ):
+        # state_path 保留旧 JSON 路径的构造兼容性；实时状态写入同目录 SQLite。
         self.state_path = Path(state_path)
+        self._store = ProactiveStateStore(self.state_path)
         self._config = dict(_DEFAULT_CONFIG)
+        # generation 只随会影响调度所有权/准入的配置变化(enable/exclude)递增;
+        # epoch 随任意配置变化递增, 用于丢弃按旧内容生成的过期结果。
+        self._config_generation = 0
+        self._config_epoch = 0
+        self._closed = False
+        self._pending_disable_cleanup = False
         self.update_config(config or {})
         self._get_ref = get_ref
         self._clock = clock
         self.plugin_start_time = clock()
         # 正在执行主动流程的会话(防重入; on_tick 本身串行, 此为兜底)
         self._busy: set[str] = set()
-        # 配置关闭后待清理标记(tick 里做一次性清理, on_config_update 是同步钩子)
-        self._pending_disable_cleanup = False
 
     # ── 配置 ──────────────────────────────────────────────
 
     def update_config(self, config: dict[str, Any]) -> None:
-        self._config.update(config or {})
-        if not self._config.get("enable", True):
+        updated = dict(self._config, **(config or {}))
+        if updated != self._config:
+            self._config_epoch += 1
+            eligibility_changed = (
+                updated.get("enable", True) != self._config.get("enable", True)
+                or updated.get("exclude_users") != self._config.get("exclude_users")
+            )
+            if eligibility_changed:
+                # 禁用/排除变化必须让在途任务失去写权限, 避免旧任务覆盖新状态。
+                self._config_generation += 1
+            self._config = updated
+        if not updated.get("enable", True):
             self._pending_disable_cleanup = True
 
     def _cfg(self) -> dict[str, Any]:
@@ -131,29 +147,40 @@ class ProactiveEngine:
     def _exclude_set(self) -> set[str]:
         return {str(u) for u in (self._cfg().get("exclude_users") or [])}
 
+    def _tracks_user(self, user_id: str) -> bool:
+        """当前配置下该用户是否仍会被主动聊天跟踪(未停用/未排除)。"""
+        return (not self._closed and bool(self._cfg().get("enable", True))
+                and user_id not in self._exclude_set())
+
     # ── 状态读写 ──────────────────────────────────────────
 
     async def _mutate_state(self, fn: Callable[[dict], None]) -> dict:
-        """原子读改写状态文件; fn 就地修改, 返回改后全量状态。"""
-        def _update(data: Any) -> dict:
-            state = data if isinstance(data, dict) else {}
-            state.setdefault("version", 1)
-            fn(state)
-            return state
+        """启动/批量维护兼容入口；热路径使用 _mutate_session。"""
+        return await self._store.mutate_all(fn)
 
-        return await json_update(self.state_path, _update, default={})
+    async def _mutate_session(self, key: str, fn: Callable[[dict], None], *,
+                              expected_revision: int | None = None,
+                              generation: int | None = None,
+                              extra_guard: Callable[[], bool] | None = None) -> dict | None:
+        def _guard() -> bool:
+            return (not self._closed
+                    and (generation is None or generation == self._config_generation)
+                    and (extra_guard is None or extra_guard()))
+        return await self._store.mutate(
+            key, fn, expected_revision=expected_revision, guard=_guard,
+        )
+
+    async def _read_session(self, key: str) -> dict | None:
+        return await self._store.get(key)
 
     async def _read_sessions(self) -> dict[str, dict[str, Any]]:
-        from mohobot.file_store import json_read
+        return await self._store.read_all()
 
-        try:
-            state = await json_read(self.state_path)
-        except FileNotFoundError:
-            return {}
-        if not isinstance(state, dict):
-            return {}
-        sessions = state.get("sessions")
-        return sessions if isinstance(sessions, dict) else {}
+    async def close(self) -> None:
+        self._closed = True
+        self._config_generation += 1
+        self._config_epoch += 1
+        await self._store.close()
 
     # ── 事件钩子 ──────────────────────────────────────────
 
@@ -161,13 +188,20 @@ class ProactiveEngine:
                                  sender_name: str = "") -> None:
         """用户私聊消息到达: 登记/重置计数/取消待发任务并排下一次随机窗口。"""
         cfg = self._cfg()
-        if not cfg.get("enable", True):
+        if self._closed or not cfg.get("enable", True):
             return
         key = session_key(bot_id, user_id)
         now = self._clock()
+        generation = self._config_generation
 
         if user_id in self._exclude_set():
-            await self._mutate_state(lambda state: state.get("sessions", {}).pop(key, None))
+            # 排除名单可能在删除提交前被撤销; 事务内重验排除与代次, 旧删除
+            # 不能删掉随后产生的允许会话。
+            await self._mutate_session(
+                key, lambda state: state.get("sessions", {}).pop(key, None),
+                generation=generation,
+                extra_guard=lambda: user_id in self._exclude_set(),
+            )
             return
 
         interval = random_interval_seconds(
@@ -186,7 +220,7 @@ class ProactiveEngine:
             entry["next_trigger_time"] = now + interval
             sessions[key] = entry
 
-        await self._mutate_state(_update)
+        await self._mutate_session(key, _update, generation=self._config_generation)
 
     async def on_startup(self) -> None:
         """启动维护: 清理过期任务、武装冷启动自动触发。"""
@@ -225,31 +259,28 @@ class ProactiveEngine:
     # ── 周期调度 ──────────────────────────────────────────
 
     async def tick(self) -> None:
+        if self._closed:
+            return
         cfg = self._cfg()
         if not cfg.get("enable", True):
             if self._pending_disable_cleanup:
-                self._pending_disable_cleanup = False
-                await self._mutate_state(self._clear_all_pending)
+                generation = self._config_generation
+
+                def _clear_disabled(state):
+                    if (not self._closed and generation == self._config_generation
+                            and not self._cfg().get("enable", True)):
+                        self._clear_all_pending(state)
+
+                await self._mutate_state(_clear_disabled)
+                if generation == self._config_generation:
+                    self._pending_disable_cleanup = False
             return
         if self._pending_disable_cleanup:
             self._pending_disable_cleanup = False
 
         now = self._clock()
-        sessions = await self._read_sessions()
-        due = sorted(
-            (key for key, entry in sessions.items()
-             if isinstance(entry, dict)
-             and isinstance(entry.get("next_trigger_time"), (int, float))
-             and entry["next_trigger_time"] <= now),
-            key=lambda key: sessions[key]["next_trigger_time"],
-        )
-        # 自动触发到点检查(启动后始终无消息才转正)
-        auto_due = sorted(
-            (key for key, entry in sessions.items()
-             if isinstance(entry, dict)
-             and isinstance(entry.get("auto_trigger_at"), (int, float))
-             and entry["auto_trigger_at"] <= now),
-        )
+        # 只查询索引中已到期的键；单任务各自读取目标行。
+        due, auto_due = await self._store.due(now)
         for key in auto_due:
             await self._handle_auto_trigger(key, cfg, now)
         for key in due:
@@ -272,16 +303,22 @@ class ProactiveEngine:
 
     async def _handle_auto_trigger(self, key: str, cfg: dict, now: float) -> None:
         """冷启动自动触发到点: 启动后该会话始终无消息才创建任务, 否则放弃。"""
-        bot_id, _, user_id = key.partition(":")
-        if user_id in self._exclude_set() or key in self._busy:
-            await self._mutate_state(
-                lambda state: (state.get("sessions", {}).get(key) or {}).pop("auto_trigger_at", None)
-            )
+        cfg = self._cfg()
+        if self._closed or not cfg.get("enable", True):
             return
+        _, _, user_id = key.partition(":")
+        generation = self._config_generation
 
         def _update(state: dict) -> None:
-            entry = (state.get("sessions", {}).get(key) or {})
+            entry = state.get("sessions", {}).get(key)
+            if not isinstance(entry, dict):
+                return
+            trigger = entry.get("auto_trigger_at")
+            if not isinstance(trigger, (int, float)) or trigger > now:
+                return
             entry.pop("auto_trigger_at", None)
+            if user_id in self._exclude_set() or key in self._busy:
+                return
             last_message = entry.get("last_message_time", 0)
             # 启动后用户来过消息 → 观察钩子已排程, 放弃自动触发
             if last_message and last_message >= self.plugin_start_time:
@@ -293,45 +330,99 @@ class ProactiveEngine:
                 cfg.get("min_interval_minutes", 30), cfg.get("max_interval_minutes", 600),
             )
 
-        await self._mutate_state(_update)
+        await self._mutate_session(key, _update, generation=generation)
 
-    async def _reschedule(self, key: str, cfg: dict, now: float) -> None:
+    async def _reschedule(self, key: str, now: float, *,
+                          expected_revision: int, generation: int) -> None:
+        fresh = self._cfg()
         interval = random_interval_seconds(
-            cfg.get("min_interval_minutes", 30), cfg.get("max_interval_minutes", 600),
+            fresh.get("min_interval_minutes", 30),
+            fresh.get("max_interval_minutes", 600),
         )
 
         def _update(state: dict) -> None:
-            entry = state.setdefault("sessions", {}).setdefault(key, {})
+            entry = state["sessions"][key]
             entry["last_scheduled_at"] = now
             entry["next_trigger_time"] = now + interval
 
-        await self._mutate_state(_update)
+        await self._mutate_session(
+            key, _update, expected_revision=expected_revision, generation=generation,
+        )
 
     # ── 单会话主动消息流程 ────────────────────────────────
 
     async def _run_session(self, key: str, cfg: dict, now: float) -> None:
+        cfg = self._cfg()
         bot_id, _, user_id = key.partition(":")
-        if user_id in self._exclude_set():
+        if (self._closed or not self._cfg().get("enable", True)
+                or user_id in self._exclude_set() or key in self._busy):
             return
+        generation = self._config_generation
+        epoch = self._config_epoch
+        revision: int | None = None
+
+        async def mutate(fn):
+            if revision is None:
+                return None
+            return await self._mutate_session(
+                key, fn, expected_revision=revision, generation=generation,
+            )
+
+        async def reschedule(when):
+            if revision is not None:
+                await self._reschedule(
+                    key, when, expected_revision=revision, generation=generation,
+                )
+
+        async def rearm():
+            """配置内容变更后放弃本轮结果, 但把仍属于本任务的会话重新排期。"""
+            fresh = self._cfg()
+            when = self._clock()
+            interval = random_interval_seconds(
+                fresh.get("min_interval_minutes", 30),
+                fresh.get("max_interval_minutes", 600),
+            )
+
+            def _update(state: dict) -> None:
+                entry = state["sessions"].get(key)
+                if not isinstance(entry, dict):
+                    return
+                entry["last_scheduled_at"] = when
+                entry["next_trigger_time"] = when + interval
+
+            await self._mutate_session(
+                key, _update, expected_revision=revision,
+                generation=self._config_generation,
+            )
+
+        def owns(snapshot):
+            """仍是本任务认领的那一行(未删除重建、无新消息)。"""
+            return (not self._closed and isinstance(snapshot, dict)
+                    and snapshot.get("_revision") == revision)
+
         self._busy.add(key)
         try:
-            sessions = await self._read_sessions()
-            entry = sessions.get(key)
-            if not isinstance(entry, dict) or "next_trigger_time" not in entry:
-                return  # 生成排队期间被用户消息取消/重排
+            entry = await self._read_session(key)
+            if (not isinstance(entry, dict) or "next_trigger_time" not in entry
+                    or entry["next_trigger_time"] > now):
+                return  # 用户消息已取消/重排为未来任务
+            revision = entry["_revision"]
 
             # 查询异常与确认封禁不同：都禁止本次生成/发送，但前者保留会话重试。
             banned = await self._is_banned_key(key)
             if banned is None:
-                await self._mutate_state(_set_next_trigger_if_idle(
+                await mutate(_set_next_trigger_if_idle(
                     key, max(entry["next_trigger_time"], now + self.tick_interval()),
                     entry.get("last_message_time", 0),
                 ))
                 return
             if banned:
-                await self._mutate_state(lambda st: st.get("sessions", {}).pop(key, None))
+                await mutate(lambda st: st.get("sessions", {}).pop(key, None))
                 logger.debug(f"[主动消息] 跳过已封禁会话: {key}")
                 return
+
+            # 封禁查询是 await 边界: 采用最新配置再做免打扰/上限判断。
+            cfg = self._cfg()
 
             bot_manager = self._ref("bot_manager")
             instance = bot_manager.get(bot_id) if bot_manager else None
@@ -346,7 +437,7 @@ class ProactiveEngine:
                 overdue = now - entry["next_trigger_time"]
                 if overdue > _OFFLINE_POSTPONE_SECONDS:
                     logger.info(f"[主动消息] {key} bot 未连接/已停用, 顺延 {_OFFLINE_POSTPONE_SECONDS}s")
-                    await self._mutate_state(_set_next_trigger(key, now + _OFFLINE_POSTPONE_SECONDS))
+                    await mutate(_set_next_trigger(key, now + _OFFLINE_POSTPONE_SECONDS))
                 return
 
             bot_config = deepcopy(getattr(instance, "config", None))
@@ -355,18 +446,18 @@ class ProactiveEngine:
             if llm is None or not llm.is_chat_available(bot_config):
                 if now - entry["next_trigger_time"] > _OFFLINE_POSTPONE_SECONDS:
                     logger.warning(f"[主动消息] {key} LLM 未就绪, 顺延 {_OFFLINE_POSTPONE_SECONDS}s")
-                    await self._mutate_state(_set_next_trigger(key, now + _OFFLINE_POSTPONE_SECONDS))
+                    await mutate(_set_next_trigger(key, now + _OFFLINE_POSTPONE_SECONDS))
                 return
 
             if is_quiet_time(cfg.get("quiet_hours", "1-7")):
-                await self._reschedule(key, cfg, now)
+                await reschedule(now)
                 return
 
             if not self._within_cap(entry, cfg):
                 # 达到未回复上限: 暂停(用户回复时由观察钩子归零恢复)。
                 # 仅当待发任务仍是读到的那一个才清, 避免覆盖用户刚回复的重排
                 planned_trigger = entry["next_trigger_time"]
-                await self._mutate_state(_clear_pending_if(key, planned_trigger))
+                await mutate(_clear_pending_if(key, planned_trigger))
                 return
 
             context_manager = self._ref("context_manager")
@@ -374,7 +465,7 @@ class ProactiveEngine:
             if context_manager is None or persona_service is None:
                 if now - entry["next_trigger_time"] > _OFFLINE_POSTPONE_SECONDS:
                     logger.warning(f"[主动消息] {key} 上下文/人设服务未注入, 顺延 {_OFFLINE_POSTPONE_SECONDS}s")
-                    await self._mutate_state(_set_next_trigger(key, now + _OFFLINE_POSTPONE_SECONDS))
+                    await mutate(_set_next_trigger(key, now + _OFFLINE_POSTPONE_SECONDS))
                 return
 
             # 捕获会话一致性快照(与被动回复同机制)
@@ -389,7 +480,10 @@ class ProactiveEngine:
             # 消耗本次触发: 仅当待发任务仍是读到的那一个才清(CAS),
             # 用户恰在此时回复时其重排不被覆盖; 生成后由窗口检查丢弃
             planned_trigger = entry["next_trigger_time"]
-            await self._mutate_state(_clear_pending_if(key, planned_trigger))
+            claimed = await mutate(_clear_pending_if(key, planned_trigger))
+            if claimed is None or "next_trigger_time" in claimed:
+                return
+            revision = claimed["_revision"]
 
             event, prompt = self._build_synthetic_event(
                 instance, user_id, entry, unanswered_count,
@@ -414,7 +508,7 @@ class ProactiveEngine:
             # 必须在 strip() 之前判断, 字符串运算会丢掉 LLMDiagnostic 标记。
             if isinstance(reply, LLMDiagnostic):
                 logger.warning(f"[主动消息] {key} LLM 未产出有效内容, 本次不发送: {reply[:80]}")
-                await self._reschedule(key, cfg, self._clock())
+                await reschedule(self._clock())
                 return
             reply = (reply or "").strip()
             scheduled_at: float | None = None
@@ -429,19 +523,31 @@ class ProactiveEngine:
                         logger.info(f"[主动消息] {key} 模型排期下一次主动消息: {schedule_raw!r}")
                         break
             if not reply and scheduled_at is None:
-                await self._reschedule(key, cfg, self._clock())
+                await reschedule(self._clock())
                 return
 
-            # 生成窗口内用户来过新消息 → 丢弃, 观察钩子已重排
-            latest = (await self._read_sessions()).get(key) or {}
-            if latest.get("last_message_time", 0) > gen_start_message_time:
+            # 生成窗口内用户来过新消息 → 丢弃, 观察钩子已重排。
+            latest = await self._read_session(key)
+            if not owns(latest):
                 logger.info(f"[主动消息] {key} 生成期间用户发来新消息, 丢弃本次主动消息")
+                return
+            # 资格型配置变化(enable/exclude)必须在途任务失去写权限: 丢弃本次
+            # 结果且不重排, 等用户下次消息或重启后再由观察钩子恢复。
+            if generation != self._config_generation:
+                logger.info(f"[主动消息] {key} 生成期间插件启用状态变化, 丢弃本次主动消息")
+                return
+            # 内容型变化只换提示词: 会话仍归本任务, 必须按新配置重新排期,
+            # 否则该行已无待发触发, 会永久停摆。
+            if epoch != self._config_epoch:
+                if self._tracks_user(user_id):
+                    logger.info(f"[主动消息] {key} 生成期间配置已变更, 丢弃本次内容并重新排期")
+                    await rearm()
                 return
 
             if not reply:
                 # 只有排期标记: 本轮不发送、不计数, 直接安排下一次。
                 # CAS: 生成期间用户已回复或被移出跟踪时, 不覆盖观察钩子的新状态。
-                await self._mutate_state(_set_next_trigger_if_idle(
+                await mutate(_set_next_trigger_if_idle(
                     key, scheduled_at, gen_start_message_time))
                 return
 
@@ -455,10 +561,10 @@ class ProactiveEngine:
                     if choice == "skip":
                         logger.info(f"[主动消息] {key} 模型判断此刻不适合主动开口, 本次跳过")
                         if scheduled_at is not None:
-                            await self._mutate_state(_set_next_trigger_if_idle(
+                            await mutate(_set_next_trigger_if_idle(
                                 key, scheduled_at, gen_start_message_time))
                         else:
-                            await self._reschedule(key, cfg, self._clock())
+                            await reschedule(self._clock())
                     else:
                         logger.info(f"[主动消息] {key} 模型判断对方不希望被打扰, 暂停主动消息(对方回复后恢复)")
                     return
@@ -481,25 +587,40 @@ class ProactiveEngine:
                 return
             banned = await self._is_banned_key(key)
             if banned is None:
-                await self._mutate_state(_set_next_trigger_if_idle(
+                await mutate(_set_next_trigger_if_idle(
                     key, self._clock() + self.tick_interval(), gen_start_message_time,
                 ))
                 return
             if banned:
-                await self._mutate_state(
+                await mutate(
                     lambda st: st.get("sessions", {}).pop(key, None))
                 logger.info(f"[主动消息] {key} 发送前检测到封禁, 丢弃本次主动消息")
                 return
 
+            # 封禁查询也是 await；相同时间戳的新来信/删除重建同样会改变 revision。
+            latest = await self._read_session(key)
+            if not owns(latest):
+                return
+            if generation != self._config_generation:
+                logger.info(f"[主动消息] {key} 发送前插件启用状态变化, 丢弃本次主动消息")
+                return
+            if epoch != self._config_epoch:
+                if self._tracks_user(user_id):
+                    logger.info(f"[主动消息] {key} 发送前配置已变更, 丢弃本次内容并重新排期")
+                    await rearm()
+                return
             display = await self._send(bot_id, user_id, event, reply)
             if not display:
-                await self._reschedule(key, cfg, self._clock())
+                await reschedule(self._clock())
                 return
 
             # 消息已发出: 上下文补记总是做; 但分段发送可耗时数秒,
-            # 若用户在生成/发送期间回复, 计数与重排交给观察钩子(已归零重排)
-            latest = (await self._read_sessions()).get(key) or {}
-            user_replied = latest.get("last_message_time", 0) > gen_start_message_time
+            # 若用户在生成/发送期间回复, 计数与重排交给观察钩子(已归零重排)。
+            # 配置变化不算用户回复, 已发出的消息仍计数(停用/新上限只影响排期)。
+            latest = await self._read_session(key)
+            user_replied = latest is not None and not (
+                isinstance(latest, dict) and latest.get("_revision") == revision
+            )
 
             context_manager = self._ref("context_manager")
             if context_manager is not None:
@@ -520,22 +641,40 @@ class ProactiveEngine:
                 logger.info(f"[主动消息] {key} 发送期间用户已回复, 不计数不重排")
                 return
 
+            fresh = self._cfg()
             now = self._clock()
-            next_trigger = scheduled_at if scheduled_at is not None else (
-                now + random_interval_seconds(
-                    cfg.get("min_interval_minutes", 30),
-                    cfg.get("max_interval_minutes", 600),
+            if scheduled_at is not None:
+                # 模型显式排期优先; 上限仍在到期触发时硬校验。
+                next_trigger = scheduled_at
+                pause = False
+            else:
+                next_trigger = now + random_interval_seconds(
+                    fresh.get("min_interval_minutes", 30),
+                    fresh.get("max_interval_minutes", 600),
                 )
-            )
+                # 生成/发送期间热更新的上限或停用立刻生效: 已发送的消息仍计数,
+                # 但不再安排下一次触发(停用清理同样会清掉待发触发)。
+                pause = (
+                    not fresh.get("enable", True)
+                    or not self._within_cap(
+                        {"unanswered_count": unanswered_count + 1}, fresh,
+                    )
+                )
             # CAS: 读状态与写状态之间是 await 边界, 用户在缝隙里回复时
-            # 不能把观察钩子刚写入的归零/重排覆盖掉。
-            await self._mutate_state(_record_sent_if_idle(
+            # 不能把观察钩子刚写入的归零/重排覆盖掉。这里不校验配置代次:
+            # 消息确实已发出, 计数应回写; 停用/上限只通过 pause 影响排期。
+            await self._mutate_session(
                 key,
-                expected_last_message_time=gen_start_message_time,
-                unanswered_count=unanswered_count,
-                now=now,
-                next_trigger=next_trigger,
-            ))
+                _record_sent_if_idle(
+                    key,
+                    expected_last_message_time=gen_start_message_time,
+                    unanswered_count=unanswered_count,
+                    now=now,
+                    next_trigger=next_trigger,
+                    pause=pause,
+                ),
+                expected_revision=revision,
+            )
             schedule_note = f", 下一次排期: {scheduled_at:.0f}" if scheduled_at is not None else ""
             logger.info(
                 f"[主动消息] {key} 第 {unanswered_count + 1} 次主动消息已发送, "
@@ -544,7 +683,7 @@ class ProactiveEngine:
         except Exception as exc:
             logger.error(f"[主动消息] {key} 主动消息流程异常: {exc}")
             try:
-                await self._reschedule(key, cfg, self._clock())
+                await reschedule(self._clock())
             except Exception as reschedule_exc:
                 logger.error(f"[主动消息] {key} 异常后重调度失败: {reschedule_exc}")
         finally:
@@ -801,8 +940,13 @@ def _record_sent_if_idle(
     unanswered_count: int,
     now: float,
     next_trigger: float,
+    pause: bool = False,
 ) -> Callable[[dict], None]:
-    """消息已发出后的计数/排期写入, 同样带用户回复 CAS。"""
+    """消息已发出后的计数/排期写入, 同样带用户回复 CAS。
+
+    pause=True 表示发送后按当前配置不应再安排下一次(达到未回复上限或已停用):
+    计数照常增加(消息已实际发出), 但移除待发触发。
+    """
     def _update(state: dict) -> None:
         entry = state.get("sessions", {}).get(key)
         if not isinstance(entry, dict):
@@ -811,7 +955,11 @@ def _record_sent_if_idle(
             return
         entry["unanswered_count"] = unanswered_count + 1
         entry["last_scheduled_at"] = now
-        entry["next_trigger_time"] = next_trigger
+        if pause:
+            entry.pop("next_trigger_time", None)
+            entry.pop("auto_trigger_at", None)
+        else:
+            entry["next_trigger_time"] = next_trigger
     return _update
 
 
