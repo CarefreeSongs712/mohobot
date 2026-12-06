@@ -39,7 +39,7 @@
 | [superpowers/specs/2026-11-24-market-runtime-recovery-design.md](superpowers/specs/2026-11-24-market-runtime-recovery-design.md) | 设计 | 已实现·已合入 | 2026-11-24 | #172 批次（dev 历史） | 卸载/退役恢复所有权与清理 |
 | [superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md](superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md) | 设计 | 已实现·已合入 | 2026-12-01 | [#204](https://github.com/CarefreeSongs712/mohobot/pull/204)、[#205](https://github.com/CarefreeSongs712/mohobot/pull/205) | 2026-12-03 合入 dev：市场指南/作者要求/包校验与文档治理；本次只校准状态行，保留历史正文 |
 | [superpowers/specs/2026-12-04-status-card-browser-design.md](superpowers/specs/2026-12-04-status-card-browser-design.md) | 设计提案 | 提案（未实施） | 2026-12-04（12-05 更新） | main `47a42bc` / dev `dbecd02` | P2 后续功能；当前故障、资源增长、新闻与数据护栏、持久化优先。归属结合 #207 确认，具体浏览器设计尚未批准 |
-| [superpowers/specs/2026-12-06-issue137-runtime-bounds-design.md](superpowers/specs/2026-12-06-issue137-runtime-bounds-design.md) | 修复设计 | 已实现·待评审（本地） | 2026-12-06 | `bugfix/issue137-runtime-bounds`；基线 `555db55` | #137 剩余三项已实现，复检修正 4 处主动聊天回归并完成本地验收；未提交/推送，无 PR，见[验收记录](ISSUE-137-VALIDATION-2026-12-06.md) |
+| [superpowers/specs/2026-12-06-issue137-runtime-bounds-design.md](superpowers/specs/2026-12-06-issue137-runtime-bounds-design.md) | 修复设计 | 已实现·待合入（PR 评审中） | 2026-12-06 | `bugfix/issue137-runtime-bounds`；基线 `555db55`；[PR #214](https://github.com/CarefreeSongs712/mohobot/pull/214) | #137 剩余三项已实现，复检修正 4 处主动聊天回归并完成本地验收；见[验收记录](ISSUE-137-VALIDATION-2026-12-06.md) |
 
 说明：`2026-11-30-n1-n2-maintenance-barriers-design.md` 目前只存在于本地候选分支 `bugfix/release201-n1-n2-maintenance`（`4dc1dd1`），未推送、无 PR、未进入 `dev`；该分支推送并开 PR 后再按「已实现·待合入」登记，合入后转为「已实现·已合入」。
 

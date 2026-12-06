@@ -1,6 +1,6 @@
 # Issue #137 剩余运行时资源问题修复设计
 
-> 状态：已实现·待评审（本地） · 日期：2026-12-06 · 交付：实现与本地验收完成，尚未提交/推送，无 PR；见[验收记录](../../ISSUE-137-VALIDATION-2026-12-06.md)
+> 状态：已实现·待合入（PR 评审中） · 日期：2026-12-06 · 交付：[PR #214](https://github.com/CarefreeSongs712/mohobot/pull/214)（`bugfix/issue137-runtime-bounds`）；见[验收记录](../../ISSUE-137-VALIDATION-2026-12-06.md)
 > 核对基线：本地 `dev@555db55c4e2776e55e08feb3808a0d7c05d04c39`。
 > 范围：主动聊天增量状态持久化、已发送消息 ID 的有界保留、perception 群名缓存的有界生命周期。
 
