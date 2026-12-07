@@ -4,6 +4,7 @@ import asyncio
 import importlib.util
 import inspect
 import sys
+import tempfile
 from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
@@ -385,6 +386,119 @@ async def test_inflight_response_cannot_refill_after_shutdown_or_reload():
         finally:
             held.release.set()
             await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_inflight_response_cannot_refill_after_same_instance_restart():
+    for response in (success("旧群名"), None, RuntimeError("stale restart failure")):
+        for refill_first in (False, True):
+            _, inst, _, _ = make_plugin(success("关闭前缓存"))
+            await inst._group_name("bot", "cached")
+            held = HeldWS(response)
+            inst._ws_server = held
+            task = asyncio.create_task(inst._group_name("bot", 123))
+            try:
+                await asyncio.wait_for(held.started.wait(), timeout=2.0)
+                generation = inst._group_name_generation
+                await inst.on_shutdown()
+                retired_generation = inst._group_name_generation
+                assert retired_generation > generation
+                await inst.on_startup()
+                assert inst._group_name_retired is False
+                assert inst._group_name_generation > retired_generation
+                assert not inst._group_name_cache
+                assert inst._group_name_last_prune is None
+                current = FakeWS(success("恢复后群名"))
+                inst._ws_server = current
+                if refill_first:
+                    assert await inst._group_name("bot", 123) == "恢复后群名"
+                    fresh_cache = dict(inst._group_name_cache)
+                held.release.set()
+                await asyncio.wait_for(task, timeout=2.0)
+                if refill_first:
+                    assert dict(inst._group_name_cache) == fresh_cache
+                else:
+                    assert not inst._group_name_cache
+                    assert inst._group_name_last_prune is None
+                assert await inst._group_name("bot", 123) == "恢复后群名"
+                assert inst._group_name_cache["123"][0] == "恢复后群名"
+                assert len(current.calls) == 1
+            finally:
+                held.release.set()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+async def check_failed_reload_restores_same_perception(candidate_source):
+    from mohobot.interceptors.plugin_system import PluginSystem
+    from mohobot.models.onebot import Event
+
+    source = (Path(__file__).resolve().parents[1] / "plugins/perception/main.py").read_text(
+        encoding="utf-8",
+    )
+    # Keep calendar libraries outside this platform lifecycle regression.
+    source += "\n_load_calendar_deps = lambda: None\n"
+    with tempfile.TemporaryDirectory(prefix="perception_rollback_") as directory:
+        root = Path(directory)
+        entry = root / "plugins" / "perception" / "main.py"
+        entry.parent.mkdir(parents=True)
+        entry.write_text(source, encoding="utf-8")
+        system = PluginSystem(str(root / "plugins"), str(root / "data"))
+        ws = FakeWS(success("回滚前群名"))
+        system.set_runtime_refs(ws_server=ws)
+        raw = {
+            "time": 0, "self_id": 1000, "post_type": "message", "message_type": "group",
+            "message_id": 1, "user_id": 2001, "sender": {"user_id": 2001}, "group_id": 123,
+            "message": [{"type": kind, "data": {}} for kind in ("image", "record", "video")],
+        }
+        group = Event.from_dict(raw)
+        try:
+            assert await system.load_plugins() == 1
+            old = system._plugins[0]["instance"]
+            old.on_config_update({
+                "enable_platform": True, "enable_holiday": False,
+                "enable_lunar": False, "enable_solar_term": False,
+            })
+            before = await system.collect_perception("bot", group, raw)
+            for text in ("平台: QQ", "群聊", "群名: 回滚前群名", "含图片", "含语音", "含视频"):
+                assert text in before
+            assert len(ws.calls) == 1
+            assert old._group_name_cache["123"][0] == "回滚前群名"
+            generation = old._group_name_generation
+            entry.write_text(candidate_source, encoding="utf-8")
+            assert await system.reload_plugin("perception") is False
+            meta = system._plugins[0]
+            assert meta["instance"] is old
+            assert meta["loaded"] is True and meta["_ready"] is True
+            assert not old._group_name_cache
+            assert old._group_name_last_prune is None
+            assert old._group_name_generation > generation
+            ws.response = success("回滚后新群名")
+            after = await system.collect_perception("bot", group, raw)
+            for text in ("平台: QQ", "群聊", "群名: 回滚后新群名", "含图片", "含语音", "含视频"):
+                assert text in after
+            assert "回滚前群名" not in after
+            assert len(ws.calls) == 2
+            assert old._group_name_retired is False
+            assert old._group_name_cache["123"][0] == "回滚后新群名"
+            private = private_event()
+            private.message = raw["message"]
+            private_text = await system.collect_perception("bot", private, {})
+            for text in ("平台: QQ", "私聊", "含图片", "含语音", "含视频"):
+                assert text in private_text
+            assert len(ws.calls) == 2
+        finally:
+            await system.shutdown_plugins()
+
+
+async def test_syntax_error_reload_restores_same_perception_instance():
+    await check_failed_reload_restores_same_perception("this is not python !!!\n")
+
+
+async def test_startup_failure_reload_restores_same_perception_instance():
+    await check_failed_reload_restores_same_perception(
+        "class Plugin:\n"
+        "    async def on_startup(self):\n"
+        "        raise RuntimeError('candidate startup failure')\n",
+    )
 
 
 async def test_inflight_direct_disable_observed_before_response():

@@ -120,6 +120,11 @@ class Plugin:
             self.plugin_config = config
         self._platform_enabled()
 
+    async def on_startup(self) -> None:
+        # 重载失败时框架会重新激活同一个旧实例; 以新代缓存恢复服务。
+        self._clear_group_name_cache()
+        self._group_name_retired = False
+
     async def on_shutdown(self) -> None:
         self._group_name_retired = True
         self._clear_group_name_cache()

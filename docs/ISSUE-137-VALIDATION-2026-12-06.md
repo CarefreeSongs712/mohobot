@@ -4,6 +4,8 @@
 > 状态：本地实现、自查修正及验收完成，已提交 [PR #214](https://github.com/CarefreeSongs712/mohobot/pull/214)（评审中）；尚未合入或部署。
 > 分支：`bugfix/issue137-runtime-bounds`；基线：`555db55c4e2776e55e08feb3808a0d7c05d04c39`。
 > 设计：[已批准的修复规格](superpowers/specs/2026-12-06-issue137-runtime-bounds-design.md)。
+>
+> 后续复检：本文保留 2026-12-06 的源码与实测记录；PR 自审新发现的 N1–N3、修复及最终源码复验见 [2026-12-07 复验记录](PR-214-RECHECK-2026-12-07.md)，不应用本文旧摘要或测试数字替代本轮结果。
 
 ## 修复结果
 

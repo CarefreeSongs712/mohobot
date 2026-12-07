@@ -228,11 +228,20 @@ class ProactiveStateStore:
                 conn.rollback()
                 raise
 
+    def _key_lock(self, parts: tuple[str, str]) -> asyncio.Lock:
+        lock = self._key_locks.get(parts)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._key_locks[parts] = lock
+        return lock
+
     async def get(self, key: str) -> dict | None:
         parts = _parts(key)
+        # 所有权检查必须等同会话此前接收的写入提交；WAL 的旧快照不能
+        # 把尚未落盘的来信误判为“用户未回复”。其他会话仍可独立读取。
         return await self._run(self._operation, lambda conn: self._snapshot(conn.execute(
             "SELECT payload, revision FROM sessions WHERE bot_id=? AND user_id=?", parts,
-        ).fetchone()))
+        ).fetchone()), lock=self._key_lock(parts))
 
     async def read_all(self) -> dict[str, dict]:
         return await self._run(self._operation, self._all)
@@ -281,11 +290,7 @@ class ProactiveStateStore:
                 return None
             return self._save(conn, key, entry)
 
-        lock = self._key_locks.get(parts)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._key_locks[parts] = lock
-        return await self._run(self._operation, _update, True, lock=lock)
+        return await self._run(self._operation, _update, True, lock=self._key_lock(parts))
 
     async def mutate_all(self, fn: Callable[[dict], None]) -> dict:
         """仅用于启动/批量维护和测试装配；普通消息/单任务不得调用。"""

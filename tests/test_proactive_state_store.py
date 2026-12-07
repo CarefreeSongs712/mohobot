@@ -16,6 +16,7 @@ sys.path.insert(0, str(_ROOT / "plugins" / "proactive_chat"))
 sys.path.insert(0, str(_ROOT / "tests"))
 
 from proactive_chat_core.state_store import ProactiveStateStore
+from mohobot.utils.llm_diagnostic import LLMDiagnostic
 from test_proactive_chat import _BASE_CONFIG, _Clock, _make_engine
 
 
@@ -279,7 +280,7 @@ async def _due_engine(path, reply="在吗？"):
 
 
 async def test_equal_timestamp_new_message_wins_every_generation_outcome():
-    for reply in ("有效正文", "", "[SKIP]", "[PAUSE]", "[SCHEDULE: 21:00]"):
+    for reply in ("有效正文", "", "[SKIP]", "[PAUSE]", "[SCHEDULE: 1970-01-01 09:00]"):
         with tempfile.TemporaryDirectory() as td:
             engine, clock, llm, mh, _ = await _due_engine(Path(td) / "state.json", reply)
             captured = []
@@ -484,7 +485,7 @@ async def test_generation_exception_cannot_reschedule_over_equal_timestamp_messa
 
 
 async def test_benign_config_update_rearms_owned_claim_for_all_llm_outcomes():
-    for reply in ("正文", "", None, "[SKIP]", "[PAUSE]", "[SCHEDULE: 21:00]"):
+    for reply in ("正文", "", None, "[SKIP]", "[PAUSE]", "[SCHEDULE: 1970-01-01 09:00]"):
         with tempfile.TemporaryDirectory() as td:
             engine, clock, llm, mh, _ = await _due_engine(Path(td) / "state.json", reply)
             async def change():
@@ -704,6 +705,196 @@ async def test_framework_startup_retry_replaces_closed_engine_after_legacy_repai
             assert (await instance.engine._read_session("bot_001:123"))["sender_name"] == "重试成功"
         finally:
             await ps.shutdown_plugins()
+
+
+async def test_ownership_read_waits_for_prior_write_without_blocking_other_sessions():
+    for cancel_writer in (False, True):
+        with tempfile.TemporaryDirectory() as td:
+            store = ProactiveStateStore(Path(td) / "state.json")
+            await store.mutate("a:u", _seed("a:u", value="old"))
+            await store.mutate("b:u", _seed("b:u", value="independent"))
+            entered, release = threading.Event(), threading.Event()
+            original = store._save
+            def held(conn, key, entry):
+                result = original(conn, key, entry)
+                if key == "a:u":
+                    entered.set()
+                    assert release.wait(5), "测试必须释放真实提交屏障"
+                return result
+            writer = reader = None
+            try:
+                with patch.object(store, "_save", held):
+                    writer = asyncio.create_task(store.mutate("a:u", _seed("a:u", value="new")))
+                    assert await asyncio.to_thread(entered.wait, 5)
+                    if cancel_writer:
+                        writer.cancel()
+                        await asyncio.gather(writer, return_exceptions=True)
+                    reader = asyncio.create_task(store.get("a:u"))
+                    other = await asyncio.wait_for(store.get("b:u"), 2)
+                    assert other["value"] == "independent", "不可串行化所有会话读取"
+                    try:
+                        snapshot = await asyncio.wait_for(asyncio.shield(reader), 0.05)
+                    except asyncio.TimeoutError:
+                        snapshot = None
+                    release.set()
+                    if not cancel_writer:
+                        await writer
+                    assert (await reader)["value"] == "new", snapshot
+            finally:
+                release.set()
+                await asyncio.gather(*(task for task in (writer, reader) if task),
+                                     return_exceptions=True)
+                await store.close()
+
+
+async def test_uncommitted_incoming_message_blocks_old_proactive_send():
+    for phase in ("generation", "final_ban_check"):
+        with tempfile.TemporaryDirectory() as td:
+            engine, clock, llm, mh, _ = await _due_engine(Path(td) / "state.json")
+            entered, release = threading.Event(), threading.Event()
+            read_queued = asyncio.Event()
+            original_save, original_get = engine._store._save, engine._store.get
+            incoming = tick = None
+            def held(conn, key, entry):
+                result = original_save(conn, key, entry)
+                if entry.get("sender_name") == "incoming-before-commit":
+                    entered.set()
+                    assert release.wait(5), "测试必须释放真实提交屏障"
+                return result
+            async def get(key):
+                if entered.is_set() and not release.is_set():
+                    read_queued.set()
+                return await original_get(key)
+            async def arrive():
+                nonlocal incoming
+                clock.now += 1
+                incoming = asyncio.create_task(engine.on_private_message(
+                    "bot_001", "123", "incoming-before-commit",
+                ))
+                assert await asyncio.to_thread(entered.wait, 5)
+            if phase == "generation":
+                llm.on_call = arrive
+            else:
+                class Ban:
+                    calls = 0
+                    async def is_banned(self, key, target):
+                        self.calls += 1
+                        if self.calls == 2:
+                            await arrive()
+                        return False, ""
+                ban = Ban()
+                original_ref = engine._get_ref
+                engine._get_ref = lambda name: ban if name == "ban_store" else original_ref(name)
+            try:
+                with patch.object(engine._store, "_save", held), patch.object(engine._store, "get", get):
+                    tick = asyncio.create_task(engine.tick())
+                    await asyncio.wait_for(read_queued.wait(), 5)
+                    try:
+                        await asyncio.wait_for(asyncio.shield(tick), 0.05)
+                    except asyncio.TimeoutError:
+                        pass
+                    release.set()
+                    await asyncio.gather(tick, incoming)
+                assert mh.sent == [], phase
+                latest = await engine._read_session("bot_001:123")
+                assert latest["sender_name"] == "incoming-before-commit"
+                assert latest["unanswered_count"] == 0
+                assert latest["next_trigger_time"] == clock.now + 60
+            finally:
+                release.set()
+                await asyncio.gather(*(task for task in (tick, incoming) if task), return_exceptions=True)
+                await engine.close()
+
+
+async def test_unrelated_exclusion_change_rearms_all_generation_outcomes():
+    for reply in ("正文", "", None, "[SKIP]", "[PAUSE]", "[SCHEDULE: 1970-01-01 09:00]",
+                  "正文[SCHEDULE: 1970-01-01 09:00]", LLMDiagnostic("[调用失败]")):
+        with tempfile.TemporaryDirectory() as td:
+            engine, clock, llm, mh, _ = await _due_engine(Path(td) / "state.json", reply)
+            async def change_other_user():
+                engine.update_config({"exclude_users": ["999"]})
+            llm.on_call = change_other_user
+            try:
+                await engine.tick()
+                entry = await engine._read_session("bot_001:123")
+                assert engine._tracks_user("123") and mh.sent == []
+                assert entry["next_trigger_time"] == clock.now + 60, reply
+                llm.on_call = None
+                llm.reply = "按新配置继续"
+                clock.now = entry["next_trigger_time"]
+                await engine.tick()
+                assert len(llm.calls) == 2 and len(mh.sent) == 1
+            finally:
+                await engine.close()
+
+
+async def test_queued_observation_rechecks_target_eligibility_only():
+    for change, allowed in (({"exclude_users": ["999"]}, True),
+                            ({"exclude_users": ["456"]}, False),
+                            ({"enable": False}, False)):
+        with tempfile.TemporaryDirectory() as td:
+            engine, _, _, _, _ = await _due_engine(Path(td) / "state.json")
+            original = engine._store._operation
+            entered, release = threading.Event(), threading.Event()
+            def held(fn, write=False):
+                entered.set()
+                assert release.wait(5)
+                return original(fn, write)
+            observer = None
+            try:
+                with patch.object(engine._store, "_operation", held):
+                    observer = asyncio.create_task(engine.on_private_message("bot_001", "456", "allowed"))
+                    assert await asyncio.to_thread(entered.wait, 5)
+                    engine.update_config(change)
+                    release.set()
+                    await observer
+                entry = await engine._read_session("bot_001:456")
+                assert (entry is not None) is allowed, change
+                if allowed:
+                    assert entry["sender_name"] == "allowed" and entry["next_trigger_time"] == 1060
+            finally:
+                release.set()
+                if observer:
+                    await asyncio.gather(observer, return_exceptions=True)
+                await engine.close()
+
+
+async def test_actual_target_exclusion_prevents_generation_rearm_for_all_outcomes():
+    for reply in ("正文", "", None, "[SKIP]", "[PAUSE]", "[SCHEDULE: 1970-01-01 09:00]",
+                  "正文[SCHEDULE: 1970-01-01 09:00]", LLMDiagnostic("[调用失败]")):
+        with tempfile.TemporaryDirectory() as td:
+            engine, _, llm, mh, _ = await _due_engine(Path(td) / "state.json", reply)
+            async def exclude_target():
+                engine.update_config({"exclude_users": ["123"]})
+            llm.on_call = exclude_target
+            try:
+                await engine.tick()
+                entry = await engine._read_session("bot_001:123")
+                assert mh.sent == []
+                assert "next_trigger_time" not in entry and "auto_trigger_at" not in entry, reply
+            finally:
+                await engine.close()
+
+
+async def test_unrelated_exclusion_change_at_final_check_preserves_future_schedule():
+    with tempfile.TemporaryDirectory() as td:
+        engine, clock, _, mh, _ = await _due_engine(Path(td) / "state.json")
+        class Ban:
+            calls = 0
+            async def is_banned(self, key, target):
+                self.calls += 1
+                if self.calls == 2:
+                    engine.update_config({"exclude_users": ["999"]})
+                return False, ""
+        ban = Ban()
+        original_ref = engine._get_ref
+        engine._get_ref = lambda name: ban if name == "ban_store" else original_ref(name)
+        try:
+            await engine.tick()
+            entry = await engine._read_session("bot_001:123")
+            assert mh.sent == [] and entry["next_trigger_time"] == clock.now + 60
+        finally:
+            await engine.close()
 
 
 if __name__ == "__main__":

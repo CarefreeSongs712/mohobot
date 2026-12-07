@@ -104,8 +104,9 @@ class ProactiveEngine:
         self.state_path = Path(state_path)
         self._store = ProactiveStateStore(self.state_path)
         self._config = dict(_DEFAULT_CONFIG)
-        # generation 只随会影响调度所有权/准入的配置变化(enable/exclude)递增;
-        # epoch 随任意配置变化递增, 用于丢弃按旧内容生成的过期结果。
+        # generation 只随全局启停变化递增；名单资格在目标会话事务内重验，
+        # 避免修改其他用户的名单使本会话丢失登记/排期。epoch 随任意配置
+        # 变化递增，用于丢弃旧配置生成的内容并恢复仍被允许会话的排期。
         self._config_generation = 0
         self._config_epoch = 0
         self._closed = False
@@ -123,12 +124,8 @@ class ProactiveEngine:
         updated = dict(self._config, **(config or {}))
         if updated != self._config:
             self._config_epoch += 1
-            eligibility_changed = (
-                updated.get("enable", True) != self._config.get("enable", True)
-                or updated.get("exclude_users") != self._config.get("exclude_users")
-            )
-            if eligibility_changed:
-                # 禁用/排除变化必须让在途任务失去写权限, 避免旧任务覆盖新状态。
+            if updated.get("enable", True) != self._config.get("enable", True):
+                # 停用后重新启用也不能复活此前认领的任务。
                 self._config_generation += 1
             self._config = updated
         if not updated.get("enable", True):
@@ -150,7 +147,7 @@ class ProactiveEngine:
     def _tracks_user(self, user_id: str) -> bool:
         """当前配置下该用户是否仍会被主动聊天跟踪(未停用/未排除)。"""
         return (not self._closed and bool(self._cfg().get("enable", True))
-                and user_id not in self._exclude_set())
+                and str(user_id) not in self._exclude_set())
 
     # ── 状态读写 ──────────────────────────────────────────
 
@@ -187,6 +184,7 @@ class ProactiveEngine:
     async def on_private_message(self, bot_id: str, user_id: str,
                                  sender_name: str = "") -> None:
         """用户私聊消息到达: 登记/重置计数/取消待发任务并排下一次随机窗口。"""
+        user_id = str(user_id)
         cfg = self._cfg()
         if self._closed or not cfg.get("enable", True):
             return
@@ -220,7 +218,10 @@ class ProactiveEngine:
             entry["next_trigger_time"] = now + interval
             sessions[key] = entry
 
-        await self._mutate_session(key, _update, generation=self._config_generation)
+        await self._mutate_session(
+            key, _update, generation=generation,
+            extra_guard=lambda: self._tracks_user(user_id),
+        )
 
     async def on_startup(self) -> None:
         """启动维护: 清理过期任务、武装冷启动自动触发。"""
@@ -347,6 +348,7 @@ class ProactiveEngine:
 
         await self._mutate_session(
             key, _update, expected_revision=expected_revision, generation=generation,
+            extra_guard=lambda: self._tracks_user(key.partition(":")[2]),
         )
 
     # ── 单会话主动消息流程 ────────────────────────────────
@@ -366,6 +368,7 @@ class ProactiveEngine:
                 return None
             return await self._mutate_session(
                 key, fn, expected_revision=revision, generation=generation,
+                extra_guard=lambda: self._tracks_user(user_id),
             )
 
         async def reschedule(when):
@@ -392,7 +395,8 @@ class ProactiveEngine:
 
             await self._mutate_session(
                 key, _update, expected_revision=revision,
-                generation=self._config_generation,
+                generation=generation,
+                extra_guard=lambda: self._tracks_user(user_id),
             )
 
         def owns(snapshot):
@@ -531,8 +535,8 @@ class ProactiveEngine:
             if not owns(latest):
                 logger.info(f"[主动消息] {key} 生成期间用户发来新消息, 丢弃本次主动消息")
                 return
-            # 资格型配置变化(enable/exclude)必须在途任务失去写权限: 丢弃本次
-            # 结果且不重排, 等用户下次消息或重启后再由观察钩子恢复。
+            # 全局启停使旧任务失去所有权；名单/内容变化由 epoch 分支
+            # 按目标用户当前资格处理，不影响其他仍被允许用户的后续排期。
             if generation != self._config_generation:
                 logger.info(f"[主动消息] {key} 生成期间插件启用状态变化, 丢弃本次主动消息")
                 return
