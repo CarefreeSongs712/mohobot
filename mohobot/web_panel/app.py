@@ -38,6 +38,12 @@ from mohobot.interceptors.plugin_system import (
 from mohobot.plugin_market.journal import MarketRecoveryError
 from mohobot.plugin_market.service import MarketSourceChanged
 from mohobot.plugins.installer import InstallError
+from mohobot.services.keyword_editor import (
+    KeywordReplyConflictError,
+    KeywordReplyEditorError,
+    build_keyword_reply_editor,
+    validate_keyword_reply_request,
+)
 
 
 async def _settle_data_task(task: asyncio.Task, *, cancel_on_request: bool = False):
@@ -114,6 +120,8 @@ class ConfigUpdateRequest(BaseModel):
 
 class BotConfigUpdateRequest(BaseModel):
     data: dict[str, Any]
+    keyword_reply_entries: Any = None
+    keyword_reply_baseline: Any = None
 
 
 class PersonaWriteRequest(BaseModel):
@@ -752,28 +760,92 @@ class WebPanel:
         @app.get("/api/bots/{bot_id}/config")
         async def get_bot_config(bot_id: str, request: Request):
             await _require_auth(request)
+            from mohobot.file_store import _get_lock
             from mohobot.models.config import BotConfig
             bot_id = self._safe_id(bot_id, "bot_id")
             config_path = self._data_dir / "bots" / bot_id / "config.json"
-            cfg = BotConfig.load(config_path)
-            result = cfg.to_dict()
+            async with _get_lock(str(config_path.absolute())):
+                if not config_path.is_file():
+                    raise HTTPException(status_code=404, detail="Bot 不存在")
+                cfg = BotConfig.load(config_path)
+                if cfg.bot_id != bot_id:
+                    raise HTTPException(status_code=400, detail="Bot 配置身份不一致")
+                result = cfg.to_dict()
+                result["keyword_reply_editor"] = build_keyword_reply_editor(
+                    bot_id,
+                    cfg.keyword_replies,
+                    supported=self._persona_service is not None,
+                )
             return result
 
         @app.put("/api/bots/{bot_id}/config")
         async def update_bot_config(bot_id: str, request: Request, body: BotConfigUpdateRequest):
             await _require_auth(request)
             from mohobot.models.config import BotConfig
+            from mohobot.persona_service import BotConfigNotFoundError
             bot_id = self._safe_id(bot_id, "bot_id")
+            sent_fields = body.model_fields_set
+            keyword_editor_requested = bool(
+                sent_fields & {"keyword_reply_entries", "keyword_reply_baseline"}
+            )
+            if keyword_editor_requested:
+                try:
+                    for field in ("keyword_reply_entries", "keyword_reply_baseline"):
+                        if field not in sent_fields:
+                            raise KeywordReplyEditorError("关键词列表和基线必须同时提交", field)
+                    if "keyword_replies" in body.data:
+                        raise KeywordReplyEditorError(
+                            "请勿同时提交旧版关键词配置", "keyword_reply_entries"
+                        )
+                    validate_keyword_reply_request(
+                        body.keyword_reply_entries,
+                        body.keyword_reply_baseline,
+                    )
+                except KeywordReplyEditorError as exc:
+                    raise HTTPException(status_code=400, detail=exc.detail) from exc
+                if self._persona_service is None:
+                    raise HTTPException(status_code=503, detail={
+                        "message": "共享 Bot 配置服务不可用，无法安全保存关键词",
+                        "field": "keyword_reply_entries",
+                    })
+
             if self._persona_service is not None:
                 try:
-                    await self._persona_service.update_bot_config(bot_id, body.data)
+                    if keyword_editor_requested:
+                        cfg = await self._persona_service.update_bot_config(
+                            bot_id,
+                            body.data,
+                            keyword_reply_entries=body.keyword_reply_entries,
+                            keyword_reply_baseline=body.keyword_reply_baseline,
+                        )
+                    else:
+                        # Keep the legacy two-argument delegation contract.
+                        await self._persona_service.update_bot_config(bot_id, body.data)
+                except KeywordReplyConflictError as exc:
+                    raise HTTPException(status_code=409, detail=exc.detail) from exc
+                except KeywordReplyEditorError as exc:
+                    raise HTTPException(status_code=400, detail=exc.detail) from exc
+                except BotConfigNotFoundError as exc:
+                    raise HTTPException(status_code=404, detail=str(exc)) from exc
                 except ValueError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc))
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
                 logger.info(f"Web panel: bot {bot_id} config updated")
+                if keyword_editor_requested:
+                    return {
+                        "status": "ok",
+                        "keyword_reply_editor": build_keyword_reply_editor(
+                            bot_id, cfg.keyword_replies
+                        ),
+                    }
                 return {"status": "ok"}
             # 兼容未注入服务的旧调用；正式入口始终经共享服务写配置。
             config_path = self._data_dir / "bots" / bot_id / "config.json"
             cfg = BotConfig.load(config_path)
+            if isinstance(cfg, BotConfig):
+                if not cfg.bot_id:
+                    raise HTTPException(status_code=404, detail="Bot 不存在")
+                if cfg.bot_id != bot_id:
+                    raise HTTPException(status_code=400, detail="Bot 配置身份不一致")
             data = body.data
             for k, v in data.items():
                 if hasattr(cfg, k):

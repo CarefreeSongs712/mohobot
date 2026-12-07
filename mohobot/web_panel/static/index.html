@@ -211,6 +211,31 @@ tbody tr:hover { background: rgba(255,255,255,.02); }
 .toast.err { border-color: var(--red); }
 .loading { color: var(--text-dim); padding: 30px; text-align: center; }
 .bot-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; background: var(--bg-input); border: 1px solid var(--border); border-radius: 20px; font-size: 12px; }
+.bot-config-actions { position: sticky; bottom: 0; background: var(--bg-card); border-top: 1px solid var(--border); padding: 12px 0; z-index: 4; }
+.bot-config-actions [role="status"] { margin-top: 8px; overflow-wrap: anywhere; }
+.keyword-editor { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--border); }
+.keyword-editor h3 { margin-bottom: 8px; }
+.keyword-table { width: 100%; table-layout: fixed; }
+.keyword-table th:first-child { width: 27%; }
+.keyword-table th:last-child { width: 105px; }
+.keyword-table td { vertical-align: top; padding: 8px 5px; }
+.keyword-table input, .keyword-table textarea { box-sizing: border-box; width: 100%; min-width: 0; padding: 8px; background: var(--bg-input); color: var(--text); border: 1px solid var(--border); border-radius: 6px; font: inherit; }
+.keyword-table input:focus, .keyword-table textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+#page-config .card { min-width: 0; }
+@media (max-width: 1100px) { #page-config > .grid.cols-2 { grid-template-columns: minmax(0, 1fr); } }
+.keyword-table textarea { min-height: 92px; resize: vertical; }
+.keyword-label { display: block; margin-bottom: 5px; font-size: 12px; color: var(--text-dim); }
+.keyword-row-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.keyword-error { display: block; color: var(--danger, #f87171); overflow-wrap: anywhere; }
+.keyword-tools { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.keyword-editor pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
+@media (max-width: 650px) {
+  .keyword-table, .keyword-table tbody, .keyword-table tr, .keyword-table td { display: block; width: 100%; }
+  .keyword-table thead { display: none; }
+  .keyword-table tr { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 12px; padding: 8px; }
+  .keyword-table td { box-sizing: border-box; }
+  .keyword-row-actions { flex-wrap: nowrap; }
+}
 </style>
 </head>
 <body>
@@ -375,7 +400,10 @@ tbody tr:hover { background: rgba(255,255,255,.02); }
           <button class="btn" onclick="bindBotPrompt()">🔗 绑定 QQ</button>
         </div>
         <div id="config-bot-form"></div>
-        <button class="btn" id="config-bot-save" onclick="saveBotConfig()" disabled>保存 Bot 配置</button>
+        <div class="bot-config-actions">
+          <button class="btn" id="config-bot-save" onclick="saveBotConfig()" disabled>保存 Bot 配置</button>
+          <div id="config-bot-status" class="hint" role="status" aria-live="polite"></div>
+        </div>
         <div id="unbound-list" style="margin-top:12px"></div>
       </div>
     </div>
@@ -812,7 +840,12 @@ async function api(path, options = {}) {
 async function apiJSON(path, options = {}) {
   const res = await api(path, options);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+  if (!res.ok) {
+    const detail = data.detail;
+    const message = typeof detail === 'string' ? detail :
+      (detail && typeof detail.message === 'string' ? detail.message : 'HTTP ' + res.status);
+    throw Object.assign(new Error(message), { status: res.status, detail });
+  }
   return data;
 }
 
@@ -855,6 +888,9 @@ async function login() {
 }
 
 function logout() {
+  botConfigDrafts.clear();
+  keywordEditorState = null;
+  ++botConfigGeneration;
   const oldToken = token;
   token = '';
   localStorage.removeItem('mohobot_token');
@@ -868,6 +904,7 @@ let pageRequestGeneration = 0;
 document.querySelectorAll('.nav-item').forEach(item => {
   item.addEventListener('click', () => {
     const previousPage = document.querySelector('.nav-item.active')?.dataset.page;
+    captureBotConfigDraft();
     ++pageRequestGeneration;
     ++personaChoicesGeneration;
     ++personasPageGeneration;
@@ -1613,17 +1650,289 @@ function _botProviderOptions(selected) {
   return html;
 }
 
+// Ordered keyword rows remain arrays: numeric keywords must not pass through an object.
+const botConfigDrafts = new Map();
+let keywordEditorState = null;
+const copyBotValue = value => JSON.parse(JSON.stringify(value));
+const sameBotValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const copyKeywordRows = rows => rows.map(row => ({keyword: row.keyword, reply: row.reply}));
+function keywordViewSupported(view) {
+  return Boolean(view && view.version === 1 && view.editable === true && typeof view.baseline === 'string' &&
+    Array.isArray(view.entries) && view.entries.every(row => row && typeof row.keyword === 'string' && typeof row.reply === 'string'));
+}
+function readBotConfigFields() {
+  const value = id => document.getElementById('cfg-' + id)?.value || '';
+  return {
+    nickname: value('nickname'), persona_id: value('persona_id'),
+    touch_replies: value('touch_replies').split('\n').map(s => s.trim()).filter(Boolean),
+    chat_model_override: value('chat_model_override'), vision_model_override: value('vision_model_override'),
+    chat_provider_override: value('chat_provider_override'), vision_provider_override: value('vision_provider_override'),
+    command_prefix: value('command_prefix'), enabled: document.getElementById('cfg-enabled')?.checked ?? false,
+    tts_enabled: document.getElementById('cfg-tts_enabled')?.checked ?? false,
+    tts_voice_id: value('tts_voice_id').trim(),
+  };
+}
+function botDraftChanged(state) {
+  return state && ((!sameBotValue(state.fields, state.initialFields)) ||
+    !sameBotValue(state.entries, state.originalEntries));
+}
+function botDraftIsCurrent(state) {
+  return state && keywordEditorState === state &&
+    document.getElementById('config-bot-form')?.dataset.botId === state.botId &&
+    document.getElementById('config-bot-select')?.value === state.botId;
+}
+function captureBotConfigDraft() {
+  const state = keywordEditorState;
+  if (!state || document.getElementById('config-bot-form')?.dataset.botId !== state.botId) return;
+  state.fields = readBotConfigFields();
+  // Loading/retrying persona choices must not turn the initial ID into an edit.
+  if (document.getElementById('cfg-persona_id')?.dataset.ready !== 'true')
+    state.fields.persona_id = state.fields.persona_id || state.initialFields.persona_id;
+  updateBotDraftNotice(state);
+}
+function updateBotDraftNotice(state) {
+  if (!botDraftIsCurrent(state)) return;
+  const status = document.getElementById('config-bot-status');
+  const count = document.getElementById('keyword-change-count');
+  if (status) {
+    status.textContent = state.message || (botDraftChanged(state) ? '有未保存改动；切换 Bot 时草稿会在本页保留。' : '无未保存改动。');
+    status.classList.toggle('keyword-error', Boolean(state.error));
+  }
+  if (count) count.textContent = state.entries.length + ' 条规则' +
+    (!sameBotValue(state.entries, state.originalEntries) ? ' · 关键词有未保存改动' : ' · 关键词未改动');
+}
+function botDraftMessage(state, message, error = false) {
+  state.message = message;
+  state.error = error;
+  updateBotDraftNotice(state);
+}
+function keywordRowProblem(rows, originals) {
+  const previous = new Set(originals.map(row => row.keyword));
+  const folded = new Map();
+  rows.forEach(row => folded.set(row.keyword.toLowerCase(), (folded.get(row.keyword.toLowerCase()) || 0) + 1));
+  const exact = new Set();
+  for (let i = 0; i < rows.length; ++i) {
+    const key = rows[i].keyword;
+    if (exact.has(key)) return {row: i + 1, message: '关键词重复，请修改或删除这一行。'};
+    exact.add(key);
+    if (!previous.has(key)) {
+      if (!key.trim()) return {row: i + 1, message: '新建或改名的关键词不能为空白。'};
+      if (folded.get(key.toLowerCase()) > 1) return {row: i + 1, message: '关键词转小写后与其他规则重复。'};
+    }
+  }
+  return null;
+}
+function renderKeywordEditor(state) {
+  const root = document.getElementById('keyword-replies-editor');
+  if (!root || !botDraftIsCurrent(state)) return;
+  let html = '<h3>关键词回复</h3><p class="hint">从上到下优先匹配；关键词按小写包含匹配。此处只编辑配置，运行时接线尚未启用。</p>';
+  if (!state.editable) {
+    html += '<p role="status">' + esc(state.compatibility) + '</p><pre>' + esc(JSON.stringify(state.config.keyword_replies ?? {}, null, 2)) + '</pre>';
+  } else {
+    const legacyProblem = state.entries.some((row, i, all) => !row.keyword.trim() ||
+      all.some((other, j) => j !== i && other.keyword.toLowerCase() === row.keyword.toLowerCase()));
+    if (legacyProblem) html += '<p class="hint">存在历史空关键词或大小写重复：原词可保留或删除，不会自动修复；新建和改名须通过校验。</p>';
+    if (state.entries.some(row => /\r/.test(row.keyword + row.reply)))
+      html += '<p class="hint">历史 CR/CRLF 换行在未编辑时原样保留；编辑某个文本框后，该字段的换行按浏览器的 LF 保存。</p>';
+    html += '<div id="keyword-change-count" class="hint" aria-live="polite"></div>' +
+      '<table class="keyword-table"><thead><tr><th scope="col">关键词</th><th scope="col">回复内容</th><th scope="col">顺序与删除</th></tr></thead><tbody>' +
+      state.entries.map((row, i) => `<tr>
+        <td><label class="keyword-label" for="keyword-key-${i}">第 ${i + 1} 条关键词</label>${/[\r\n]/.test(row.keyword)
+          ? `<textarea id="keyword-key-${i}" rows="2" oninput="updateKeywordEntry(${i}, 'keyword', this.value)" aria-describedby="keyword-error-${i}"></textarea>`
+          : `<input id="keyword-key-${i}" type="text" oninput="updateKeywordEntry(${i}, 'keyword', this.value)" aria-describedby="keyword-error-${i}">`}<span class="keyword-error" id="keyword-error-${i}" role="alert"></span></td>
+        <td><label class="keyword-label" for="keyword-reply-${i}">第 ${i + 1} 条回复</label><textarea id="keyword-reply-${i}" rows="3" oninput="updateKeywordEntry(${i}, 'reply', this.value)"></textarea></td>
+        <td><div class="keyword-row-actions"><button type="button" class="btn btn-sm secondary" onclick="moveKeywordEntry(${i}, -1)" aria-label="上移第 ${i + 1} 条规则" ${i === 0 ? 'disabled' : ''}>上移</button><button type="button" class="btn btn-sm secondary" onclick="moveKeywordEntry(${i}, 1)" aria-label="下移第 ${i + 1} 条规则" ${i === state.entries.length - 1 ? 'disabled' : ''}>下移</button><button type="button" class="btn btn-sm danger" onclick="deleteKeywordEntry(${i})" aria-label="删除第 ${i + 1} 条规则">删除</button></div></td>
+      </tr>`).join('') + '</tbody></table>' +
+      '<div class="keyword-tools"><button id="keyword-add-rule" type="button" class="btn btn-sm" onclick="addKeywordEntry()">添加规则</button><button type="button" class="btn btn-sm secondary" onclick="clearKeywordEntries()">清空全部</button></div>';
+    if (!state.entries.length) html += '<p class="hint">没有关键词规则；保存将保留空字典。</p>';
+  }
+  html += '<div class="keyword-tools"><button type="button" class="btn btn-sm secondary" onclick="compareLatestKeywords()">读取最新配置并对照</button><button type="button" class="btn btn-sm secondary" onclick="discardBotConfigDraft()">丢弃草稿并重新加载</button></div>';
+  if (state.latest) {
+    html += '<details open><summary>服务器最新关键词（只读，尚未覆盖草稿）</summary><pre>' +
+      esc(JSON.stringify(state.latest.keyword_reply_editor?.entries ?? state.latest.keyword_replies, null, 2)) + '</pre></details>';
+    if (keywordViewSupported(state.latest.keyword_reply_editor)) html +=
+      '<button type="button" class="btn btn-sm secondary" onclick="acceptLatestKeywordBaseline()">确认已对照，保留草稿并使用最新基线</button>';
+  }
+  root.innerHTML = html;
+  if (state.editable) state.entries.forEach((row, i) => {
+    // HTML parsing strips a textarea's initial LF. Assign literal values after
+    // rendering; unchanged legacy CR/CRLF remain in the draft, not read from DOM.
+    document.getElementById('keyword-key-' + i).value = row.keyword;
+    document.getElementById('keyword-reply-' + i).value = row.reply;
+  });
+  updateBotDraftNotice(state);
+}
+function updateKeywordEntry(index, field, value) {
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || !state.editable || !state.entries[index] || !['keyword', 'reply'].includes(field)) return;
+  state.entries[index][field] = value;
+  const error = document.getElementById('keyword-error-' + index);
+  if (error) error.textContent = '';
+  document.getElementById('keyword-key-' + index)?.removeAttribute?.('aria-invalid');
+  state.message = '';
+  state.error = false;
+  captureBotConfigDraft();
+}
+function addKeywordEntry() {
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || !state.editable) return;
+  captureBotConfigDraft();
+  state.entries.push({keyword: '', reply: ''});
+  state.message = '';
+  renderKeywordEditor(state);
+  document.getElementById('keyword-key-' + (state.entries.length - 1))?.focus?.();
+}
+function deleteKeywordEntry(index) {
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || !state.editable || !state.entries[index]) return;
+  captureBotConfigDraft();
+  state.entries.splice(index, 1);
+  state.message = '';
+  renderKeywordEditor(state);
+  document.getElementById('keyword-key-' + Math.min(index, state.entries.length - 1))?.focus?.();
+}
+function moveKeywordEntry(index, direction) {
+  const state = keywordEditorState;
+  const target = index + direction;
+  if (!botDraftIsCurrent(state) || !state.editable || !state.entries[index] || !state.entries[target] || ![-1, 1].includes(direction)) return;
+  captureBotConfigDraft();
+  [state.entries[index], state.entries[target]] = [state.entries[target], state.entries[index]];
+  state.message = '';
+  renderKeywordEditor(state);
+  document.getElementById('keyword-key-' + target)?.focus?.();
+}
+function clearKeywordEntries() {
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || !state.editable || !state.entries.length || !confirm('清空全部关键词规则？保存后才会写入空字典。')) return;
+  captureBotConfigDraft();
+  state.entries = [];
+  state.message = '';
+  renderKeywordEditor(state);
+}
+function keywordFieldError(state, detail) {
+  if (!botDraftIsCurrent(state)) return;
+  const index = Number(detail?.row) - 1;
+  if (Number.isInteger(index) && index >= 0) {
+    const error = document.getElementById('keyword-error-' + index);
+    if (error) error.textContent = detail.message || '这一行有错误。';
+    const input = document.getElementById('keyword-key-' + index);
+    input?.setAttribute?.('aria-invalid', 'true');
+    input?.focus?.();
+  }
+}
+async function compareLatestKeywords() {
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || state.saving) return;
+  captureBotConfigDraft();
+  const generation = botConfigGeneration;
+  const page = pageRequestGeneration;
+  try {
+    const latest = await apiJSON(`/api/bots/${state.botId}/config`, {signal: AbortSignal.timeout(10000)});
+    if (!botDraftIsCurrent(state) || generation !== botConfigGeneration || page !== pageRequestGeneration) return;
+    if (latest.bot_id !== state.botId) throw new Error('服务器返回的 Bot 身份不一致');
+    state.latest = latest;
+    botDraftMessage(state, '已读取最新配置供对照，当前草稿与基线未改变。');
+    renderKeywordEditor(state);
+  } catch (error) {
+    if (botDraftIsCurrent(state) && generation === botConfigGeneration && page === pageRequestGeneration)
+      botDraftMessage(state, '读取最新配置失败，草稿已保留：' + error.message, true);
+  }
+}
+function acceptLatestKeywordBaseline() {
+  const state = keywordEditorState;
+  const view = state?.latest?.keyword_reply_editor;
+  if (!botDraftIsCurrent(state) || state.saving || !keywordViewSupported(view) ||
+      !confirm('确认已经对照并合并服务器最新规则？保留当前草稿，下次保存将替换所显示的最新关键词。')) return;
+  state.baseline = view.baseline;
+  state.originalEntries = copyKeywordRows(view.entries);
+  state.pending = null;
+  state.latest = null;
+  botDraftMessage(state, '已保留草稿并采用刚才对照的基线；尚未写盘。');
+  renderKeywordEditor(state);
+}
+function discardBotConfigDraft() {
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || state.saving) return;
+  captureBotConfigDraft();
+  if ((botDraftChanged(state) || state.pending) && !confirm('丢弃此 Bot 的未保存草稿并重新读取？')) return;
+  botConfigDrafts.delete(state.botId);
+  keywordEditorState = null;
+  loadBotConfig();
+}
+function confirmBotSave(state, snapshot, view) {
+  Object.assign(state.initialFields, copyBotValue(snapshot.data));
+  if (snapshot.entries !== null) {
+    state.originalEntries = copyKeywordRows(snapshot.entries);
+    state.baseline = view.baseline;
+  }
+  state.pending = null;
+  state.latest = null;
+  botDraftMessage(state, botDraftChanged(state) ? '本次提交已保存；仍有后续编辑尚未保存。' : 'Bot 配置已保存。关键词运行时启用仍属于独立阶段。');
+}
+async function verifyUnknownBotSave(state) {
+  const snapshot = state.pending;
+  if (!snapshot) return;
+  try {
+    const latest = await apiJSON(`/api/bots/${state.botId}/config`, {signal: AbortSignal.timeout(10000)});
+    if (botConfigDrafts.get(state.botId) !== state || state.pending !== snapshot) return;
+    if (latest.bot_id !== state.botId) throw new Error('服务器返回的 Bot 身份不一致');
+    const ordinaryMatch = Object.entries(snapshot.data).every(([key, value]) => sameBotValue(latest[key], value));
+    const keywordMatch = snapshot.entries === null || (keywordViewSupported(latest.keyword_reply_editor) &&
+      sameBotValue(copyKeywordRows(latest.keyword_reply_editor.entries), snapshot.entries));
+    if (ordinaryMatch && keywordMatch) {
+      confirmBotSave(state, snapshot, latest.keyword_reply_editor);
+      botDraftMessage(state, '请求结果已通过回读确认；' + (botDraftChanged(state) ? '后续编辑仍未保存。' : '本次配置已保存。'));
+    } else {
+      state.latest = latest;
+      botDraftMessage(state, '请求结果未知，回读与提交不一致。草稿已保留，请对照后明确采用最新基线或重新加载；不会自动重写。', true);
+    }
+  } catch (error) {
+    if (botConfigDrafts.get(state.botId) === state && state.pending === snapshot)
+      botDraftMessage(state, '请求结果未知，回读失败；草稿已保留。再次保存只会先回读核对：' + error.message, true);
+  }
+  if (botDraftIsCurrent(state)) renderKeywordEditor(state);
+}
+if (typeof window !== 'undefined') window.addEventListener('beforeunload', event => {
+  captureBotConfigDraft();
+  if ([...botConfigDrafts.values()].some(state => botDraftChanged(state) || state.pending || state.saving)) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+});
+
 async function loadBotConfig() {
+  captureBotConfigDraft();
   const botId = document.getElementById('config-bot-select').value;
+  keywordEditorState = null;
+  const form = document.getElementById('config-bot-form');
+  form.dataset.botId = '';
+  form.innerHTML = botId ? '<p role="status">正在加载 Bot 配置…</p>' : '';
+  const status = document.getElementById('config-bot-status');
+  if (status) status.textContent = botId ? '正在加载，暂不可保存。' : '';
   const generation = ++botConfigGeneration;
   const pageGeneration = pageRequestGeneration;
   ++personaChoicesGeneration;
   document.getElementById('config-bot-save').disabled = true;
   if (!botId) return;
   try {
-    const b = await apiJSON(`/api/bots/${botId}/config`);
+    let b = await apiJSON(`/api/bots/${botId}/config`, {signal: AbortSignal.timeout(10000)});
     if (generation !== botConfigGeneration || pageGeneration !== pageRequestGeneration ||
         botId !== document.getElementById('config-bot-select').value) return;
+    if (!b || b.bot_id !== botId) throw new Error('服务器返回的 Bot 身份不一致');
+    let state = botConfigDrafts.get(botId);
+    if (state && (botDraftChanged(state) || state.pending || state.saving)) {
+      b = state.config;
+    } else {
+      const view = b.keyword_reply_editor;
+      const editable = keywordViewSupported(view);
+      const entries = editable ? copyKeywordRows(view.entries) : [];
+      state = {botId, config: copyBotValue(b), initialFields: null, fields: null,
+        entries, originalEntries: copyKeywordRows(entries), baseline: view?.baseline,
+        editable, compatibility: view?.message || '此服务不支持安全的有序关键词编辑，当前只读；其他 Bot 配置仍可保存。',
+        saving: false, pending: null, latest: null, message: '', error: false};
+      botConfigDrafts.set(botId, state);
+    }
+    keywordEditorState = state;
     botConfigCache = b;
     document.getElementById('config-bot-form').innerHTML =
       `<div class="form-row"><label>Bot ID(内部标识)</label><input type="text" value="${b.bot_id}" readonly style="background:var(--bg2)"></div>` +
@@ -1652,13 +1961,38 @@ async function loadBotConfig() {
         <label class="switch"><input type="checkbox" id="cfg-tts_enabled" ${b.tts_enabled ? 'checked' : ''}><span class="slider"></span></label>
         <div class="hint">开启后该 bot 的 LLM 回复可带朗读标注、并响应 /tts 指令(MiniMax API 等在 TTS 板块配置); 修改后需重启生效</div></div>` +
       formField('tts_voice_id', 'TTS 音色 ID（留空用全局）', b.tts_voice_id, { hint: '仅 MiniMax 后端生效的克隆音色; 自建 HTTP 后端音色由服务端固定, 此字段忽略' }) +
-      textareaField('keyword_replies_json', '关键词回复（JSON）', JSON.stringify(b.keyword_replies || {}, null, 2), '格式: {"关键词": "回复内容"}');
-    document.getElementById('config-bot-form').dataset.botId = botId;
-    document.getElementById('cfg-persona_id').dataset.initialId = b.persona_id || 'persona_001';
-    await refreshPersonaChoices();
+      '<section id="keyword-replies-editor" class="keyword-editor" aria-label="关键词回复编辑器"></section>';
+    form.dataset.botId = botId;
+    if (!state.initialFields) {
+      state.initialFields = readBotConfigFields();
+      state.initialFields.persona_id = b.persona_id || 'persona_001';
+      state.fields = copyBotValue(state.initialFields);
+    } else {
+      for (const [key, value] of Object.entries(state.fields)) {
+        const control = document.getElementById('cfg-' + key);
+        if (!control || key === 'persona_id') continue;
+        if (typeof value === 'boolean') control.checked = value;
+        else control.value = Array.isArray(value) ? value.join('\n') : value;
+      }
+    }
+    document.getElementById('cfg-persona_id').dataset.initialId = state.fields.persona_id;
+    form.oninput = form.onchange = () => {
+      if (!botDraftIsCurrent(state)) return;
+      state.message = '';
+      state.error = false;
+      captureBotConfigDraft();
+    };
+    renderKeywordEditor(state);
+    await refreshPersonaChoices(state.fields.persona_id);
+    if (generation === botConfigGeneration && pageGeneration === pageRequestGeneration) updateBotDraftNotice(state);
   } catch (e) {
-    if (generation === botConfigGeneration && pageGeneration === pageRequestGeneration)
+    if (generation === botConfigGeneration && pageGeneration === pageRequestGeneration) {
+      keywordEditorState = null;
+      form.dataset.botId = '';
+      form.innerHTML = '<p role="alert">加载失败。草稿仍保留；请重新选择此 Bot 重试。</p>';
+      if (status) status.textContent = '加载 Bot 配置失败，暂不可保存：' + e.message;
       showToast('加载 Bot 配置失败: ' + e.message, false);
+    }
   }
 }
 
@@ -1732,27 +2066,70 @@ async function saveBotConfig() {
     showToast('人设选项尚未成功加载或选择无效，请刷新 / 重试后再保存', false);
     return;
   }
-  const data = {
-    nickname: document.getElementById('cfg-nickname').value,
-    persona_id: document.getElementById('cfg-persona_id').value,
-    touch_replies: (document.getElementById('cfg-touch_replies')?.value || '')
-      .split('\n').map(s => s.trim()).filter(Boolean),
-    chat_model_override: document.getElementById('cfg-chat_model_override').value,
-    vision_model_override: document.getElementById('cfg-vision_model_override').value,
-    chat_provider_override: document.getElementById('cfg-chat_provider_override')?.value || '',
-    vision_provider_override: document.getElementById('cfg-vision_provider_override')?.value || '',
-    command_prefix: document.getElementById('cfg-command_prefix').value,
-    enabled: document.getElementById('cfg-enabled').checked,
-    tts_enabled: document.getElementById('cfg-tts_enabled')?.checked ?? false,
-    tts_voice_id: document.getElementById('cfg-tts_voice_id')?.value?.trim() || '',
-  };
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || state.saving) return;
+  captureBotConfigDraft();
+  const data = {};
+  for (const [key, value] of Object.entries(state.fields)) {
+    if (!sameBotValue(value, state.initialFields[key])) data[key] = copyBotValue(value);
+  }
+  const keywordsChanged = state.editable && !sameBotValue(state.entries, state.originalEntries);
+  if (!state.pending && !keywordsChanged && !Object.keys(data).length) {
+    botDraftMessage(state, '无改动，未发送保存请求。');
+    return;
+  }
+  if (!state.pending && keywordsChanged) {
+    const problem = keywordRowProblem(state.entries, state.originalEntries);
+    if (problem) {
+      botDraftMessage(state, '第 ' + problem.row + ' 条：' + problem.message, true);
+      keywordFieldError(state, problem);
+      return;
+    }
+  }
+  const snapshot = {data, entries: keywordsChanged ? copyKeywordRows(state.entries) : null};
+  const body = {data};
+  if (keywordsChanged) {
+    body.keyword_reply_entries = snapshot.entries;
+    body.keyword_reply_baseline = state.baseline;
+  }
+  state.saving = true;
+  document.getElementById('config-bot-save').disabled = true;
+  const page = pageRequestGeneration;
+  const generation = botConfigGeneration;
   try {
-    data.keyword_replies = JSON.parse(document.getElementById('cfg-keyword_replies_json').value || '{}');
-  } catch (e) { showToast('关键词回复 JSON 格式错误', false); return; }
-  try {
-    await apiJSON(`/api/bots/${botId}/config`, { method: 'PUT', body: { data } });
-    showToast('Bot 配置已保存');
-  } catch (e) { showToast('保存失败: ' + e.message, false); }
+    if (state.pending) {
+      await verifyUnknownBotSave(state);
+      return;
+    }
+    botDraftMessage(state, '正在保存；期间的新编辑仍会保留。');
+    const result = await apiJSON(`/api/bots/${botId}/config`, {
+      method: 'PUT', body, signal: AbortSignal.timeout(15000),
+    });
+    if (botConfigDrafts.get(botId) !== state) return;
+    if (result.status !== 'ok' || (keywordsChanged && !keywordViewSupported(result.keyword_reply_editor)))
+      throw new Error('服务器未返回完整的保存确认');
+    if (botDraftIsCurrent(state)) captureBotConfigDraft();
+    confirmBotSave(state, snapshot, result.keyword_reply_editor);
+  } catch (error) {
+    if (botConfigDrafts.get(botId) !== state) return;
+    if (error.status >= 400 && error.status < 500) {
+      botDraftMessage(state, (error.status === 409 ? '关键词已被其他请求修改；请读取最新配置并对照。' : '保存失败：' + error.message) + ' 草稿已保留。', true);
+      if (botDraftIsCurrent(state) && generation === botConfigGeneration && page === pageRequestGeneration)
+        keywordFieldError(state, error.detail);
+    } else {
+      state.pending = snapshot;
+      botDraftMessage(state, '请求结果未知，正在回读核对；不会自动重复写入。', true);
+      await verifyUnknownBotSave(state);
+    }
+  } finally {
+    state.saving = false;
+    // A Bot may become current again after a switch while this request waits.
+    // Its controls must reflect the completed state, even with a new generation.
+    if (botDraftIsCurrent(state)) {
+      updateBotPersonaPreview();
+      updateBotDraftNotice(state);
+    }
+  }
 }
 
 // ═══════════════ Persona A/B ═══════════════
@@ -1882,7 +2259,8 @@ function updateBotPersonaPreview() {
   const p = personaCache.find(item => item.id === selected.value);
   preview.value = p ? p.content : '所选人设不存在，请选择有效人设';
   document.getElementById('config-bot-save').disabled = selected.dataset.ready !== 'true' || !p ||
-    document.getElementById('config-bot-form').dataset.botId !== document.getElementById('config-bot-select').value;
+    document.getElementById('config-bot-form').dataset.botId !== document.getElementById('config-bot-select').value ||
+    (typeof keywordEditorState !== 'undefined' && Boolean(keywordEditorState?.saving));
 }
 
 function updateBotChoices(items, initialId) {
