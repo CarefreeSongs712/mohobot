@@ -765,9 +765,19 @@ class WebPanel:
             bot_id = self._safe_id(bot_id, "bot_id")
             config_path = self._data_dir / "bots" / bot_id / "config.json"
             async with _get_lock(str(config_path.absolute())):
-                if not config_path.is_file():
-                    raise HTTPException(status_code=404, detail="Bot 不存在")
-                cfg = BotConfig.load(config_path)
+                try:
+                    if not config_path.is_file():
+                        raise HTTPException(status_code=404, detail="Bot 不存在")
+                    cfg = BotConfig.load(config_path)
+                except (OSError, ValueError, TypeError) as exc:
+                    logger.warning(
+                        "Web panel: bot {} config load failed ({})",
+                        bot_id, type(exc).__name__,
+                    )
+                    raise HTTPException(status_code=503, detail={
+                        "message": "Bot 配置加载失败，请检查配置文件后重试",
+                        "field": "config",
+                    }) from exc
                 if cfg.bot_id != bot_id:
                     raise HTTPException(status_code=400, detail="Bot 配置身份不一致")
                 result = cfg.to_dict()

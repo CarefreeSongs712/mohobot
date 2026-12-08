@@ -327,17 +327,21 @@ async function reset(entries = [{keyword: '10', reply: '  第一行,\n第二行[
   await context.saveBotConfig();
   assert.deepEqual(puts().pop().body, {data: {nickname: 'legacy server nickname'}});
 
-  // Failed reload cannot turn a draft into a writable empty configuration.
+  // A structured configuration 503 cannot turn a draft into a writable empty form.
   await reset();
   context.updateKeywordEntry(0, 'reply', 'preserved through failure');
-  beforeGet = () => { throw new Error('offline'); };
+  beforeGet = () => response({detail: {message: 'Bot 配置加载失败，请检查配置文件后重试', field: 'config'}}, 503);
   await context.loadBotConfig();
   assert.equal(document.getElementById('config-bot-save').disabled, true);
-  assert.match(status(), /加载.*失败/);
+  assert.match(status(), /配置加载失败/);
   await context.saveBotConfig();
   assert.equal(puts().length, 0);
   await context.loadBotConfig();
   assert.equal(rows()[0].reply, 'preserved through failure');
+  assert.equal(document.getElementById('config-bot-save').disabled, false);
+  await context.saveBotConfig();
+  assert.equal(puts().length, 1);
+  assert.equal(puts()[0].body.keyword_reply_entries[0].reply, 'preserved through failure');
   console.log('Keyword editor: ordered rows, validation, drafts, conflicts, generations, unknown results, and compatibility passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''

@@ -475,6 +475,79 @@ class KeywordEditorAPITests(unittest.TestCase):
         self.assertEqual(self.client.get(self.url).status_code, 400)
         self.assertEqual(self.client.put(self.url, json=body).status_code, 400)
 
+    def test_get_unreadable_config_returns_safe_503_without_writing_or_publishing(self):
+        instance = BotInstance(self.bot.bot_id, None, self.bot)
+        self.bots._bots[self.bot.bot_id] = instance
+        invalid_configs = (
+            b'{"nickname": "PRIVATE_TEST_VALUE",',
+            b'\xff\xfe invalid utf-8 PRIVATE_TEST_VALUE',
+            b'["PRIVATE_TEST_VALUE"]',
+            b'{"persona": {"private": "PRIVATE_TEST_VALUE"}}',
+            b'{"touch_replies": 123, "nickname": "PRIVATE_TEST_VALUE"}',
+        )
+        for content in invalid_configs:
+            with self.subTest(content=content):
+                self.path.write_bytes(content)
+                response = self.client.get(self.url)
+                self.assertEqual(response.status_code, 503, response.text)
+                detail = response.json()["detail"]
+                self.assertEqual(detail["field"], "config")
+                self.assertIn("配置加载失败", detail["message"])
+                self.assertNotIn("PRIVATE_TEST_VALUE", response.text)
+                self.assertNotIn(str(self.path), response.text)
+                self.assertNotIn("keyword_reply_editor", response.json())
+                self.assertEqual(self.path.read_bytes(), content)
+                self.assertIs(instance.config, self.bot)
+
+    def test_get_io_failure_is_503_and_retry_can_read_original_config(self):
+        old_bytes = self.path.read_bytes()
+        with patch("mohobot.models.config.BotConfig.load", side_effect=PermissionError("PRIVATE_TEST_VALUE")):
+            response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 503, response.text)
+        self.assertEqual(response.json()["detail"]["field"], "config")
+        self.assertNotIn("PRIVATE_TEST_VALUE", response.text)
+        self.assertEqual(self.path.read_bytes(), old_bytes)
+        recovered = self.client.get(self.url)
+        self.assertEqual(recovered.status_code, 200, recovered.text)
+        self.assertTrue(recovered.json()["keyword_reply_editor"]["editable"])
+
+    def test_get_stat_failure_is_safe_503_and_retry_can_read_original_config(self):
+        old_bytes = self.path.read_bytes()
+        real_is_file = Path.is_file
+        for failure in (PermissionError("PRIVATE_TEST_VALUE"), OSError(5, "PRIVATE_TEST_VALUE")):
+            def inaccessible(path):
+                if path == self.path:
+                    raise failure
+                return real_is_file(path)
+
+            with self.subTest(error=type(failure).__name__), patch.object(Path, "is_file", new=inaccessible):
+                response = self.client.get(self.url)
+            self.assertEqual(response.status_code, 503, response.text)
+            self.assertEqual(response.json()["detail"]["field"], "config")
+            self.assertNotIn("PRIVATE_TEST_VALUE", response.text)
+            self.assertNotIn(str(self.path), response.text)
+            self.assertEqual(self.path.read_bytes(), old_bytes)
+        recovered = self.client.get(self.url)
+        self.assertEqual(recovered.status_code, 200, recovered.text)
+        self.assertTrue(recovered.json()["keyword_reply_editor"]["editable"])
+
+    def test_legacy_write_invalidates_new_editor_baseline_without_breaking_compatibility(self):
+        self.seed({"first": "original", "second": "reply"})
+        stale = self.payload(entries=_entries({"first": "stale draft"}), data={"nickname": "must not save"})
+        legacy = {"second": "legacy reply", "first": "legacy edit"}
+        response = self.client.put(self.url, json={"data": {"keyword_replies": legacy}})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"status": "ok"})
+        self.assertEqual(list(self.raw()["keyword_replies"]), list(legacy))
+        latest = self.path.read_bytes()
+        conflict = self.client.put(self.url, json=stale)
+        self.assertEqual(conflict.status_code, 409, conflict.text)
+        self.assertEqual(conflict.json()["detail"]["field"], "keyword_reply_baseline")
+        self.assertEqual(self.path.read_bytes(), latest)
+        fresh = self.client.get(self.url).json()["keyword_reply_editor"]
+        self.assertEqual(fresh["entries"], _entries(legacy))
+        self.assertNotEqual(fresh["baseline"], stale["keyword_reply_baseline"])
+
     def test_null_partial_type_and_row_errors_are_400_with_field(self):
         baseline = self.client.get(self.url).json()["keyword_reply_editor"]["baseline"]
         cases = [
