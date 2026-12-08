@@ -101,8 +101,17 @@ class Plugin:
             return store
         return getattr(type(self), f"_{name}", None)
 
-    def _ensure_engine(self) -> ProactiveEngine:
-        """惰性创建引擎(注入按类属性在调用时解析, 与创建时序解耦)。"""
+    def _ensure_engine(self, *, reopen: bool = False) -> ProactiveEngine:
+        """惰性创建引擎(注入按类属性在调用时解析, 与创建时序解耦)。
+
+        ``reopen`` 仅由 on_startup 在框架完成一次 retirement 后传入: 旧引擎
+        已关闭且存储已排空, 此时新建引擎让"修复旧状态后重试启动"可用。
+        普通 on_tick/消息钩子遇到已关闭引擎只返回旧对象, 不会把它重新打开。
+        """
+        if self.engine is not None and getattr(self.engine, "_closed", False):
+            if not reopen:
+                return self.engine
+            self.engine = None
         if self.engine is None:
             self.engine = ProactiveEngine(
                 state_path=Path(self._data_dir) / "proactive_chat" / "state.json",
@@ -115,7 +124,7 @@ class Plugin:
         return self.engine
 
     async def on_startup(self) -> None:
-        engine = self._ensure_engine()
+        engine = self._ensure_engine(reopen=True)
         await engine.on_startup()
         logger.info(
             f"[主动消息] 插件已启动, tick={self.interval_sec}s, "
@@ -123,7 +132,9 @@ class Plugin:
         )
 
     async def on_shutdown(self) -> None:
-        # 状态全程即时落盘, 无需额外保存; tick 循环由 PluginSystem 统一停止
+        # 即时事务落盘；关闭时排空可能被调用方取消的在途存储工作。
+        if self.engine is not None:
+            await self.engine.close()
         logger.info("[主动消息] 插件已停止")
 
     async def on_message_observed(self, bot_id: str, event, raw: dict) -> tuple[bool, None]:

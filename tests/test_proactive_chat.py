@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 _PLUGIN_DIR = Path(__file__).resolve().parent.parent / "plugins" / "proactive_chat"
 sys.path.insert(0, str(_PLUGIN_DIR))
 
-from mohobot.file_store import json_update
+from proactive_chat_core.state_store import ProactiveStateStore
 from mohobot.utils.time_utils import TZ_UTC8
 
 from proactive_chat_core.engine import (
@@ -138,9 +138,11 @@ _BASE_CONFIG = {
 
 
 async def _read_state(state_path: Path) -> dict:
-    from mohobot.file_store import json_read
-    state = await json_read(state_path)
-    return state if isinstance(state, dict) else {}
+    store = ProactiveStateStore(state_path)
+    try:
+        return {"version": 1, "sessions": await store.read_all()}
+    finally:
+        await store.close()
 
 
 # ── 纯函数 ────────────────────────────────────────────────────
@@ -768,7 +770,7 @@ async def test_plugin_loads_through_plugin_system():
                 e["next_trigger_time"] = time.time() - 400
             return state
 
-        await json_update(tmp_path / "data" / "proactive_chat" / "state.json", _force_due)
+        await inst.engine._mutate_state(_force_due)
         inst.plugin_config = dict(inst.plugin_config, enable=True, quiet_hours="")
         inst.on_config_update()
         await inst.on_tick()
