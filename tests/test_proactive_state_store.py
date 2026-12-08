@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -64,7 +65,7 @@ async def test_bad_legacy_has_no_import_marker_and_can_be_repaired():
             else:
                 raise AssertionError("无效旧状态不得静默当成空状态")
             assert path.read_text(encoding="utf-8") == invalid
-            with sqlite3.connect(store.path) as conn:
+            with closing(sqlite3.connect(store.path)) as conn:
                 assert not conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             path.write_text('{"version":1,"sessions":{"a:u":{"value":1}}}', encoding="utf-8")
             assert (await store.get("a:u"))["value"] == 1
@@ -93,7 +94,7 @@ async def test_import_failure_rolls_back_rows_and_marker_together():
             assert str(exc) == "injected import interruption"
         else:
             raise AssertionError("预期导入失败")
-        with sqlite3.connect(store.path) as conn:
+        with closing(sqlite3.connect(store.path)) as conn:
             assert not conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         assert path.read_bytes() == original
         restored = await store.read_all()
@@ -147,7 +148,7 @@ async def test_due_queries_have_indexes():
         store = ProactiveStateStore(Path(td) / "state.json")
         await store.get("a:u")
         await store.close()
-        with sqlite3.connect(store.path) as conn:
+        with closing(sqlite3.connect(store.path)) as conn:
             for field in ("next_trigger_time", "auto_trigger_at"):
                 plan = conn.execute(
                     f"EXPLAIN QUERY PLAN SELECT bot_id,user_id FROM sessions "
