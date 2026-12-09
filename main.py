@@ -31,6 +31,7 @@ from mohobot.models.config import GlobalConfig
 from mohobot.persona_service import PersonaService
 from mohobot.plugin_market import MarketService
 from mohobot.plugin_market.journal import MarketJournal
+from mohobot.services.keyword_runtime import KeywordReplyRuntime
 from mohobot.services.task_supervisor import TaskSupervisor
 from mohobot.utils.logger import setup_logger
 from mohobot.web_panel.app import WebPanel
@@ -414,7 +415,8 @@ class MohobotApplication:
             persona_ab_service=self._persona_ab_service,
             admins=self._config.admins,
         )
-        keyword_filter = KeywordFilter()
+        keyword_runtime = KeywordReplyRuntime(self._bot_manager)
+        keyword_filter = KeywordFilter(config_provider=keyword_runtime.current_config)
         # 拦截链: 封禁 → 插件 → 内置命令 → 关键词
         # 插件优先消费 / 命令(含别名如 /jrlp), 内置命令(/help /sess 等)兜底,
         # 未知指令节流不变; 关键词回复最后兜底普通消息。
@@ -496,6 +498,7 @@ class MohobotApplication:
                 persona_service=self._persona_service,
                 persona_ab_service=self._persona_ab_service,
                 config_update_callback=self.sync_config,
+                keyword_runtime=keyword_runtime,
             )
             # Start web panel in background
             self._web_panel_task = self._task_supervisor.create_task(

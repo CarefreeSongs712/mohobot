@@ -1114,6 +1114,7 @@ class BotConfig:
     # Interceptor settings
     command_prefix: str = "/"
     keyword_replies: dict[str, str] = field(default_factory=dict)
+    keyword_replies_enabled: bool = False
 
     @classmethod
     def load(cls, path: str | Path) -> "BotConfig":
@@ -1146,6 +1147,7 @@ class BotConfig:
             tts_voice_id=str(raw.get("tts_voice_id", "") or ""),
             command_prefix=raw.get("command_prefix", "/"),
             keyword_replies=raw.get("keyword_replies", {}),
+            keyword_replies_enabled=raw.get("keyword_replies_enabled", False) is True,
         )
 
     def save(self, path: str | Path) -> None:
@@ -1186,4 +1188,5 @@ class BotConfig:
             "tts_voice_id": self.tts_voice_id,
             "command_prefix": self.command_prefix,
             "keyword_replies": self.keyword_replies,
+            "keyword_replies_enabled": self.keyword_replies_enabled,
         }

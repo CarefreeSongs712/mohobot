@@ -1,0 +1,221 @@
+{
+ "recorded_at": "2026-12-10T00:06:00+08:00",
+ "branch": "feat/issue210-keyword-runtime",
+ "base_commit": "92cb7b8e8245d2927193565fc9bd7039a444a31f",
+ "remote_dev_checked": "1bd570316d7d8d7aead84dc0e08359967b71f283",
+ "worktree": ".review-worktrees/issue210-k1-20261209",
+ "scope": "Issue #210 K1：每 Bot 关键词运行时——默认关闭、显式启用、规则/开关联合基线与 service→file 锁内事务、面板开关/状态/草稿、热应用给消息匹配器；不改变 PR #215 的 v1 editor/冲突/草稿/焦点协议，不关闭 #210",
+ "decisions": {
+  "default-off": "字段缺失或非严格 bool true 一律关闭；旧规则原样保留，不迁移",
+  "explicit-activation": "启用/停用必须携带 {version:1, enabled, baseline}；baseline 覆盖 Bot、有序规则基线与严格磁盘开关",
+  "single-transaction": "规则编辑与开关在同一 service→file 锁内验证并原子写；冲突整次不写（409），非法规则 400",
+  "legacy-compat": "旧两参 update_bot_config 与 KeywordFilter(dict) 构造保持；不隐式改写开关；原始 data.keyword_replies_enabled 被拒绝",
+  "no-cache": "匹配器与面板都读同一份已发布 BotConfig，不缓存规则副本；磁盘/在线不一致显示 pending_reload 而不谎称生效",
+  "no-close": "本单元不关闭 #210；不推送、不合并、不改 PR215/214/216 与其他工作树"
+ },
+ "environment": {
+  "os": "Linux (POSIX)",
+  "python": "3.12.3",
+  "pytest": "8.4.2",
+  "ruff": "0.17.0",
+  "node": "v22.24.0",
+  "firefox": "Mozilla Firefox 160.0.1 (X11 Linux x86_64, headless, WebDriver BiDi)",
+  "firefox_binary": "/snap/firefox/9228/usr/lib/firefox/firefox"
+ },
+ "isolation": "项目开发虚拟环境、非业务临时数据、临时 Firefox profile 与回环临时端口假 API；不启动真实 Bot、不访问生产、不运行迁移/同步/清理；测试前清除注入代理变量，Python 加 -B 且 pytest 关闭缓存插件",
+ "sources_sha256": {
+  "main.py": "6bb5c2e6dc22c77ed2c3ab9d308ed925e9ce3440e434c070e0a6a03919055fc5",
+  "mohobot/models/config.py": "c1d8435a4a7d19128fd8645d2c08cc0e582b2917c0bafc04a2cdb2af4c4f726f",
+  "mohobot/interceptors/keyword_filter.py": "80d892e38bd3baaa8660e2564f7fcc6e808bb73f7b46799685e9e82a2c2d260c",
+  "mohobot/persona_service.py": "f49b39127384284b55c05f0f94b0e2c763209a5aaea8822e50b16cbc6f3118e8",
+  "mohobot/web_panel/app.py": "eb4753dc85b04237dcc9e905cf95a1b41932a8c03266dc7b5a6b58ba9813fe30",
+  "mohobot/web_panel/static/index.html": "11ee0910ac66e90c45d965148ca86e0fb65d4b3bc5e08ddd5c38ccac68c3c270",
+  "mohobot/services/keyword_runtime.py": "154d039a45282f68a593ba0e038c283c77bbef3007ca635ee3cb4905b13ba4e8",
+  "tests/_keyword_browser_checks.py": "8ed63b8c1581a569a88b3d637a31f05172f319d8a88b5ab66bb4e8d35aeac4b9",
+  "tests/browser_keyword_editor.py": "f63a5b52e38d9f7a00944f014cece75d4daddba95431e5560249fc7eb6ea98e6",
+  "tests/test_keyword_editor_webui.py": "4b8bb73bab4150cd2dfab9678f10116daf8a29be9ee93040300fd511aa9516c7",
+  "tests/test_keyword_runtime.py": "49287602791c2e1b27d9722d9d6709d8b27d4256683002d4605008c64d481b7b",
+  "tests/test_keyword_runtime_pipeline.py": "ab4a860d92f252e9d19b28fd365cce793e857a02d1a87578116d04ddbfb20ebf"
+ },
+ "checks": [
+  {
+   "name": "keyword-focused-pytest",
+   "command": ".venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_keyword_runtime.py tests/test_keyword_runtime_pipeline.py tests/test_keyword_editor_webui.py",
+   "result": "46 passed, 1 warning in 48.26s",
+   "exitcode": 0
+  },
+  {
+   "name": "root-pytest",
+   "command": ".venv/bin/python -m pytest -q -n 4 --dist loadfile -o faulthandler_timeout=120 tests --ignore=tests/test_concurrency.py",
+   "result": "1707 passed, 7 warnings in 148.65s",
+   "exitcode": 0
+  },
+  {
+   "name": "firefox-browser-acceptance-run-1",
+   "command": ".venv/bin/python -B tests/browser_keyword_editor.py --firefox /snap/firefox/9228/usr/lib/firefox/firefox --output /tmp/mohobot-k1-browser-20261209f",
+   "result": "passed=50 total=50 source_stable=true cleanup all true; report=/tmp/mohobot-k1-browser-20261209f/report.json",
+   "exitcode": 0
+  },
+  {
+   "name": "firefox-browser-acceptance-run-2",
+   "command": ".venv/bin/python -B tests/browser_keyword_editor.py --firefox /snap/firefox/9228/usr/lib/firefox/firefox --output /tmp/mohobot-k1-browser-20261209g",
+   "result": "passed=50 total=50 source_stable=true cleanup all true; report=/tmp/mohobot-k1-browser-20261209g/report.json",
+   "exitcode": 0
+  },
+  {
+   "name": "concurrency",
+   "command": ".venv/bin/python tests/test_concurrency.py",
+   "result": "ALL CONCURRENCY TESTS PASSED",
+   "exitcode": 0
+  },
+  {
+   "name": "ban-pipeline",
+   "command": ".venv/bin/python tests/test_ban_pipeline.py",
+   "result": "Ran 14 tests in 0.813s, OK",
+   "exitcode": 0
+  },
+  {
+   "name": "plugin-hot-reload",
+   "command": ".venv/bin/python tests/test_plugin_reload.py",
+   "result": "ALL PLUGIN HOT-RELOAD TESTS PASSED",
+   "exitcode": 0
+  },
+  {
+   "name": "startup-smoke",
+   "command": ".venv/bin/python tests/smoke_startup.py",
+   "result": "startup OK (offline, temporary data, no sockets); shutdown OK",
+   "exitcode": 0
+  },
+  {
+   "name": "legacy-runner",
+   "command": ".venv/bin/python tests/_run_all.py",
+   "result": "182 passed, 0 failed",
+   "exitcode": 0
+  },
+  {
+   "name": "compileall",
+   "command": ".venv/bin/python -m compileall -q main.py mohobot plugins review scripts tests",
+   "result": "no output",
+   "exitcode": 0
+  },
+  {
+   "name": "ruff-whole-repo",
+   "command": ".venv/bin/python -m ruff check --isolated --select E9,F63,F7 main.py mohobot plugins review scripts tests",
+   "result": "All checks passed!",
+   "exitcode": 0
+  },
+  {
+   "name": "ruff-changed-python",
+   "command": ".venv/bin/python -m ruff check --isolated --select E4,E7,E9,F --ignore E402 main.py mohobot/interceptors/keyword_filter.py mohobot/models/config.py mohobot/persona_service.py mohobot/web_panel/app.py mohobot/services/keyword_runtime.py tests/_keyword_browser_checks.py tests/browser_keyword_editor.py tests/test_keyword_editor_webui.py tests/test_keyword_runtime.py tests/test_keyword_runtime_pipeline.py",
+   "result": "All checks passed!",
+   "exitcode": 0
+  },
+  {
+   "name": "panel-inline-js-node-check",
+   "command": "extract <script> block of mohobot/web_panel/static/index.html then node --check",
+   "result": "1 block, 150953 bytes, OK",
+   "exitcode": 0
+  }
+ ],
+ "firefox": {
+  "scope": "Actual panel HTML and API wrappers; in-memory API; POSIX Firefox only; no live backend",
+  "expected_total": 50,
+  "baseline_probe_count": 17,
+  "probes": [
+   "unchanged-no-put",
+   "keyboard-tab-focus",
+   "real-controls-numeric-order-multiline-add-move-delete-save",
+   "blank-row-error-focus",
+   "duplicate-row-error-focus",
+   "hostile-html-remains-literal",
+   "narrow-editor-fit",
+   "409-retains-draft",
+   "comparison-read-only",
+   "explicit-latest-baseline-adoption",
+   "server-row-error-focus",
+   "quick-bot-switch-late-response-and-draft",
+   "pending-save-keeps-later-edits",
+   "followup-save-only-later-draft",
+   "unknown-response-readback-no-duplicate-put",
+   "unknown-mismatch-repeated-save-readonly",
+   "clear-all-empty-array-save",
+   "native-controls-newline-normalization-explicit",
+   "deferred-put-starts-once",
+   "deferred-put-switch-other-bot-available",
+   "deferred-put-reentry-no-duplicate",
+   "deferred-put-reentry-ack-reenables-save",
+   "deferred-put-reentry-further-edit-and-followup-save",
+   "deferred-put-no-duplicate-after-completion",
+   "deferred-put-other-bot-draft-and-server-isolation",
+   "leading-lf-literal-config-load",
+   "leading-lf-literal-reorder-rerender",
+   "leading-lf-first-content-line-keyboard-edit",
+   "leading-lf-literal-edit-reorder-save-exact-payload",
+   "legacy-cr-crlf-newline-key-load-keeps-raw-model",
+   "legacy-cr-crlf-newline-key-noop-no-put",
+   "legacy-cr-crlf-newline-key-reorder-save-raw-payload",
+   "legacy-cr-crlf-newline-key-unrelated-edit-preserves-raw",
+   "configuration-503-preserves-draft-and-prevents-writes",
+   "configuration-503-explicit-reload-restores-draft-and-save",
+   "actual-api-wrappers-unchanged-no-real-api-http",
+   "runtime-switch-default-off-visible",
+   "runtime-enable-confirmation-saves-activation-only",
+   "runtime-rule-save-refreshes-baseline-for-later-disable",
+   "runtime-disable-keeps-rules",
+   "runtime-activation-conflict-keeps-draft-and-adopts-baseline",
+   "runtime-unsupported-switch-disabled-no-activation-write",
+   "runtime-draft-isolated-per-bot",
+   "runtime-enable-blocked-by-invalid-legacy-rules",
+   "repaint-focus-and-tab-keyword-compare-latest",
+   "repaint-focus-and-tab-keyword-accept-latest",
+   "repaint-focus-and-tab-keyword-clear-all",
+   "late-comparison-preserves-outside-focus",
+   "late-comparison-preserves-editor-selection",
+   "delete-final-row-focuses-add-rule"
+  ],
+  "source_sha256": {
+   "mohobot/web_panel/static/index.html": "11ee0910ac66e90c45d965148ca86e0fb65d4b3bc5e08ddd5c38ccac68c3c270",
+   "tests/browser_keyword_editor.py": "f63a5b52e38d9f7a00944f014cece75d4daddba95431e5560249fc7eb6ea98e6",
+   "tests/_keyword_browser_checks.py": "8ed63b8c1581a569a88b3d637a31f05172f319d8a88b5ab66bb4e8d35aeac4b9"
+  },
+  "source_stable_runs": [
+   {
+    "report": "/tmp/mohobot-k1-browser-20261209f/report.json",
+    "passed": 50,
+    "total": 50,
+    "cleanup": {
+     "http_closed": true,
+     "http_thread_stopped": true,
+     "bidi_closed": true,
+     "firefox_reaped": true,
+     "firefox_group_reaped": true
+    }
+   },
+   {
+    "report": "/tmp/mohobot-k1-browser-20261209g/report.json",
+    "passed": 50,
+    "total": 50,
+    "cleanup": {
+     "http_closed": true,
+     "http_thread_stopped": true,
+     "bidi_closed": true,
+     "firefox_reaped": true,
+     "firefox_group_reaped": true
+    }
+   }
+  ],
+  "notes": "面板真实内联 HTML/JS 与真实 apiJSON/personaReadJSON 包装器 + 回环假 API；焦点套件执行前整页重载以清除先前原生交互留下的顺序焦点导航起点状态（测试隔离，不是产品要求）；无头 BiDi 不激活按钮默认动作，探针用真实指针点击触发业务、用 Shift+Tab/Tab 验证导航起点"
+ },
+ "limits": [
+  "真实浏览器只覆盖 Linux Firefox 160.0.1 + 假 API，不等于真实后端、真实 OneBot/QQ WS、Windows 浏览器或真实群聊流量",
+  "未推送分支，本轮无 GitHub Actions 结果；PR 阶段 Windows DOM、websockets 13 floor 等门禁未在本单元运行",
+  "pending_reload/offline 由固定装置模拟在线实例状态；真实重连、配置目录损坏、多进程并发写未做生产演练",
+  "tests/_run_all.py 只按文件计数存在假绿边界，仅作发布线额外保险",
+  "根 pytest 的 1 个 warning 是既有 pydantic class Config 弃用提示，非本轮引入"
+ ],
+ "not_done": [
+  "未 push 分支、未开 PR、未合并、未发布；是否推送与 PR 顺序待维护者决定",
+  "未实施 #210 其他剩余单元（插件通用 schema 控件、敏感字段协议等）",
+  "未改 PR #215/#214/#216、主工作树、既有 review 报告与归档资产"
+ ]
+}

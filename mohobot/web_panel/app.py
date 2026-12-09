@@ -44,6 +44,10 @@ from mohobot.services.keyword_editor import (
     build_keyword_reply_editor,
     validate_keyword_reply_request,
 )
+from mohobot.services.keyword_runtime import (
+    build_keyword_reply_runtime,
+    validate_keyword_reply_activation,
+)
 
 
 async def _settle_data_task(task: asyncio.Task, *, cancel_on_request: bool = False):
@@ -122,6 +126,7 @@ class BotConfigUpdateRequest(BaseModel):
     data: dict[str, Any]
     keyword_reply_entries: Any = None
     keyword_reply_baseline: Any = None
+    keyword_reply_activation: Any = None
 
 
 class PersonaWriteRequest(BaseModel):
@@ -230,7 +235,9 @@ class WebPanel:
         history_barrier=None,
         plugin_market=None,
         usage_recorder=None,
+        keyword_runtime=None,
     ):
+        self._keyword_runtime = keyword_runtime
         self._usage_recorder = usage_recorder
         self._persona_ab = persona_ab_service
         self._news_service = news_service
@@ -769,6 +776,7 @@ class WebPanel:
                     if not config_path.is_file():
                         raise HTTPException(status_code=404, detail="Bot 不存在")
                     cfg = BotConfig.load(config_path)
+                    raw = json.loads(config_path.read_text(encoding="utf-8"))
                 except (OSError, ValueError, TypeError) as exc:
                     logger.warning(
                         "Web panel: bot {} config load failed ({})",
@@ -786,6 +794,11 @@ class WebPanel:
                     cfg.keyword_replies,
                     supported=self._persona_service is not None,
                 )
+                stored_enabled = raw.get("keyword_replies_enabled", False)
+                if self._keyword_runtime is not None and self._persona_service is not None:
+                    result["keyword_reply_runtime"] = self._keyword_runtime.view(bot_id, cfg, stored_enabled)
+                else:
+                    result["keyword_reply_runtime"] = build_keyword_reply_runtime(bot_id, cfg, stored_enabled)
             return result
 
         @app.put("/api/bots/{bot_id}/config")
@@ -798,6 +811,19 @@ class WebPanel:
             keyword_editor_requested = bool(
                 sent_fields & {"keyword_reply_entries", "keyword_reply_baseline"}
             )
+            activation_requested = "keyword_reply_activation" in sent_fields
+            try:
+                if "keyword_replies_enabled" in body.data:
+                    raise KeywordReplyEditorError("请通过显式启用协议修改关键词开关", "keyword_reply_activation")
+                if activation_requested:
+                    validate_keyword_reply_activation(body.keyword_reply_activation)
+            except KeywordReplyEditorError as exc:
+                raise HTTPException(status_code=400, detail=exc.detail) from exc
+            if activation_requested and (self._keyword_runtime is None or self._persona_service is None):
+                raise HTTPException(status_code=503, detail={
+                    "message": "当前服务未接入关键词运行时，无法安全修改启用状态",
+                    "field": "keyword_reply_activation",
+                })
             if keyword_editor_requested:
                 try:
                     for field in ("keyword_reply_entries", "keyword_reply_baseline"):
@@ -821,13 +847,14 @@ class WebPanel:
 
             if self._persona_service is not None:
                 try:
-                    if keyword_editor_requested:
-                        cfg = await self._persona_service.update_bot_config(
-                            bot_id,
-                            body.data,
-                            keyword_reply_entries=body.keyword_reply_entries,
-                            keyword_reply_baseline=body.keyword_reply_baseline,
-                        )
+                    if keyword_editor_requested or activation_requested:
+                        options = {}
+                        if keyword_editor_requested:
+                            options.update(keyword_reply_entries=body.keyword_reply_entries,
+                                           keyword_reply_baseline=body.keyword_reply_baseline)
+                        if activation_requested:
+                            options["keyword_reply_activation"] = body.keyword_reply_activation
+                        cfg = await self._persona_service.update_bot_config(bot_id, body.data, **options)
                     else:
                         # Keep the legacy two-argument delegation contract.
                         await self._persona_service.update_bot_config(bot_id, body.data)
@@ -840,13 +867,24 @@ class WebPanel:
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
                 logger.info(f"Web panel: bot {bot_id} config updated")
-                if keyword_editor_requested:
-                    return {
+                if keyword_editor_requested or activation_requested:
+                    result = {
                         "status": "ok",
-                        "keyword_reply_editor": build_keyword_reply_editor(
-                            bot_id, cfg.keyword_replies
-                        ),
+                        "keyword_reply_editor": build_keyword_reply_editor(bot_id, cfg.keyword_replies),
                     }
+                    # The runtime baseline covers the stored rules as well, so a
+                    # rules-only save must return the refreshed baseline. The
+                    # next activation request then compares against current data
+                    # instead of a baseline the client already replaced.
+                    if self._keyword_runtime is not None:
+                        result["keyword_reply_runtime"] = self._keyword_runtime.view(
+                            bot_id, cfg, cfg.keyword_replies_enabled,
+                        )
+                    else:
+                        result["keyword_reply_runtime"] = build_keyword_reply_runtime(
+                            bot_id, cfg, cfg.keyword_replies_enabled,
+                        )
+                    return result
                 return {"status": "ok"}
             # 兼容未注入服务的旧调用；正式入口始终经共享服务写配置。
             config_path = self._data_dir / "bots" / bot_id / "config.json"

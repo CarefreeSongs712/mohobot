@@ -121,9 +121,9 @@ python tests/browser_keyword_editor.py
 python tests/browser_keyword_editor.py --firefox /snap/firefox/current/usr/lib/firefox/firefox
 ```
 
-需要 Python 3.12+、已安装的项目依赖（含 `websockets>=13.0`）与支持 WebDriver BiDi 的 Firefox；当前实测平台是 Linux。入口按脚本位置定位仓库，可以从其他目录用脚本绝对路径运行。它使用临时 profile、回环临时端口及假 API，不读取业务配置、登录真实面板或调用真实后端；页面的 `apiJSON`/`personaReadJSON` 包装器保持真实实现。
+需要 Python 3.12+、已安装的项目依赖（含 `websockets>=13.0`）与支持 WebDriver BiDi 的 Firefox；当前实测平台是 Linux。入口按脚本位置定位仓库，可以从其他目录用脚本绝对路径运行。它使用临时 profile、回环临时端口及假 API，不读取业务配置、登录真实面板或调用真实后端；页面的 `apiJSON`/`personaReadJSON` 包装器保持真实实现。焦点套件会先重新加载页面，避免前面的原生交互残留浏览器焦点导航起点状态。
 
-全部 42 项行为断言、页面源码一致性和 HTTP/BiDi/进程组清理都通过才退出 0；缺依赖、浏览器启动失败或任一检查失败均返回非零。控制台给出临时输出目录，其中包含 JSON 报告、截图与 Firefox 日志。`--output` 可指定一个尚不存在的输出目录，`--firefox` 指定二进制。原始 34 项验收、503 草稿保护与恢复的历史结果见 [PR215 P3 跟进验收](validation/2026-12-08-pr215-p3-follow-up.md)；新增六项重绘焦点回归及本轮结果见 [PR215 焦点修复验收](validation/2026-12-09-pr215-focus.md)。
+全部 50 项行为断言（34 项原编辑/保存、2 项配置错误、8 项运行时开关、6 项重绘焦点）、页面源码一致性和 HTTP/BiDi/进程组清理都通过才退出 0；缺依赖、浏览器启动失败或任一检查失败均返回非零。控制台给出临时输出目录，其中包含 JSON 报告、截图与 Firefox 日志。`--output` 可指定一个尚不存在的输出目录，`--firefox` 指定二进制。原始 34 项验收、503 草稿保护与恢复的历史结果见 [PR215 P3 跟进验收](validation/2026-12-08-pr215-p3-follow-up.md)；重绘焦点回归见 [PR215 焦点修复验收](validation/2026-12-09-pr215-focus.md)；K1 运行时开关与联合事务的浏览器验收见 [K1 运行时验收](validation/2026-12-09-issue210-keyword-runtime.md)。
 
 ### 人设 A/B 核心集成与存储约束
 

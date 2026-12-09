@@ -1672,9 +1672,17 @@ function readBotConfigFields() {
     tts_voice_id: value('tts_voice_id').trim(),
   };
 }
+function keywordRuntimeSupported(view) {
+  return Boolean(view && view.version === 1 && view.supported === true &&
+    typeof view.enabled === 'boolean' && typeof view.baseline === 'string');
+}
+function keywordRuntimeChanged(state) {
+  return state.runtimeSupported && (state.runtimeEnabled !== state.originalRuntimeEnabled ||
+    (state.runtimeEdited && state.runtimeView?.status === 'invalid'));
+}
 function botDraftChanged(state) {
   return state && ((!sameBotValue(state.fields, state.initialFields)) ||
-    !sameBotValue(state.entries, state.originalEntries));
+    !sameBotValue(state.entries, state.originalEntries) || keywordRuntimeChanged(state));
 }
 function botDraftIsCurrent(state) {
   return state && keywordEditorState === state &&
@@ -1700,6 +1708,28 @@ function updateBotDraftNotice(state) {
   }
   if (count) count.textContent = state.entries.length + ' 条规则' +
     (!sameBotValue(state.entries, state.originalEntries) ? ' · 关键词有未保存改动' : ' · 关键词未改动');
+  const runtimeStatus = document.getElementById('keyword-runtime-status');
+  if (runtimeStatus) runtimeStatus.textContent = (state.runtimeView?.message || '当前服务未接入关键词运行时，仍可编辑保存规则。') +
+    (keywordRuntimeChanged(state) ? (state.runtimeEnabled ? ' · 草稿将启用，尚未保存。' : ' · 草稿将关闭，尚未保存。') : '');
+}
+function updateKeywordRuntime(enabled) {
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || !state.runtimeSupported) return;
+  const control = document.getElementById('keyword-runtime-enabled');
+  if (enabled && !state.runtimeEnabled && !confirm('启用后，此 Bot 后续消息将按当前规则自动回复，仍受原群聊触发条件约束。保存后才生效，是否继续？')) {
+    control.checked = state.runtimeEnabled;
+    return;
+  }
+  state.runtimeEnabled = enabled;
+  state.runtimeEdited = true;
+  state.message = '';
+  state.error = false;
+  captureBotConfigDraft();
+}
+function disableInvalidKeywordRuntime() {
+  const control = document.getElementById('keyword-runtime-enabled');
+  if (control) control.checked = false;
+  updateKeywordRuntime(false);
 }
 function botDraftMessage(state, message, error = false) {
   state.message = message;
@@ -1731,7 +1761,12 @@ function renderKeywordEditor(state, focusTargetId = '') {
   const focusedId = hadFocus ? focused.id : '';
   const selection = hadFocus && typeof focused.selectionStart === 'number'
     ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
-  let html = '<h3>关键词回复</h3><p class="hint">从上到下优先匹配；关键词按小写包含匹配。此处只编辑配置，运行时接线尚未启用。</p>';
+  let html = '<h3>关键词回复</h3><p class="hint">从上到下优先匹配；关键词按小写包含匹配。启用后仍受原群聊触发条件约束，保存后生效。</p>' +
+    '<div class="keyword-tools"><label for="keyword-runtime-enabled">启用关键词自动回复</label>' +
+    `<input id="keyword-runtime-enabled" type="checkbox" onchange="updateKeywordRuntime(this.checked)" ${state.runtimeEnabled ? 'checked' : ''} ${state.runtimeSupported ? '' : 'disabled'} aria-describedby="keyword-runtime-status"></div>` +
+    '<p id="keyword-runtime-status" class="hint" role="status" aria-live="polite"></p>';
+  if (state.runtimeSupported && state.runtimeView?.status === 'invalid') html +=
+    '<button type="button" class="btn btn-sm secondary" onclick="disableInvalidKeywordRuntime()">保留规则，改为关闭状态</button>';
   if (!state.editable) {
     html += '<p role="status">' + esc(state.compatibility) + '</p><pre>' + esc(JSON.stringify(state.config.keyword_replies ?? {}, null, 2)) + '</pre>';
   } else {
@@ -1754,9 +1789,12 @@ function renderKeywordEditor(state, focusTargetId = '') {
   }
   html += '<div class="keyword-tools"><button id="keyword-compare-latest" type="button" class="btn btn-sm secondary" onclick="compareLatestKeywords()">读取最新配置并对照</button><button type="button" class="btn btn-sm secondary" onclick="discardBotConfigDraft()">丢弃草稿并重新加载</button></div>';
   if (state.latest) {
-    html += '<details open><summary>服务器最新关键词（只读，尚未覆盖草稿）</summary><pre>' +
+    html += '<details open><summary>服务器最新关键词（只读，尚未覆盖草稿）</summary>' +
+      '<p>' + esc(state.latest.keyword_reply_runtime?.message || '此服务未返回运行时能力') +
+      ' · 最新开关：' + (state.latest.keyword_reply_runtime?.enabled === true ? '启用' : '关闭') + '</p><pre>' +
       esc(JSON.stringify(state.latest.keyword_reply_editor?.entries ?? state.latest.keyword_replies, null, 2)) + '</pre></details>';
-    if (keywordViewSupported(state.latest.keyword_reply_editor)) html +=
+    if (keywordViewSupported(state.latest.keyword_reply_editor) &&
+        (!state.runtimeSupported || keywordRuntimeSupported(state.latest.keyword_reply_runtime))) html +=
       '<button id="keyword-accept-latest" type="button" class="btn btn-sm secondary" onclick="acceptLatestKeywordBaseline()">确认已对照，保留草稿并使用最新基线</button>';
   }
   if (hadFocus) focused.blur?.();
@@ -1854,10 +1892,19 @@ async function compareLatestKeywords() {
 function acceptLatestKeywordBaseline() {
   const state = keywordEditorState;
   const view = state?.latest?.keyword_reply_editor;
+  const runtime = state?.latest?.keyword_reply_runtime;
   if (!botDraftIsCurrent(state) || state.saving || !keywordViewSupported(view) ||
-      !confirm('确认已经对照并合并服务器最新规则？保留当前草稿，下次保存将替换所显示的最新关键词。')) return;
+      (state.runtimeSupported && !keywordRuntimeSupported(runtime)) ||
+      !confirm('确认已经对照并合并服务器最新规则及启用状态？保留当前草稿，下次保存将替换所显示的最新配置。')) return;
   state.baseline = view.baseline;
   state.originalEntries = copyKeywordRows(view.entries);
+  if (keywordRuntimeSupported(runtime)) {
+    if (!state.runtimeSupported) state.runtimeEnabled = runtime.enabled;
+    state.runtimeSupported = true;
+    state.runtimeBaseline = runtime.baseline;
+    state.originalRuntimeEnabled = runtime.enabled;
+    state.runtimeView = copyBotValue(runtime);
+  }
   state.pending = null;
   state.latest = null;
   botDraftMessage(state, '已保留草稿并采用刚才对照的基线；尚未写盘。');
@@ -1872,15 +1919,28 @@ function discardBotConfigDraft() {
   keywordEditorState = null;
   loadBotConfig();
 }
-function confirmBotSave(state, snapshot, view) {
+function confirmBotSave(state, snapshot, view, runtime) {
   Object.assign(state.initialFields, copyBotValue(snapshot.data));
   if (snapshot.entries !== null) {
     state.originalEntries = copyKeywordRows(snapshot.entries);
     state.baseline = view.baseline;
   }
+  if (keywordRuntimeSupported(runtime)) {
+    // A rules save also changes the runtime baseline that binds rules + switch.
+    state.runtimeBaseline = runtime.baseline;
+    state.runtimeView = copyBotValue(runtime);
+    state.runtimeSupported = true;
+    if (snapshot.activation === null) state.runtimeEnabled = runtime.enabled;
+  }
+  if (snapshot.activation !== null) {
+    state.originalRuntimeEnabled = snapshot.activation.enabled;
+    state.runtimeBaseline = runtime.baseline;
+    state.runtimeView = copyBotValue(runtime);
+    state.runtimeEdited = false;
+  }
   state.pending = null;
   state.latest = null;
-  botDraftMessage(state, botDraftChanged(state) ? '本次提交已保存；仍有后续编辑尚未保存。' : 'Bot 配置已保存。关键词运行时启用仍属于独立阶段。');
+  botDraftMessage(state, botDraftChanged(state) ? '本次提交已保存；仍有后续编辑尚未保存。' : 'Bot 配置已保存。');
 }
 async function verifyUnknownBotSave(state) {
   const snapshot = state.pending;
@@ -1892,8 +1952,11 @@ async function verifyUnknownBotSave(state) {
     const ordinaryMatch = Object.entries(snapshot.data).every(([key, value]) => sameBotValue(latest[key], value));
     const keywordMatch = snapshot.entries === null || (keywordViewSupported(latest.keyword_reply_editor) &&
       sameBotValue(copyKeywordRows(latest.keyword_reply_editor.entries), snapshot.entries));
-    if (ordinaryMatch && keywordMatch) {
-      confirmBotSave(state, snapshot, latest.keyword_reply_editor);
+    const runtimeMatch = snapshot.activation === null || (keywordRuntimeSupported(latest.keyword_reply_runtime) &&
+      latest.keyword_reply_runtime.enabled === snapshot.activation.enabled && keywordViewSupported(latest.keyword_reply_editor) &&
+      sameBotValue(copyKeywordRows(latest.keyword_reply_editor.entries), snapshot.runtimeEntries));
+    if (ordinaryMatch && keywordMatch && runtimeMatch) {
+      confirmBotSave(state, snapshot, latest.keyword_reply_editor, latest.keyword_reply_runtime);
       botDraftMessage(state, '请求结果已通过回读确认；' + (botDraftChanged(state) ? '后续编辑仍未保存。' : '本次配置已保存。'));
     } else {
       state.latest = latest;
@@ -1942,6 +2005,11 @@ async function loadBotConfig() {
       state = {botId, config: copyBotValue(b), initialFields: null, fields: null,
         entries, originalEntries: copyKeywordRows(entries), baseline: view?.baseline,
         editable, compatibility: view?.message || '此服务不支持安全的有序关键词编辑，当前只读；其他 Bot 配置仍可保存。',
+        runtimeSupported: keywordRuntimeSupported(b.keyword_reply_runtime),
+        runtimeEnabled: b.keyword_reply_runtime?.enabled === true,
+        originalRuntimeEnabled: b.keyword_reply_runtime?.enabled === true,
+        runtimeBaseline: b.keyword_reply_runtime?.baseline,
+        runtimeView: b.keyword_reply_runtime ? copyBotValue(b.keyword_reply_runtime) : null, runtimeEdited: false,
         saving: false, pending: null, latest: null, message: '', error: false};
       botConfigDrafts.set(botId, state);
     }
@@ -2087,7 +2155,8 @@ async function saveBotConfig() {
     if (!sameBotValue(value, state.initialFields[key])) data[key] = copyBotValue(value);
   }
   const keywordsChanged = state.editable && !sameBotValue(state.entries, state.originalEntries);
-  if (!state.pending && !keywordsChanged && !Object.keys(data).length) {
+  const runtimeChanged = keywordRuntimeChanged(state);
+  if (!state.pending && !keywordsChanged && !runtimeChanged && !Object.keys(data).length) {
     botDraftMessage(state, '无改动，未发送保存请求。');
     return;
   }
@@ -2099,12 +2168,28 @@ async function saveBotConfig() {
       return;
     }
   }
-  const snapshot = {data, entries: keywordsChanged ? copyKeywordRows(state.entries) : null};
+  if (!state.pending && runtimeChanged && state.runtimeEnabled) {
+    const invalid = keywordRowProblem(state.entries, []);
+    if (invalid) {
+      botDraftMessage(state, '启用前请先修复第 ' + invalid.row + ' 条：' + invalid.message, true);
+      keywordFieldError(state, invalid);
+      return;
+    }
+  }
+  const snapshot = {
+    data,
+    entries: keywordsChanged ? copyKeywordRows(state.entries) : null,
+    activation: runtimeChanged ? {
+      version: 1, enabled: state.runtimeEnabled, baseline: state.runtimeBaseline,
+    } : null,
+  };
+  snapshot.runtimeEntries = snapshot.entries || copyKeywordRows(state.originalEntries);
   const body = {data};
   if (keywordsChanged) {
     body.keyword_reply_entries = snapshot.entries;
     body.keyword_reply_baseline = state.baseline;
   }
+  if (snapshot.activation) body.keyword_reply_activation = snapshot.activation;
   state.saving = true;
   document.getElementById('config-bot-save').disabled = true;
   const page = pageRequestGeneration;
@@ -2119,14 +2204,15 @@ async function saveBotConfig() {
       method: 'PUT', body, signal: AbortSignal.timeout(15000),
     });
     if (botConfigDrafts.get(botId) !== state) return;
-    if (result.status !== 'ok' || (keywordsChanged && !keywordViewSupported(result.keyword_reply_editor)))
+    if (result.status !== 'ok' || (keywordsChanged && !keywordViewSupported(result.keyword_reply_editor)) ||
+        (snapshot.activation && !keywordRuntimeSupported(result.keyword_reply_runtime)))
       throw new Error('服务器未返回完整的保存确认');
     if (botDraftIsCurrent(state)) captureBotConfigDraft();
-    confirmBotSave(state, snapshot, result.keyword_reply_editor);
+    confirmBotSave(state, snapshot, result.keyword_reply_editor, result.keyword_reply_runtime);
   } catch (error) {
     if (botConfigDrafts.get(botId) !== state) return;
     if (error.status >= 400 && error.status < 500) {
-      botDraftMessage(state, (error.status === 409 ? '关键词已被其他请求修改；请读取最新配置并对照。' : '保存失败：' + error.message) + ' 草稿已保留。', true);
+      botDraftMessage(state, (error.status === 409 ? '关键词或启用状态已被其他请求修改；请读取最新配置并对照。' : '保存失败：' + error.message) + ' 草稿已保留。', true);
       if (botDraftIsCurrent(state) && generation === botConfigGeneration && page === pageRequestGeneration)
         keywordFieldError(state, error.detail);
     } else {
