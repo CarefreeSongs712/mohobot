@@ -35,7 +35,7 @@
   "tests/browser_keyword_editor.py": "f63a5b52e38d9f7a00944f014cece75d4daddba95431e5560249fc7eb6ea98e6",
   "tests/test_keyword_editor_webui.py": "4b8bb73bab4150cd2dfab9678f10116daf8a29be9ee93040300fd511aa9516c7",
   "tests/test_keyword_runtime.py": "49287602791c2e1b27d9722d9d6709d8b27d4256683002d4605008c64d481b7b",
-  "tests/test_keyword_runtime_pipeline.py": "ab4a860d92f252e9d19b28fd365cce793e857a02d1a87578116d04ddbfb20ebf"
+  "tests/test_keyword_runtime_pipeline.py": "01c6c84716d2ac1230f8f72c72f7994e7e83a1fa4dc64cb8592fee11a125514a"
  },
  "checks": [
   {
@@ -208,14 +208,30 @@
  },
  "limits": [
   "真实浏览器只覆盖 Linux Firefox 160.0.1 + 假 API，不等于真实后端、真实 OneBot/QQ WS、Windows 浏览器或真实群聊流量",
-  "未推送分支，本轮无 GitHub Actions 结果；PR 阶段 Windows DOM、websockets 13 floor 等门禁未在本单元运行",
+  "本记录生成时未推送，当时无 GitHub Actions 结果；推送后 PR #217 首轮 CI 暴露测试隔离问题并已修复，PR 阶段门禁以该 PR CI 为准",
   "pending_reload/offline 由固定装置模拟在线实例状态；真实重连、配置目录损坏、多进程并发写未做生产演练",
   "tests/_run_all.py 只按文件计数存在假绿边界，仅作发布线额外保险",
   "根 pytest 的 1 个 warning 是既有 pydantic class Config 弃用提示，非本轮引入"
  ],
  "not_done": [
-  "未 push 分支、未开 PR、未合并、未发布；是否推送与 PR 顺序待维护者决定",
+  "未合并、未发布、未关闭 #210；PR #217 为叠加 PR，合并顺序待维护者决定",
   "未实施 #210 其他剩余单元（插件通用 schema 控件、敏感字段协议等）",
   "未改 PR #215/#214/#216、主工作树、既有 review 报告与归档资产"
- ]
+ ],
+ "pr": {
+  "number": 217,
+  "url": "https://github.com/CarefreeSongs712/mohobot/pull/217",
+  "base": "feat/issue210-keyword-editor",
+  "head": "feat/issue210-keyword-runtime",
+  "head_commit": "31ab9a2c4731eefce464ada7fd7d95fbae385f48",
+  "note": "叠加在 PR #215 分支上，便于只审 K1 增量；PR #215 合入 dev 后应把 base 改为 dev；本 PR 不关闭 #210"
+ },
+ "ci_follow_up": {
+  "date": "2026-12-10",
+  "first_run": "https://github.com/CarefreeSongs712/mohobot/actions/runs/48431637884",
+  "result": "6/7 通过；Tests (Python 3.12) 1706 passed + 1 failed",
+  "failure": "test_main_shares_runtime_with_panel_and_reloads_event_api_configuration 报 AttributeError: sys.modules['main'] 被同 worker 的 tests/test_wifepicker.py 重绑到 plugins/wifepicker/main.py",
+  "fix": "测试改为导入时捕获根 main 模块对象并 patch.object(application_main, ...)；产品代码无改动",
+  "local_repro": "同进程先跑 tests/test_wifepicker.py 再跑 tests/test_keyword_runtime_pipeline.py：23 passed，exit 0"
+ }
 }

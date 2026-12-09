@@ -24,7 +24,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import httpx
 
-from main import MohobotApplication
+# 插件测试可能把 sys.modules["main"] 重绑到插件自己的 main.py（例如
+# tests/test_wifepicker.py），因此这里捕获应用模块对象，后续一律 patch 该对象，
+# 而不是按模块名 "main" 查找。同 tests/test_application_song_retirement.py 的处理。
+import main as application_main
+
+MohobotApplication = application_main.MohobotApplication
 from mohobot.ban.ban_filter import BanInterceptor
 from mohobot.ban.store import BanStore
 from mohobot.bot_manager import BotManager
@@ -479,9 +484,11 @@ async def test_main_shares_runtime_with_panel_and_reloads_event_api_configuratio
         message_ids = itertools.count(19000)
         # Real startup, only listening/model boundaries are stubbed. Constructor
         # spies record the exact capability handed to both production consumers.
-        with patch("main.KeywordReplyRuntime", wraps=KeywordReplyRuntime) as runtime_factory, \
-                patch("main.KeywordFilter", wraps=KeywordFilter) as filter_factory, \
-                patch("main.WebPanel", wraps=WebPanel) as panel_factory, \
+        # Patch the captured application module: another test in the same worker
+        # may have rebound sys.modules["main"] to a plugin's main.py.
+        with patch.object(application_main, "KeywordReplyRuntime", wraps=KeywordReplyRuntime) as runtime_factory, \
+                patch.object(application_main, "KeywordFilter", wraps=KeywordFilter) as filter_factory, \
+                patch.object(application_main, "WebPanel", wraps=WebPanel) as panel_factory, \
                 patch.object(WebPanel, "_install_log_sink"), \
                 patch.object(MohobotApplication, "_run_web_panel", new=AsyncMock()), \
                 patch.object(MohobotApplication, "_maybe_start_review_panel"), \

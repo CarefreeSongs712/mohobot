@@ -79,14 +79,24 @@ node --check <提取出的主面板内联脚本>
 ## 已知限制与未覆盖
 
 - 真实浏览器验收只覆盖 Linux Firefox 160.0.1 + 假 API；不等于真实后端、真实 QQ/OneBot WS、Windows DOM/浏览器或真实群聊流量。
-- 未推送分支，因此本轮没有 GitHub Actions 结果；PR 阶段 Windows DOM、websockets 13 floor、Ruff debt report 等门禁尚未在本单元运行。本仓库既定工作域是 Windows 只做 venv/DOM 测试。
+- 本记录生成时分支尚未推送，因此当时没有 GitHub Actions 结果。推送后已创建 [PR #217](https://github.com/CarefreeSongs712/mohobot/pull/217)（叠加在 PR #215 分支上）；首轮 CI 暴露并修复了一处测试隔离问题，见下节。PR 阶段的 Windows DOM、websockets 13 floor 等门禁以该 PR 的 CI 为准。
 - `pending_reload`/`offline` 由固定装置模拟在线实例状态；真实重连、配置目录损坏、并发多进程写配置等场景未做生产演练。
 - 未启动真实 Bot、未访问生产、未运行迁移/同步/清理、未改业务数据；实现工作树之外的旧工作树、review 报告、归档与截图均保留。
 - 未对 `#210` 的其他剩余单元（插件通用 schema 控件、敏感字段协议等）实施或验收。
 
+## PR CI 首轮修复（2026-12-10）
+
+PR #217 首轮 CI 的 `Tests (Python 3.12)` 在 1706 passed 后失败 1 项：
+`test_main_shares_runtime_with_panel_and_reloads_event_api_configuration` 报
+`AttributeError: <module 'main' from '.../plugins/wifepicker/main.py'> does not have the attribute 'KeywordReplyRuntime'`。
+
+根因：该用例原先用模块名字符串 `patch("main.KeywordReplyRuntime", ...)` 打补丁；在 CI 的 xdist worker 中，同 worker 的 `tests/test_wifepicker.py` 会把 `sys.modules["main"]` 重绑到插件自己的 `plugins/wifepicker/main.py`，于是按名查找打到了插件模块。本机 `-n 4` 的分组恰好没把两个文件放进同一 worker，因此本地全量未暴露。
+
+修复：测试改为在导入时捕获根 `main` 模块对象（`import main as application_main`），一律 `patch.object(application_main, ...)`；与既有 `tests/test_application_song_retirement.py` 的处理一致。产品代码无改动。复验：同进程先跑 `tests/test_wifepicker.py` 再跑本文件（直接制造 `sys.modules["main"]` 被重绑的条件），23 passed，exit 0；随后 PR CI 重跑结果以 PR 页面为准。
+
 ## 待维护者决定
 
-1. 是否推送 `feat/issue210-keyword-runtime` 并开 PR（依赖 PR #215 先合并或明确叠加顺序；本分支基于其 head）。
+1. 合并顺序：本分支已推送为 [PR #217](https://github.com/CarefreeSongs712/mohobot/pull/217)，base 暂为 PR #215 的分支（`feat/issue210-keyword-editor`）以便只审增量；PR #215 合入 `dev` 后应把 #217 的 base 改为 `dev`（或先合 #215 再合 #217）。本 PR 不关闭 `#210`。
 2. 若 PR #215 需要调整，本分支需要 rebase/重新生成运行时基线测试；不自动改其他分支。
 3. `#210` 后续单元的范围与优先级（通用插件表单/冲突协议、敏感字段等）。
 
