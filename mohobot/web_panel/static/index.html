@@ -1722,9 +1722,15 @@ function keywordRowProblem(rows, originals) {
   }
   return null;
 }
-function renderKeywordEditor(state) {
+function renderKeywordEditor(state, focusTargetId = '') {
   const root = document.getElementById('keyword-replies-editor');
   if (!root || !botDraftIsCurrent(state)) return;
+  // Capture at repaint time: an asynchronous read must not steal focus back.
+  const focused = document.activeElement;
+  const hadFocus = root.contains(focused);
+  const focusedId = hadFocus ? focused.id : '';
+  const selection = hadFocus && typeof focused.selectionStart === 'number'
+    ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
   let html = '<h3>关键词回复</h3><p class="hint">从上到下优先匹配；关键词按小写包含匹配。此处只编辑配置，运行时接线尚未启用。</p>';
   if (!state.editable) {
     html += '<p role="status">' + esc(state.compatibility) + '</p><pre>' + esc(JSON.stringify(state.config.keyword_replies ?? {}, null, 2)) + '</pre>';
@@ -1743,16 +1749,17 @@ function renderKeywordEditor(state) {
         <td><label class="keyword-label" for="keyword-reply-${i}">第 ${i + 1} 条回复</label><textarea id="keyword-reply-${i}" rows="3" oninput="updateKeywordEntry(${i}, 'reply', this.value)"></textarea></td>
         <td><div class="keyword-row-actions"><button type="button" class="btn btn-sm secondary" onclick="moveKeywordEntry(${i}, -1)" aria-label="上移第 ${i + 1} 条规则" ${i === 0 ? 'disabled' : ''}>上移</button><button type="button" class="btn btn-sm secondary" onclick="moveKeywordEntry(${i}, 1)" aria-label="下移第 ${i + 1} 条规则" ${i === state.entries.length - 1 ? 'disabled' : ''}>下移</button><button type="button" class="btn btn-sm danger" onclick="deleteKeywordEntry(${i})" aria-label="删除第 ${i + 1} 条规则">删除</button></div></td>
       </tr>`).join('') + '</tbody></table>' +
-      '<div class="keyword-tools"><button id="keyword-add-rule" type="button" class="btn btn-sm" onclick="addKeywordEntry()">添加规则</button><button type="button" class="btn btn-sm secondary" onclick="clearKeywordEntries()">清空全部</button></div>';
+      '<div class="keyword-tools"><button id="keyword-add-rule" type="button" class="btn btn-sm" onclick="addKeywordEntry()">添加规则</button><button id="keyword-clear-all" type="button" class="btn btn-sm secondary" onclick="clearKeywordEntries()">清空全部</button></div>';
     if (!state.entries.length) html += '<p class="hint">没有关键词规则；保存将保留空字典。</p>';
   }
-  html += '<div class="keyword-tools"><button type="button" class="btn btn-sm secondary" onclick="compareLatestKeywords()">读取最新配置并对照</button><button type="button" class="btn btn-sm secondary" onclick="discardBotConfigDraft()">丢弃草稿并重新加载</button></div>';
+  html += '<div class="keyword-tools"><button id="keyword-compare-latest" type="button" class="btn btn-sm secondary" onclick="compareLatestKeywords()">读取最新配置并对照</button><button type="button" class="btn btn-sm secondary" onclick="discardBotConfigDraft()">丢弃草稿并重新加载</button></div>';
   if (state.latest) {
     html += '<details open><summary>服务器最新关键词（只读，尚未覆盖草稿）</summary><pre>' +
       esc(JSON.stringify(state.latest.keyword_reply_editor?.entries ?? state.latest.keyword_replies, null, 2)) + '</pre></details>';
     if (keywordViewSupported(state.latest.keyword_reply_editor)) html +=
-      '<button type="button" class="btn btn-sm secondary" onclick="acceptLatestKeywordBaseline()">确认已对照，保留草稿并使用最新基线</button>';
+      '<button id="keyword-accept-latest" type="button" class="btn btn-sm secondary" onclick="acceptLatestKeywordBaseline()">确认已对照，保留草稿并使用最新基线</button>';
   }
+  if (hadFocus) focused.blur?.();
   root.innerHTML = html;
   if (state.editable) state.entries.forEach((row, i) => {
     // HTML parsing strips a textarea's initial LF. Assign literal values after
@@ -1761,6 +1768,12 @@ function renderKeywordEditor(state) {
     document.getElementById('keyword-reply-' + i).value = row.reply;
   });
   updateBotDraftNotice(state);
+  if (hadFocus) {
+    const target = [focusTargetId || focusedId, 'keyword-add-rule', 'keyword-compare-latest']
+      .map(id => document.getElementById(id)).find(element => element && !element.disabled);
+    target?.focus?.();
+    if (selection && target?.id === focusedId) target.setSelectionRange?.(...selection);
+  }
 }
 function updateKeywordEntry(index, field, value) {
   const state = keywordEditorState;
@@ -1807,7 +1820,7 @@ function clearKeywordEntries() {
   captureBotConfigDraft();
   state.entries = [];
   state.message = '';
-  renderKeywordEditor(state);
+  renderKeywordEditor(state, 'keyword-add-rule');
 }
 function keywordFieldError(state, detail) {
   if (!botDraftIsCurrent(state)) return;
@@ -1848,7 +1861,7 @@ function acceptLatestKeywordBaseline() {
   state.pending = null;
   state.latest = null;
   botDraftMessage(state, '已保留草稿并采用刚才对照的基线；尚未写盘。');
-  renderKeywordEditor(state);
+  renderKeywordEditor(state, 'config-bot-save');
 }
 function discardBotConfigDraft() {
   const state = keywordEditorState;

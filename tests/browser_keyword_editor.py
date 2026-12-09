@@ -28,11 +28,11 @@ from urllib.parse import urlsplit
 
 from websockets.asyncio.client import connect
 
-from _keyword_browser_checks import acceptance, extra_acceptance
+from _keyword_browser_checks import acceptance, extra_acceptance, focus_acceptance
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "mohobot/web_panel/static/index.html"
-EXPECTED_PROBES = 36
+EXPECTED_PROBES = 42
 
 
 class BiDi:
@@ -356,6 +356,7 @@ async def run(firefox, out):
                 bidi = BiDi(ws, out, report)
                 await acceptance(bidi, report)
                 await extra_acceptance(bidi, report)
+                await focus_acceptance(bidi, report)
     except Exception:
         report["harness_error"] = traceback.format_exc()
         print(report["harness_error"], file=sys.stderr, flush=True)

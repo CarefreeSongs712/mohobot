@@ -1,4 +1,4 @@
-"""Browser scenarios migrated from the original 34-probe acceptance, plus two 503 checks.
+"""Original 34 browser probes, two configuration-error checks, and six focus checks.
 
 Only browser_keyword_editor.py executes these; no production imports or temp harnesses.
 """
@@ -719,4 +719,117 @@ async def extra_acceptance(b, report):
         'document.getElementById("keyword-replies-editor").scrollIntoView({block:"center"});true'
     )
     report["regression_narrow_screenshot"] = await b.screenshot("regression-narrow.png")
+    await b.ev("botConfigDrafts.clear();keywordEditorState=null;true")
+
+
+async def focus_acceptance(b, report):
+    """Native pointer actions, keyboard continuation, and delayed-read focus."""
+    await b.call(
+        "browsingContext.setViewport",
+        {"context": b.context, "viewport": {"width": 1280, "height": 900}, "devicePixelRatio": 1},
+    )
+    await b.ev(SETUP)
+    await b.call("input.releaseActions", {"context": b.context})
+
+    async def reset():
+        await b.ev(
+            '(async()=>{botConfigDrafts.clear();keywordEditorState=null;'
+            'document.getElementById("config-bot-select").value="bot_001";'
+            'await loadBotConfig();return true})()'
+        )
+
+    async def tab_roundtrip(target):
+        await b.call(
+            "input.performActions",
+            {
+                "context": b.context,
+                "actions": [{
+                    "type": "key", "id": "keyboard",
+                    "actions": [
+                        {"type": "keyDown", "value": "\ue008"},
+                        {"type": "keyDown", "value": "\ue004"},
+                        {"type": "keyUp", "value": "\ue004"},
+                        {"type": "keyUp", "value": "\ue008"},
+                    ],
+                }],
+            },
+        )
+        previous = await b.ev("document.activeElement.id")
+        await b.keys(special=["\ue004"])
+        current = await b.ev("document.activeElement.id")
+        return {"previous": previous, "current": current, "passed": previous != target and current == target}
+
+    for action, target in (
+        ("keyword-compare-latest", "keyword-compare-latest"),
+        ("keyword-accept-latest", "config-bot-save"),
+        ("keyword-clear-all", "keyword-add-rule"),
+    ):
+        await reset()
+        if action == "keyword-accept-latest":
+            await b.ev("(async()=>{await compareLatestKeywords();return true})()")
+        await b.ev(
+            "window.__focusButton=document.getElementById(" + json.dumps(action)
+            + ");window.__focusButton.focus();true"
+        )
+        await b.click("#" + action)
+        state = await b.state()
+        focus = await b.ev(
+            "({connected:document.activeElement.isConnected,replaced:!window.__focusButton.isConnected})"
+        )
+        tab = await tab_roundtrip(target)
+        b.probe(
+            "repaint-focus-and-tab-" + action,
+            state["focus"] == target and focus["connected"] and focus["replaced"]
+            and tab["passed"] and not state["puts"],
+            {"state": state, "focus": focus, "tab": tab},
+        )
+
+    for inside in (False, True):
+        await reset()
+        await b.ev(
+            'document.getElementById("keyword-compare-latest").focus();'
+            'fake.loadHolds.bot_001=true;window.__focusRead=compareLatestKeywords();true'
+        )
+        target = "keyword-reply-0" if inside else "cfg-nickname"
+        if inside:
+            await b.fill("#keyword-reply-0", "editing while comparing")
+            await b.ev(
+                'document.getElementById("keyword-reply-0").setSelectionRange(2,5,"backward");true'
+            )
+        else:
+            await b.click("#cfg-nickname")
+        result = await b.ev(
+            '(async()=>{fake.loadHolds.bot_001=false;fake.loadResolvers.bot_001();'
+            'await window.__focusRead;const e=document.activeElement;return '
+            '{focus:e.id,connected:e.isConnected,selection:[e.selectionStart,e.selectionEnd,e.selectionDirection]}})()'
+        )
+        state = await b.state()
+        b.probe(
+            "late-comparison-preserves-" + ("editor-selection" if inside else "outside-focus"),
+            result["focus"] == target
+            and result["connected"]
+            and not state["puts"]
+            and (
+                not inside
+                or (
+                    result["selection"] == [2, 5, "backward"]
+                    and state["entries"][0]["reply"] == "editing while comparing"
+                )
+            ),
+            {"focus": result, "state": state},
+        )
+
+    await reset()
+    await b.click('button[onclick="deleteKeywordEntry(1)"]')
+    await b.ev('document.querySelector(\'button[onclick="deleteKeywordEntry(0)"]\').focus();true')
+    await b.click('button[onclick="deleteKeywordEntry(0)"]')
+    state = await b.state()
+    tab = await tab_roundtrip("keyword-add-rule")
+    b.probe(
+        "delete-final-row-focuses-add-rule",
+        state["entries"] == [] and state["focus"] == "keyword-add-rule"
+        and tab["passed"] and not state["puts"],
+        {"state": state, "tab": tab},
+    )
+    report["focus_fake_calls"] = await b.ev("structuredClone(fake.calls)")
     await b.ev("botConfigDrafts.clear();keywordEditorState=null;true")

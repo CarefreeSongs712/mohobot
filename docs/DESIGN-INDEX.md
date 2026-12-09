@@ -4,7 +4,7 @@
 
 > 核对基点：2026-12-05（Asia/Shanghai），`dev` = `dbecd02ef8891f48284844199ca10549b8704154`，`main` = `47a42bc4f32d4c9822a75c35d23fb69809aa6047`，内容树一致。状态来源：文档状态行、Git 远端与合并历史、GitHub issue/PR；新增文档的提交不代表功能实施获批。
 
-> 本次增量登记：2026-12-07，仅增加 #210 关键词编辑单元；基线为 `dev@1bd570316d7d8d7aead84dc0e08359967b71f283`。已提交 [PR #215](https://github.com/CarefreeSongs712/mohobot/pull/215) 至 `dev`，尚未合入，验收见[本地记录](validation/2026-12-07-issue210-keyword-editor.md)；不据此重定其他历史条目的远端状态。
+> 本次增量登记：2026-12-07，仅增加 #210 关键词编辑单元；基线为 `dev@1bd570316d7d8d7aead84dc0e08359967b71f283`。已提交 [PR #215](https://github.com/CarefreeSongs712/mohobot/pull/215) 至 `dev`，尚未合入，验收见[本地记录](validation/2026-12-07-issue210-keyword-editor.md)；后续重绘键盘焦点修复及验收见[本地记录](validation/2026-12-09-pr215-focus.md)；不据此重定其他历史条目的远端状态。
 
 ## 状态口径
 
@@ -41,7 +41,7 @@
 | [superpowers/specs/2026-11-24-market-runtime-recovery-design.md](superpowers/specs/2026-11-24-market-runtime-recovery-design.md) | 设计 | 已实现·已合入 | 2026-11-24 | #172 批次（dev 历史） | 卸载/退役恢复所有权与清理 |
 | [superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md](superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md) | 设计 | 已实现·已合入 | 2026-12-01 | [#204](https://github.com/CarefreeSongs712/mohobot/pull/204)、[#205](https://github.com/CarefreeSongs712/mohobot/pull/205) | 2026-12-03 合入 dev：市场指南/作者要求/包校验与文档治理；本次只校准状态行，保留历史正文 |
 | [superpowers/specs/2026-12-04-status-card-browser-design.md](superpowers/specs/2026-12-04-status-card-browser-design.md) | 设计提案 | 提案（未实施） | 2026-12-04（12-05 更新） | main `47a42bc` / dev `dbecd02` | P2 后续功能；当前故障、资源增长、新闻与数据护栏、持久化优先。归属结合 #207 确认，具体浏览器设计尚未批准 |
-| [superpowers/specs/2026-12-07-issue210-keyword-editor-design.md](superpowers/specs/2026-12-07-issue210-keyword-editor-design.md) | 设计规格 | 已实现·待合入（PR 评审中） | 2026-12-07 | #210 · [PR #215](https://github.com/CarefreeSongs712/mohobot/pull/215) → `dev` | S1 关键词有序编辑、同字段冲突保护与 Bot 草稿隔离；[验收记录](validation/2026-12-07-issue210-keyword-editor.md)。K1、插件通用 schema 和敏感字段协议留后续 |
+| [superpowers/specs/2026-12-07-issue210-keyword-editor-design.md](superpowers/specs/2026-12-07-issue210-keyword-editor-design.md) | 设计规格 | 已实现·待合入（PR 评审中） | 2026-12-07 | #210 · [PR #215](https://github.com/CarefreeSongs712/mohobot/pull/215) → `dev` | S1 关键词有序编辑、同字段冲突保护与 Bot 草稿隔离；[验收记录](validation/2026-12-07-issue210-keyword-editor.md)。2026-12-09 增补重绘键盘焦点（规格 §8），[验收记录](validation/2026-12-09-pr215-focus.md)。K1、插件通用 schema 和敏感字段协议留后续 |
 
 说明：`2026-11-30-n1-n2-maintenance-barriers-design.md` 目前只存在于本地候选分支 `bugfix/release201-n1-n2-maintenance`（`4dc1dd1`），未推送、无 PR、未进入 `dev`；该分支推送并开 PR 后再按「已实现·待合入」登记，合入后转为「已实现·已合入」。
 

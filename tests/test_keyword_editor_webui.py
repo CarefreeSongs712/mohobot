@@ -30,12 +30,16 @@ Object.defineProperty(Element.prototype, 'value', {
 });
 const parseInnerHTML = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML').set;
 Object.defineProperty(Element.prototype, 'innerHTML', {set(html) {
+  const removedFocus = this.contains(document.activeElement);
   parseInnerHTML.call(this, html);
+  if (removedFocus) document.activeElement = document.body;
   for (const node of this.descendants()) {
     if (node.tagName === 'textarea' && node.value.startsWith('\n')) node.value = node.value.slice(1);
   }
 }});
+Object.defineProperty(Element.prototype, 'id', {get() { return this.attributes.id || ''; }});
 Object.defineProperty(Element.prototype, 'dataset', {get() { return this._dataset ||= {}; }});
+Element.prototype.contains = function(node) { return node === this || this.descendants().includes(node); };
 Element.prototype.addEventListener = function(name, callback) { this['on' + name] = callback; };
 Element.prototype.appendChild = function(child) { this.children.push(child); return child; };
 Element.prototype.replaceChildren = function(...children) { this.children = children; };
@@ -43,8 +47,13 @@ Element.prototype.add = function(option) { this.children.push(option); if (!this
 Element.prototype.setAttribute = function(name, value) { this.attributes[name] = String(value); };
 Element.prototype.removeAttribute = function(name) { delete this.attributes[name]; };
 Element.prototype.querySelectorAll = function() { return []; };
-Element.prototype.focus = function() { document.activeElement = this; };
+Element.prototype.focus = function() { if (!this.disabled) document.activeElement = this; };
+Element.prototype.setSelectionRange = function(start, end, direction = 'none') {
+  this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction;
+};
 const document = createDOM(['root']);
+document.body = new Element('body');
+document.activeElement = document.body;
 document.getElementById('root').innerHTML = html;
 document.createElement = tag => new Element(tag);
 document.querySelectorAll = () => [];
@@ -112,6 +121,51 @@ async function reset(entries = [{keyword: '10', reply: '  第一行,\n第二行[
   calls.length = 0;
 }
 (async () => {
+  const action = name => document.getElementById('keyword-replies-editor').descendants()
+    .find(node => node.attributes.onclick === name + '()');
+  for (const [name, targetId] of [
+    ['compareLatestKeywords', null],
+    ['acceptLatestKeywordBaseline', 'config-bot-save'],
+    ['clearKeywordEntries', 'keyword-add-rule'],
+  ]) {
+    await reset();
+    if (name === 'acceptLatestKeywordBaseline') await context.compareLatestKeywords();
+    const previous = action(name);
+    previous.focus();
+    await context[name]();
+    const target = targetId ? document.getElementById(targetId) : action(name);
+    assert.ok(document.activeElement === target, name + ' must focus a current control after repaint');
+    assert.notEqual(document.activeElement, previous, 'a detached button cannot keep focus');
+    assert.equal(puts().length, 0);
+  }
+  // A late read preserves wherever the user moved, including a textarea selection.
+  for (const inside of [false, true]) {
+    await reset();
+    const completion = deferred();
+    beforeGet = () => completion.promise;
+    action('compareLatestKeywords').focus();
+    const reading = context.compareLatestKeywords();
+    const id = inside ? 'keyword-reply-0' : 'cfg-nickname';
+    const movedTo = document.getElementById(id);
+    movedTo.focus();
+    if (inside) movedTo.setSelectionRange(2, 5, 'backward');
+    completion.resolve(response(read('bot_001')));
+    await reading;
+    const current = document.getElementById(id);
+    assert.ok(document.activeElement === current, 'late comparison must preserve the current focus');
+    if (inside) {
+      assert.deepEqual([current.selectionStart, current.selectionEnd, current.selectionDirection], [2, 5, 'backward']);
+    } else {
+      assert.equal(current, movedTo, 'a field outside the editor must not be replaced');
+    }
+  }
+  // Removing the final row leaves an actionable empty editor.
+  await reset([{keyword: 'last', reply: 'value'}]);
+  document.getElementById('keyword-replies-editor').descendants()
+    .find(node => node.attributes.onclick === 'deleteKeywordEntry(0)').focus();
+  context.deleteKeywordEntry(0);
+  assert.ok(document.activeElement === document.getElementById('keyword-add-rule'));
+
   // Ordered entries are the only editable source, including integer-looking keys.
   await reset();
   assert.deepEqual(rows().map(row => row.keyword), ['10', '2']);
