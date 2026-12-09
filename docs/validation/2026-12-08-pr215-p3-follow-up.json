@@ -1,0 +1,479 @@
+{
+  "recorded_at": "2026-12-08T19:18:07.758722+08:00",
+  "scope": "PR215 P3 follow-up on fdf65efb774d940b3579178088a9bfb79aa6ae30; no merge/deployment/remote review comment",
+  "decisions": {
+    "N1": "Keep legacy dictionary compatibility; regress stale new-editor baseline rejection",
+    "N2": "Commit opt-in self-contained Firefox acceptance",
+    "N3": "Return safe structured 503 for config load and stat errors"
+  },
+  "sources_sha256": {
+    "mohobot/web_panel/app.py": "c1bec4e9751d4d6e2ff3f71fe9754575ed91c9fa0b3dbecfe34a671a13ee5047",
+    "mohobot/web_panel/static/index.html": "aca503fd8d1899cec770bc4a9c4821366000e459d3470780443f1aef7458d4fc",
+    "mohobot/persona_service.py": "da64ebbb792a7913b2a3aec61c8643284eb417753626d0901b956d79e4545734",
+    "mohobot/services/keyword_editor.py": "605d4ccf4ca7825265145ff64741e9384f0dc4ebd3ef851e67a0d6ad59c96835",
+    "tests/test_keyword_editor.py": "3aa2207a89947f48bb6face67b25e0a25296013202800bbf3a17c6a159207f6f",
+    "tests/test_keyword_editor_webui.py": "21654f9970882627603906a9e02cfd03a80f5263ce5b137c428418a58e3d4249",
+    "tests/browser_keyword_editor.py": "04d2b7cf6275dc122a8e8daf3c1b186af3eda80d0334256f955f7c8c46e1baff",
+    "tests/_keyword_browser_checks.py": "e7431e28b3a9605fe37c789aea29ed800ecea58fe00c54857a5944aada29b587"
+  },
+  "isolation": {
+    "snapshot_files": 628,
+    "runtime_source_check": {
+      "files": 535,
+      "changed_after": []
+    },
+    "directory": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x",
+    "policy": "Per-gate data-free repository copy and independent HOME/TMPDIR; no proxy environment; legacy DNS mocked to loopback only, localhost resolves to IPv4"
+  },
+  "checks": [
+    {
+      "label": "targeted",
+      "command": [
+        "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+        "-B",
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "tests/test_keyword_editor.py",
+        "tests/test_keyword_editor_webui.py",
+        "tests/test_persona_service.py",
+        "tests/test_persona_webui.py",
+        "--basetemp",
+        "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/targeted/pytest-temp"
+      ],
+      "cwd": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/targeted/repo",
+      "exit_code": 0,
+      "seconds": 10.733,
+      "log": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/targeted.log",
+      "log_sha256": "c037a167ce7db9acadd07d671a9c122a83d07be80c183b2e1b58e21c93ed873f",
+      "summary": "72 passed, 1 warning in 9.44s"
+    },
+    {
+      "label": "pytest",
+      "command": [
+        "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+        "-B",
+        "-m",
+        "pytest",
+        "-q",
+        "-n",
+        "auto",
+        "--dist",
+        "loadfile",
+        "-o",
+        "faulthandler_timeout=120",
+        "-p",
+        "no:cacheprovider",
+        "tests",
+        "--ignore=tests/test_concurrency.py",
+        "--basetemp",
+        "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/pytest/pytest-temp"
+      ],
+      "cwd": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/pytest/repo",
+      "exit_code": 0,
+      "seconds": 60.11,
+      "log": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/pytest.log",
+      "log_sha256": "fe46c5808a1bdcf21e6142e278608f5e42e1eb7e60175e407157f7838e17a3e9",
+      "summary": "1662 passed, 7 warnings in 59.75s"
+    },
+    {
+      "label": "concurrency",
+      "command": [
+        "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+        "-B",
+        "tests/test_concurrency.py"
+      ],
+      "cwd": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/concurrency/repo",
+      "exit_code": 0,
+      "seconds": 2.27,
+      "log": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/concurrency.log",
+      "log_sha256": "976b7642721e811b6778f3c2b5b806a7d4986cdf14dc6e3bc9d323fac02e17bc"
+    },
+    {
+      "label": "ban",
+      "command": [
+        "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+        "-B",
+        "tests/test_ban_pipeline.py"
+      ],
+      "cwd": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/ban/repo",
+      "exit_code": 0,
+      "seconds": 0.365,
+      "log": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/ban.log",
+      "log_sha256": "bef0f04783acfb891b66844a993cda5b0879b6903bc9d137b7fabcc5e47ab348"
+    },
+    {
+      "label": "reload",
+      "command": [
+        "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+        "-B",
+        "tests/test_plugin_reload.py"
+      ],
+      "cwd": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/reload/repo",
+      "exit_code": 0,
+      "seconds": 0.466,
+      "log": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/reload.log",
+      "log_sha256": "a0d7a218f6f15bf77a449d74eee109f2eeab785c87e2df3d949ebb0f8279e658"
+    },
+    {
+      "label": "smoke",
+      "command": [
+        "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+        "-B",
+        "tests/smoke_startup.py"
+      ],
+      "cwd": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/smoke/repo",
+      "exit_code": 0,
+      "seconds": 1.622,
+      "log": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/smoke.log",
+      "log_sha256": "6cb8faff8bfd56a5319e0bf3f165a114f43bf62eecf26e420e0082196600d9a6"
+    },
+    {
+      "label": "legacy",
+      "command": [
+        "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+        "-B",
+        "-c",
+        "import ipaddress,runpy,socket\nfrom unittest.mock import patch\nreal=socket.getaddrinfo\ndef offline(host,*args,**kwargs):\n    text=host.decode() if isinstance(host,bytes) else str(host)\n    if text in {\"localhost\",\"localhost.localdomain\"}: return real(\"127.0.0.1\",*args,**kwargs)\n    try: local=ipaddress.ip_address(text.split(\"%\",1)[0]).is_loopback\n    except ValueError: local=False\n    return real(host,*args,**kwargs) if local else []\nwith patch(\"socket.getaddrinfo\",offline): runpy.run_path(\"tests/_run_all.py\",run_name=\"__main__\")\n"
+      ],
+      "cwd": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/legacy/repo",
+      "exit_code": 0,
+      "seconds": 192.04,
+      "log": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/legacy.log",
+      "log_sha256": "a528ff3621ffef4c18ab0cb90739373e8688e083fec1786019fad3319214e1cb",
+      "summary": "180 passed, 0 failed"
+    },
+    {
+      "label": "meme",
+      "command": [
+        "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+        "-B",
+        "-m",
+        "pytest",
+        "-q",
+        "-rs",
+        "-p",
+        "no:cacheprovider",
+        "tests",
+        "--basetemp",
+        "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/meme/pytest-temp"
+      ],
+      "cwd": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/meme/repo/plugins/meme_stealer",
+      "exit_code": 0,
+      "seconds": 15.401,
+      "log": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/meme.log",
+      "log_sha256": "1eb24a54f491d0c424cebf3bbf7ff47747fc77355b90739d941c05854fe1ab76",
+      "summary": "654 passed, 2 skipped, 11 warnings in 14.27s"
+    },
+    {
+      "label": "ruff-changed",
+      "command": [
+        "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+        "-B",
+        "-m",
+        "ruff",
+        "check",
+        "--no-cache",
+        "--isolated",
+        "--select",
+        "E4,E7,E9,F",
+        "--ignore",
+        "E402",
+        "mohobot/persona_service.py",
+        "mohobot/services/keyword_editor.py",
+        "mohobot/web_panel/app.py",
+        "tests/test_keyword_editor.py",
+        "tests/test_keyword_editor_webui.py",
+        "tests/browser_keyword_editor.py",
+        "tests/_keyword_browser_checks.py"
+      ],
+      "cwd": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/ruff-changed/repo",
+      "exit_code": 0,
+      "seconds": 0.064,
+      "log": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/ruff-changed.log",
+      "log_sha256": "82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18"
+    },
+    {
+      "label": "ruff-repo",
+      "command": [
+        "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+        "-B",
+        "-m",
+        "ruff",
+        "check",
+        "--no-cache",
+        "--isolated",
+        "--select",
+        "E9,F63,F7",
+        "main.py",
+        "mohobot",
+        "plugins",
+        "review",
+        "scripts",
+        "tests"
+      ],
+      "cwd": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/ruff-repo/repo",
+      "exit_code": 0,
+      "seconds": 0.116,
+      "log": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/ruff-repo.log",
+      "log_sha256": "82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18"
+    },
+    {
+      "label": "ruff-meme",
+      "command": [
+        "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+        "-B",
+        "-m",
+        "ruff",
+        "check",
+        "--no-cache",
+        "--isolated",
+        "--select",
+        "E4,E7,E9,F",
+        "--ignore",
+        "E402",
+        "main.py",
+        "meme_stealer_core",
+        "tests"
+      ],
+      "cwd": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/ruff-meme/repo/plugins/meme_stealer",
+      "exit_code": 0,
+      "seconds": 0.064,
+      "log": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/ruff-meme.log",
+      "log_sha256": "82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18"
+    },
+    {
+      "label": "compile",
+      "command": [
+        "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+        "-m",
+        "compileall",
+        "-q",
+        "main.py",
+        "mohobot",
+        "plugins",
+        "review",
+        "scripts",
+        "tests"
+      ],
+      "cwd": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/compile/repo",
+      "exit_code": 0,
+      "seconds": 1.568,
+      "log": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/compile.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "label": "node-check",
+      "command": [
+        "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+        "-B",
+        "-c",
+        "from pathlib import Path\nimport subprocess,sys\nhtml=Path(\"mohobot/web_panel/static/index.html\").read_text(encoding=\"utf-8\")\nscript=html.split(\"<script>\",1)[1].split(\"</script>\",1)[0]\nsys.exit(subprocess.run([\"node\",\"--check\"],input=script,text=True).returncode)\n"
+      ],
+      "cwd": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/node-check/repo",
+      "exit_code": 0,
+      "seconds": 0.115,
+      "log": "/tmp/mohobot-pr215-p3-validation-i2r9ai1x/node-check.log",
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "browser": {
+    "full_report": "/tmp/mohobot-keyword-browser-_8d3fq5f/report.json",
+    "full_report_sha256": "a9958afe93ad8176f46e5746cd1e4bb7af6a696b157dfade35859fd82a5d14c7",
+    "browser_version": "Mozilla Firefox 160.0.1",
+    "browser_user_agent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0",
+    "scope": "Actual panel HTML and API wrappers; in-memory API; POSIX Firefox only; no live backend",
+    "expected_total": 36,
+    "passed": 36,
+    "total": 36,
+    "source_stable": true,
+    "tested_sources_sha256": {
+      "mohobot/web_panel/static/index.html": "aca503fd8d1899cec770bc4a9c4821366000e459d3470780443f1aef7458d4fc",
+      "tests/browser_keyword_editor.py": "04d2b7cf6275dc122a8e8daf3c1b186af3eda80d0334256f955f7c8c46e1baff",
+      "tests/_keyword_browser_checks.py": "e7431e28b3a9605fe37c789aea29ed800ecea58fe00c54857a5944aada29b587"
+    },
+    "cleanup": {
+      "http_closed": true,
+      "http_thread_stopped": true,
+      "bidi_closed": true,
+      "firefox_reaped": true,
+      "firefox_group_reaped": true
+    },
+    "exitcode": 0,
+    "probes": [
+      {
+        "name": "unchanged-no-put",
+        "passed": true
+      },
+      {
+        "name": "keyboard-tab-focus",
+        "passed": true
+      },
+      {
+        "name": "real-controls-numeric-order-multiline-add-move-delete-save",
+        "passed": true
+      },
+      {
+        "name": "blank-row-error-focus",
+        "passed": true
+      },
+      {
+        "name": "duplicate-row-error-focus",
+        "passed": true
+      },
+      {
+        "name": "hostile-html-remains-literal",
+        "passed": true
+      },
+      {
+        "name": "narrow-editor-fit",
+        "passed": true
+      },
+      {
+        "name": "409-retains-draft",
+        "passed": true
+      },
+      {
+        "name": "comparison-read-only",
+        "passed": true
+      },
+      {
+        "name": "explicit-latest-baseline-adoption",
+        "passed": true
+      },
+      {
+        "name": "server-row-error-focus",
+        "passed": true
+      },
+      {
+        "name": "quick-bot-switch-late-response-and-draft",
+        "passed": true
+      },
+      {
+        "name": "pending-save-keeps-later-edits",
+        "passed": true
+      },
+      {
+        "name": "followup-save-only-later-draft",
+        "passed": true
+      },
+      {
+        "name": "unknown-response-readback-no-duplicate-put",
+        "passed": true
+      },
+      {
+        "name": "unknown-mismatch-repeated-save-readonly",
+        "passed": true
+      },
+      {
+        "name": "clear-all-empty-array-save",
+        "passed": true
+      },
+      {
+        "name": "native-controls-newline-normalization-explicit",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-starts-once",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-switch-other-bot-available",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-reentry-no-duplicate",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-reentry-ack-reenables-save",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-reentry-further-edit-and-followup-save",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-no-duplicate-after-completion",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-other-bot-draft-and-server-isolation",
+        "passed": true
+      },
+      {
+        "name": "leading-lf-literal-config-load",
+        "passed": true
+      },
+      {
+        "name": "leading-lf-literal-reorder-rerender",
+        "passed": true
+      },
+      {
+        "name": "leading-lf-first-content-line-keyboard-edit",
+        "passed": true
+      },
+      {
+        "name": "leading-lf-literal-edit-reorder-save-exact-payload",
+        "passed": true
+      },
+      {
+        "name": "legacy-cr-crlf-newline-key-load-keeps-raw-model",
+        "passed": true
+      },
+      {
+        "name": "legacy-cr-crlf-newline-key-noop-no-put",
+        "passed": true
+      },
+      {
+        "name": "legacy-cr-crlf-newline-key-reorder-save-raw-payload",
+        "passed": true
+      },
+      {
+        "name": "legacy-cr-crlf-newline-key-unrelated-edit-preserves-raw",
+        "passed": true
+      },
+      {
+        "name": "configuration-503-preserves-draft-and-prevents-writes",
+        "passed": true
+      },
+      {
+        "name": "configuration-503-explicit-reload-restores-draft-and-save",
+        "passed": true
+      },
+      {
+        "name": "actual-api-wrappers-unchanged-no-real-api-http",
+        "passed": true
+      }
+    ],
+    "screenshots": [
+      {
+        "path": "/tmp/mohobot-keyword-browser-_8d3fq5f/desktop.png",
+        "sha256": "44ea06711496ea38666fa6c220faf997a0c8d60cb2364170dde39d40d91d5d1a"
+      },
+      {
+        "path": "/tmp/mohobot-keyword-browser-_8d3fq5f/narrow.png",
+        "sha256": "3ecf5f796fe3b56e61bac0528cfbe34881073d1111a6cb92853c8788a995fec9"
+      }
+    ],
+    "http_requests": [
+      [
+        "GET",
+        "/"
+      ],
+      [
+        "GET",
+        "/favicon.ico"
+      ]
+    ]
+  },
+  "limits": [
+    "Native Firefox 160.0.1 on Linux only; no Windows/macOS/other browser acceptance claimed",
+    "Meme skips: git history unavailable in data-free copy; optional umap is not installed",
+    "Root/targeted Pydantic and websockets deprecations; meme Pillow getdata deprecation",
+    "No live backend, bot, LLM, production configuration or K1 runtime wiring tested",
+    "Absolute temporary paths are this-run artifacts; repository browser CLI has no dependency on them"
+  ]
+}
