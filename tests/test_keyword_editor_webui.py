@@ -78,20 +78,36 @@ const rows = () => state().entries;
 const calls = [];
 let bots, beforePut = null, beforeGet = null;
 const token = (id, entries) => id + ':' + JSON.stringify(entries);
+const runtimeToken = bot => 'runtime-v1:' + token(bot.id, bot.entries) + ':' +
+  (bot.config.keyword_replies_enabled === true ? '1' : '0');
+function runtimeView(id) {
+  const bot = bots.get(id);
+  const enabled = bot.config.keyword_replies_enabled === true;
+  return {version: 1, supported: true, enabled, baseline: runtimeToken(bot),
+    status: bot.runtimeStatus || 'active', applied: (bot.runtimeStatus || 'active') === 'active',
+    message: bot.runtimeMessage || '关键词运行时已接入；启用后对本 Bot 生效。'};
+}
 function read(id) {
   const bot = bots.get(id);
   return {...clone(bot.config), keyword_replies: Object.fromEntries(bot.entries.map(row => [row.keyword, row.reply])),
-    keyword_reply_editor: {version: 1, editable: true, entries: clone(bot.entries), baseline: token(id, bot.entries)}};
+    keyword_reply_editor: {version: 1, editable: true, entries: clone(bot.entries), baseline: token(id, bot.entries)},
+    keyword_reply_runtime: runtimeView(id)};
 }
 function apply(id, body) {
   const bot = bots.get(id);
-  if (Object.hasOwn(body, 'keyword_reply_entries')) {
-    if (body.keyword_reply_baseline !== token(id, bot.entries))
-      return response({detail: {message: '关键词内容或顺序已改变', field: 'keyword_reply_baseline'}}, 409);
-    bot.entries = clone(body.keyword_reply_entries);
+  if (Object.hasOwn(body, 'keyword_reply_entries') && body.keyword_reply_baseline !== token(id, bot.entries))
+    return response({detail: {message: '关键词内容或顺序已改变', field: 'keyword_reply_baseline'}}, 409);
+  if (Object.hasOwn(body, 'keyword_reply_activation')) {
+    const activation = body.keyword_reply_activation;
+    if (!activation || activation.version !== 1 || typeof activation.enabled !== 'boolean' ||
+        activation.baseline !== runtimeToken(bot))
+      return response({detail: {message: '启用状态已改变', field: 'keyword_reply_activation'}}, 409);
+    bot.config.keyword_replies_enabled = activation.enabled;
   }
+  if (Object.hasOwn(body, 'keyword_reply_entries')) bot.entries = clone(body.keyword_reply_entries);
   Object.assign(bot.config, clone(body.data));
-  return response({status: 'ok', keyword_reply_editor: read(id).keyword_reply_editor});
+  return response({status: 'ok', keyword_reply_editor: read(id).keyword_reply_editor,
+    keyword_reply_runtime: read(id).keyword_reply_runtime});
 }
 context.api = async (path, options = {}) => {
   calls.push({path, method: options.method || 'GET', body: options.body && clone(options.body)});
@@ -107,11 +123,16 @@ context.api = async (path, options = {}) => {
   return response(read(id));
 };
 const puts = () => calls.filter(call => call.method === 'PUT');
-async function reset(entries = [{keyword: '10', reply: '  第一行,\n第二行[CQ:at,qq=1]  '}, {keyword: '2', reply: '后项'}]) {
-  bots = new Map(['bot_001', 'bot_002'].map(id => [id, {entries: clone(entries), config: {
+async function reset(entries = [{keyword: '10', reply: '  第一行,\n第二行[CQ:at,qq=1]  '}, {keyword: '2', reply: '后项'}], options = {}) {
+  bots = new Map(['bot_001', 'bot_002'].map(id => [id, {id, entries: clone(entries), runtimeStatus: 'active', config: {
     bot_id: id, nickname: id, persona_id: 'persona_001', command_prefix: '/', enabled: true,
-    touch_replies: ['  keep unchanged  '], tts_enabled: false, tts_voice_id: '',
+    keyword_replies_enabled: false, touch_replies: ['  keep unchanged  '], tts_enabled: false, tts_voice_id: '',
   }}]));
+  const extra = options.bot1 || {};
+  const first = bots.get('bot_001');
+  if (extra.runtimeStatus) first.runtimeStatus = extra.runtimeStatus;
+  if (extra.runtimeMessage) first.runtimeMessage = extra.runtimeMessage;
+  if (extra.config) Object.assign(first.config, clone(extra.config));
   beforePut = beforeGet = null;
   calls.length = 0;
   run('botConfigDrafts.clear(); keywordEditorState = null; ++botConfigGeneration; ++pageRequestGeneration;');
@@ -367,6 +388,267 @@ async function reset(entries = [{keyword: '10', reply: '  第一行,\n第二行[
   assert.equal(puts().length, 1);
   assert.equal(rows()[0].reply, 'not committed');
   assert.match(status(), /不会自动重写/);
+
+  // Runtime activation is a separate explicit switch with its own baseline.
+  await reset();
+  assert.equal(state().runtimeSupported, true);
+  assert.equal(document.getElementById('keyword-runtime-enabled').checked, false);
+  context.updateKeywordRuntime(true);
+  assert.equal(state().runtimeEnabled, true);
+  assert.match(document.getElementById('keyword-runtime-status').textContent, /草稿将启用，尚未保存/);
+  await context.saveBotConfig();
+  let activationBody = puts().pop().body;
+  assert.deepEqual(Object.keys(activationBody.keyword_reply_activation).sort(), ['baseline', 'enabled', 'version']);
+  assert.equal(activationBody.keyword_reply_activation.enabled, true);
+  assert.equal(activationBody.keyword_reply_entries, undefined, 'enabling alone must not rewrite rules');
+  assert.equal(bots.get('bot_001').config.keyword_replies_enabled, true);
+  assert.deepEqual(bots.get('bot_001').entries.map(row => row.keyword), ['10', '2']);
+  assert.match(document.getElementById('keyword-runtime-status').textContent, /关键词运行时已接入/);
+  await context.saveBotConfig();
+  assert.equal(puts().length, 1, 'a saved switch must not be written again');
+
+  // A rule edit while enabled and a later disable both keep the rules.
+  context.updateKeywordEntry(0, 'reply', 'enabled edit');
+  await context.saveBotConfig();
+  assert.equal(Object.hasOwn(puts().pop().body, 'keyword_reply_activation'), false);
+  assert.equal(bots.get('bot_001').entries[0].reply, 'enabled edit');
+  context.updateKeywordRuntime(false);
+  await context.saveBotConfig();
+  activationBody = puts().pop().body;
+  assert.equal(activationBody.keyword_reply_activation.enabled, false);
+  assert.deepEqual(bots.get('bot_001').entries.map(row => row.reply), ['enabled edit', '后项']);
+  assert.equal(bots.get('bot_001').config.keyword_replies_enabled, false);
+
+  // Enabling and editing rules in one save sends one joint request.
+  context.updateKeywordRuntime(true);
+  context.updateKeywordEntry(1, 'keyword', 'renamed-while-enabling');
+  await context.saveBotConfig();
+  activationBody = puts().pop().body;
+  assert.ok(activationBody.keyword_reply_entries.some(row => row.keyword === 'renamed-while-enabling'));
+  assert.equal(activationBody.keyword_reply_activation.enabled, true);
+  assert.equal(bots.get('bot_001').config.keyword_replies_enabled, true);
+  assert.ok(bots.get('bot_001').entries.some(row => row.keyword === 'renamed-while-enabling'));
+
+  // Save acknowledgements only confirm the submitted switch, never later edits.
+  const setRuntime = enabled => {
+    const control = document.getElementById('keyword-runtime-enabled');
+    control.checked = enabled;
+    context.updateKeywordRuntime(control.checked);
+  };
+  for (const outcome of ['ok', 'unknown']) {
+    for (const initialEnabled of [false, true]) {
+      for (const submitted of ['rules', 'activation']) {
+        await reset(undefined, {bot1: {config: {keyword_replies_enabled: initialEnabled}}});
+        const savedEnabled = submitted === 'activation' ? !initialEnabled : initialEnabled;
+        if (submitted === 'activation') setRuntime(savedEnabled);
+        else context.updateKeywordEntry(0, 'reply', 'submitted rules');
+        const completion = deferred();
+        const readStarted = deferred();
+        const readCompletion = deferred();
+        beforePut = async (id, body) => {
+          await completion.promise;
+          const saved = apply(id, body);
+          if (outcome === 'unknown') throw new TypeError('acknowledgement lost');
+          return saved;
+        };
+        const inFlight = context.saveBotConfig();
+        assert.equal(state().saving, true);
+        assert.equal(puts().length, 1);
+        assert.equal(!!puts()[0].body.keyword_reply_activation, submitted === 'activation');
+        if (submitted === 'activation') {
+          select.value = 'bot_002';
+          await context.loadBotConfig();
+          assert.equal(document.getElementById('keyword-runtime-enabled').checked, false);
+          select.value = 'bot_001';
+          await context.loadBotConfig();
+        }
+        setRuntime(!savedEnabled);
+        const focused = document.getElementById('keyword-reply-0');
+        focused.focus();
+        focused.setSelectionRange(1, 3, 'backward');
+        if (outcome === 'unknown') beforeGet = async id => {
+          const latest = response(read(id));
+          readStarted.resolve();
+          await readCompletion.promise;
+          return latest;
+        };
+        completion.resolve();
+        if (outcome === 'unknown') {
+          await readStarted.promise;
+          assert.ok(state().pending, 'unknown PUT must be read back before confirmation');
+          // Edits during the confirming GET also belong to the next save.
+          setRuntime(savedEnabled);
+          setRuntime(!savedEnabled);
+          readCompletion.resolve();
+        }
+        await inFlight;
+        const label = [outcome, initialEnabled, submitted].join('/');
+        assert.equal(puts().length, 1, label + ': readback cannot duplicate the PUT');
+        assert.equal(state().pending, null, label);
+        assert.equal(state().originalRuntimeEnabled, savedEnabled, label);
+        assert.equal(state().runtimeView.enabled, savedEnabled, label);
+        assert.equal(state().runtimeBaseline, runtimeToken(bots.get('bot_001')), label);
+        assert.equal(bots.get('bot_001').config.keyword_replies_enabled, savedEnabled, label);
+        assert.equal(state().runtimeEnabled, !savedEnabled, label + ': keep the later draft');
+        assert.equal(state().runtimeEdited, true, label + ': keep later explicit intent');
+        assert.equal(document.getElementById('keyword-runtime-enabled').checked, !savedEnabled, label);
+        assert.equal(run('keywordRuntimeChanged(keywordEditorState)'), true, label);
+        assert.equal(run('botDraftChanged(keywordEditorState)'), true, label);
+        assert.match(status(), /后续编辑/, label);
+        const currentFocus = document.getElementById('keyword-reply-0');
+        assert.equal(document.activeElement, currentFocus, label);
+        assert.deepEqual([currentFocus.selectionStart, currentFocus.selectionEnd, currentFocus.selectionDirection],
+          [1, 3, 'backward'], label);
+        const baseline = state().runtimeBaseline;
+        await context.saveBotConfig();
+        assert.equal(puts().length, 2, label + ': a second save must send the later activation');
+        assert.deepEqual(puts()[1].body, {data: {}, keyword_reply_activation: {
+          version: 1, enabled: !savedEnabled, baseline,
+        }}, label);
+        assert.equal(bots.get('bot_001').config.keyword_replies_enabled, !savedEnabled, label);
+        assert.equal(bots.get('bot_002').config.keyword_replies_enabled, false, label);
+        assert.equal(state().runtimeEnabled, !savedEnabled, label);
+        assert.equal(state().originalRuntimeEnabled, !savedEnabled, label);
+        assert.equal(document.getElementById('keyword-runtime-enabled').checked, !savedEnabled, label);
+        assert.equal(state().runtimeEdited, false, label);
+        assert.equal(run('botDraftChanged(keywordEditorState)'), false, label);
+        await context.saveBotConfig();
+        assert.equal(puts().length, 2, label + ': confirmed drafts must not write again');
+      }
+    }
+  }
+
+  // An explicit same-value disable of an invalid stored switch is still an edit.
+  await reset(undefined, {bot1: {runtimeStatus: 'invalid'}});
+  field('nickname').value = 'submitted nickname';
+  const invalidCompletion = deferred();
+  beforePut = async (id, body) => { await invalidCompletion.promise; return apply(id, body); };
+  const invalidSave = context.saveBotConfig();
+  context.disableInvalidKeywordRuntime();
+  invalidCompletion.resolve();
+  await invalidSave;
+  assert.equal(state().runtimeEnabled, false);
+  assert.equal(state().runtimeEdited, true);
+  assert.equal(run('keywordRuntimeChanged(keywordEditorState)'), true);
+  assert.equal(document.getElementById('keyword-runtime-enabled').checked, false);
+  await context.saveBotConfig();
+  assert.equal(puts().length, 2);
+  assert.equal(puts()[1].body.keyword_reply_activation.enabled, false);
+  assert.equal(state().runtimeEdited, false);
+  assert.equal(run('botDraftChanged(keywordEditorState)'), false);
+
+  // A later same-value action survives even when the submitted disable repairs invalid state.
+  await reset(undefined, {bot1: {runtimeStatus: 'invalid'}});
+  context.disableInvalidKeywordRuntime();
+  const explicitDisableCompletion = deferred();
+  beforePut = async (id, body) => {
+    await explicitDisableCompletion.promise;
+    apply(id, body);
+    bots.get(id).runtimeStatus = 'disabled';
+    return response({status: 'ok', keyword_reply_editor: read(id).keyword_reply_editor,
+      keyword_reply_runtime: runtimeView(id)});
+  };
+  const explicitDisableSave = context.saveBotConfig();
+  context.disableInvalidKeywordRuntime();
+  explicitDisableCompletion.resolve();
+  await explicitDisableSave;
+  assert.equal(puts().length, 1);
+  assert.equal(puts()[0].body.keyword_reply_activation.enabled, false);
+  assert.equal(state().runtimeEdited, true, 'same-value edits after the snapshot still have their own intent');
+  assert.equal(state().runtimeView.status, 'disabled');
+  assert.equal(state().runtimeEnabled, false);
+  assert.equal(state().originalRuntimeEnabled, false);
+  assert.equal(document.getElementById('keyword-runtime-enabled').checked, false);
+  assert.equal(run('botDraftChanged(keywordEditorState)'), false, 'already-satisfied intent needs no further PUT');
+  await context.saveBotConfig();
+  assert.equal(puts().length, 1);
+
+  // Invalid legacy rules block enabling client-side; drafts and rules stay untouched.
+  await reset([{keyword: '', reply: 'legacy'}]);
+  context.updateKeywordRuntime(true);
+  await context.saveBotConfig();
+  assert.equal(puts().length, 0);
+  assert.match(status(), /启用前请先修复第 1 条/);
+  assert.equal(rows()[0].keyword, '');
+  assert.equal(state().runtimeEnabled, true);
+  assert.equal(bots.get('bot_001').config.keyword_replies_enabled, false);
+
+  // An already-active invalid runtime can be turned off without repairing rules.
+  await reset([{keyword: '', reply: 'legacy'}],
+    {bot1: {runtimeStatus: 'invalid', config: {keyword_replies_enabled: true}}});
+  assert.equal(document.getElementById('keyword-runtime-enabled').checked, true);
+  const disableInvalid = action('disableInvalidKeywordRuntime');
+  assert.ok(disableInvalid, 'invalid runtime must offer the keep-rules-disable action');
+  disableInvalid.focus();
+  await context.disableInvalidKeywordRuntime();
+  assert.equal(document.getElementById('keyword-runtime-enabled').checked, false);
+  assert.equal(state().runtimeEnabled, false);
+  await context.saveBotConfig();
+  activationBody = puts().pop().body;
+  assert.equal(activationBody.keyword_reply_activation.enabled, false);
+  assert.deepEqual(bots.get('bot_001').entries, [{keyword: '', reply: 'legacy'}]);
+  assert.equal(bots.get('bot_001').config.keyword_replies_enabled, false);
+
+  // A concurrent activation keeps the draft, then adopts the newest baseline.
+  await reset();
+  context.updateKeywordRuntime(true);
+  bots.get('bot_001').config.keyword_replies_enabled = true;
+  await context.saveBotConfig();
+  assert.equal(puts().length, 1);
+  assert.match(status(), /其他请求/);
+  assert.equal(state().runtimeEnabled, true, 'conflicting draft must be kept');
+  assert.equal(bots.get('bot_001').config.keyword_replies_enabled, true);
+  await context.compareLatestKeywords();
+  assert.match(document.getElementById('keyword-replies-editor').textContent, /最新开关：启用/);
+  context.acceptLatestKeywordBaseline();
+  assert.equal(state().runtimeEnabled, true);
+  await context.saveBotConfig();
+  assert.equal(puts().length, 1, 'adopting an identical baseline must not write');
+  context.updateKeywordRuntime(false);
+  await context.saveBotConfig();
+  activationBody = puts().pop().body;
+  assert.equal(activationBody.keyword_reply_activation.enabled, false);
+  assert.equal(bots.get('bot_001').config.keyword_replies_enabled, false);
+
+  // A committed activation whose response was lost is confirmed by reading back.
+  await reset();
+  context.updateKeywordRuntime(true);
+  beforePut = (id, body) => { apply(id, body); throw new TypeError('acknowledgement lost'); };
+  await context.saveBotConfig();
+  assert.equal(puts().length, 1);
+  assert.equal(state().pending, null);
+  assert.match(status(), /回读确认/);
+  assert.equal(state().runtimeEnabled, true);
+  assert.equal(bots.get('bot_001').config.keyword_replies_enabled, true);
+  await context.saveBotConfig();
+  assert.equal(puts().length, 1);
+
+  // An older server without runtime capability cannot enable anything.
+  await reset();
+  run('botConfigDrafts.clear(); keywordEditorState = null;');
+  beforeGet = id => { const old = read(id); delete old.keyword_reply_runtime; return response(old); };
+  await context.loadBotConfig();
+  assert.equal(state().runtimeSupported, false);
+  assert.ok(Object.hasOwn(document.getElementById('keyword-runtime-enabled').attributes, 'disabled'),
+    'the runtime switch must be disabled without server capability');
+  assert.match(document.getElementById('keyword-runtime-status').textContent, /未接入关键词运行时/);
+  context.updateKeywordRuntime(true);
+  await context.saveBotConfig();
+  assert.equal(puts().length, 0);
+  assert.equal(bots.get('bot_001').config.keyword_replies_enabled, false);
+
+  // Runtime drafts stay isolated per Bot across rapid selection changes.
+  await reset();
+  context.updateKeywordRuntime(true);
+  select.value = 'bot_002';
+  await context.loadBotConfig();
+  assert.equal(state().runtimeEnabled, false);
+  assert.equal(document.getElementById('keyword-runtime-enabled').checked, false);
+  select.value = 'bot_001';
+  await context.loadBotConfig();
+  assert.equal(state().runtimeEnabled, true);
+  assert.equal(document.getElementById('keyword-runtime-enabled').checked, true);
+  assert.match(document.getElementById('keyword-runtime-status').textContent, /草稿将启用/);
 
   // Unsupported protocol is visibly read-only while unrelated field saves still work.
   await reset();
