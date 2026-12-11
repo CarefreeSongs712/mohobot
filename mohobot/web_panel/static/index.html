@@ -1722,6 +1722,7 @@ function updateKeywordRuntime(enabled) {
   }
   state.runtimeEnabled = enabled;
   state.runtimeEdited = true;
+  ++state.runtimeEditVersion;
   state.message = '';
   state.error = false;
   captureBotConfigDraft();
@@ -1926,20 +1927,19 @@ function confirmBotSave(state, snapshot, view, runtime) {
     state.baseline = view.baseline;
   }
   if (keywordRuntimeSupported(runtime)) {
-    // A rules save also changes the runtime baseline that binds rules + switch.
+    // Advance the server baseline without replacing switch edits made in flight.
+    const laterRuntimeEdit = state.runtimeEditVersion !== snapshot.runtimeEditVersion;
+    const keepRuntimeDraft = laterRuntimeEdit || (snapshot.activation === null && keywordRuntimeChanged(state));
+    state.originalRuntimeEnabled = runtime.enabled;
     state.runtimeBaseline = runtime.baseline;
     state.runtimeView = copyBotValue(runtime);
     state.runtimeSupported = true;
-    if (snapshot.activation === null) state.runtimeEnabled = runtime.enabled;
-  }
-  if (snapshot.activation !== null) {
-    state.originalRuntimeEnabled = snapshot.activation.enabled;
-    state.runtimeBaseline = runtime.baseline;
-    state.runtimeView = copyBotValue(runtime);
-    state.runtimeEdited = false;
+    if (!keepRuntimeDraft) state.runtimeEnabled = runtime.enabled;
+    if (snapshot.activation !== null && !laterRuntimeEdit) state.runtimeEdited = false;
   }
   state.pending = null;
   state.latest = null;
+  if (botDraftIsCurrent(state)) document.getElementById('keyword-runtime-enabled').checked = state.runtimeEnabled;
   botDraftMessage(state, botDraftChanged(state) ? '本次提交已保存；仍有后续编辑尚未保存。' : 'Bot 配置已保存。');
 }
 async function verifyUnknownBotSave(state) {
@@ -2009,7 +2009,8 @@ async function loadBotConfig() {
         runtimeEnabled: b.keyword_reply_runtime?.enabled === true,
         originalRuntimeEnabled: b.keyword_reply_runtime?.enabled === true,
         runtimeBaseline: b.keyword_reply_runtime?.baseline,
-        runtimeView: b.keyword_reply_runtime ? copyBotValue(b.keyword_reply_runtime) : null, runtimeEdited: false,
+        runtimeView: b.keyword_reply_runtime ? copyBotValue(b.keyword_reply_runtime) : null,
+        runtimeEdited: false, runtimeEditVersion: 0,
         saving: false, pending: null, latest: null, message: '', error: false};
       botConfigDrafts.set(botId, state);
     }
@@ -2178,6 +2179,7 @@ async function saveBotConfig() {
   }
   const snapshot = {
     data,
+    runtimeEditVersion: state.runtimeEditVersion,
     entries: keywordsChanged ? copyKeywordRows(state.entries) : null,
     activation: runtimeChanged ? {
       version: 1, enabled: state.runtimeEnabled, baseline: state.runtimeBaseline,

@@ -854,7 +854,10 @@ class WebPanel:
                                            keyword_reply_baseline=body.keyword_reply_baseline)
                         if activation_requested:
                             options["keyword_reply_activation"] = body.keyword_reply_activation
-                        cfg = await self._persona_service.update_bot_config(bot_id, body.data, **options)
+                        saved = await self._persona_service.update_bot_config_with_snapshot(
+                            bot_id, body.data, **options,
+                        )
+                        cfg = saved.config
                     else:
                         # Keep the legacy two-argument delegation contract.
                         await self._persona_service.update_bot_config(bot_id, body.data)
@@ -878,11 +881,11 @@ class WebPanel:
                     # instead of a baseline the client already replaced.
                     if self._keyword_runtime is not None:
                         result["keyword_reply_runtime"] = self._keyword_runtime.view(
-                            bot_id, cfg, cfg.keyword_replies_enabled,
+                            bot_id, cfg, saved.stored_keyword_replies_enabled,
                         )
                     else:
                         result["keyword_reply_runtime"] = build_keyword_reply_runtime(
-                            bot_id, cfg, cfg.keyword_replies_enabled,
+                            bot_id, cfg, saved.stored_keyword_replies_enabled,
                         )
                     return result
                 return {"status": "ok"}

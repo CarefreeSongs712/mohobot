@@ -1,8 +1,8 @@
 # #210 K1：每 Bot 关键词运行时与显式启用规格
 
-> 状态：已实现·本地验收（未推送、未合并） · 日期：2026-12-09 · 交付：本地分支 `feat/issue210-keyword-runtime`，不等于发布或生产变更。
+> 状态：已实现·待合入（PR 评审中） · 日期：2026-12-09（2026-12-12 更新） · 交付：[PR #217](https://github.com/CarefreeSongs712/mohobot/pull/217)，分支 `feat/issue210-keyword-runtime`，不等于发布或生产变更。
 > 核对基线：`dev@1bd570316d7d8d7aead84dc0e08359967b71f283`；依赖 [PR #215](https://github.com/CarefreeSongs712/mohobot/pull/215) 的 `92cb7b8e8245d2927193565fc9bd7039a444a31f`。
-> 验收：[2026-12-09 K1 运行时验收](../../validation/2026-12-09-issue210-keyword-runtime.md)。
+> 验收：[2026-12-09 K1 运行时验收](../../validation/2026-12-09-issue210-keyword-runtime.md)；[2026-12-12 PR217 两项 P2 修复验收](../../validation/2026-12-12-pr217-review-fixes.md)。
 > 关联：[Issue #210](https://github.com/CarefreeSongs712/mohobot/issues/210)，重点覆盖 K1 / A20。本文批准与实现均不代表合并、发布或操作生产配置。
 
 ## 1. 用户故事与本轮范围

@@ -12,6 +12,7 @@ import os
 import re
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
@@ -31,6 +32,14 @@ from mohobot.services.keyword_runtime import (
 DEFAULT_PERSONA_ID = "persona_001"
 DEFAULT_PERSONA_CONTENT = "你是 Mohobot，一个有用的 AI 助手。"
 _KEYWORD_REPLY_UNSET = object()
+
+
+@dataclass(frozen=True)
+class BotConfigUpdateSnapshot:
+    """Config and raw keyword switch from one completed save transaction."""
+
+    config: BotConfig
+    stored_keyword_replies_enabled: object
 
 
 class BotConfigNotFoundError(ValueError):
@@ -343,6 +352,24 @@ class PersonaService:
         keyword_reply_baseline=_KEYWORD_REPLY_UNSET,
         keyword_reply_activation=_KEYWORD_REPLY_UNSET,
     ) -> BotConfig:
+        snapshot = await self.update_bot_config_with_snapshot(
+            bot_id, data,
+            keyword_reply_entries=keyword_reply_entries,
+            keyword_reply_baseline=keyword_reply_baseline,
+            keyword_reply_activation=keyword_reply_activation,
+        )
+        return snapshot.config
+
+    async def update_bot_config_with_snapshot(
+        self,
+        bot_id: str,
+        data: dict,
+        *,
+        keyword_reply_entries=_KEYWORD_REPLY_UNSET,
+        keyword_reply_baseline=_KEYWORD_REPLY_UNSET,
+        keyword_reply_activation=_KEYWORD_REPLY_UNSET,
+    ) -> BotConfigUpdateSnapshot:
+        """Save and return the raw switch without a second, racy disk read."""
         async with self.lock:
             if not isinstance(data, dict):
                 raise ValueError("bot配置必须是对象")
@@ -452,10 +479,16 @@ class PersonaService:
                 instance = self._bot_manager.get(bot_id)
                 if instance is not None:
                     instance.config = cfg
+                snapshot = BotConfigUpdateSnapshot(
+                    config=cfg,
+                    stored_keyword_replies_enabled=copy.deepcopy(
+                        replacement_enabled if activation_requested else current_enabled
+                    ),
+                )
 
             if has_changes:
                 self.invalidate_references()
-            return cfg
+            return snapshot
 
     def resolve_bot(self, bot_config: BotConfig) -> dict:
         return self.resolve(bot_config)

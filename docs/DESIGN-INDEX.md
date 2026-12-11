@@ -4,7 +4,7 @@
 
 > 核对基点：2026-12-05（Asia/Shanghai），`dev` = `dbecd02ef8891f48284844199ca10549b8704154`，`main` = `47a42bc4f32d4c9822a75c35d23fb69809aa6047`，内容树一致。状态来源：文档状态行、Git 远端与合并历史、GitHub issue/PR；新增文档的提交不代表功能实施获批。
 
-> 本次增量登记：2026-12-07，增加 #210 关键词编辑单元；基线为 `dev@1bd570316d7d8d7aead84dc0e08359967b71f283`。已提交 [PR #215](https://github.com/CarefreeSongs712/mohobot/pull/215) 至 `dev`，尚未合入，验收见[本地记录](validation/2026-12-07-issue210-keyword-editor.md)；后续重绘键盘焦点修复及验收见[本地记录](validation/2026-12-09-pr215-focus.md)。2026-12-09 增加 #210 K1 关键词运行时规格的本地实现登记（分支 `feat/issue210-keyword-runtime`，未推送、无 PR），验收见[本地记录](validation/2026-12-09-issue210-keyword-runtime.md)；不据此重定其他历史条目或其他分支的远端状态。
+> 本次增量登记：2026-12-07，增加 #210 关键词编辑单元；基线为 `dev@1bd570316d7d8d7aead84dc0e08359967b71f283`。已提交 [PR #215](https://github.com/CarefreeSongs712/mohobot/pull/215) 至 `dev`，尚未合入，验收见[本地记录](validation/2026-12-07-issue210-keyword-editor.md)；后续重绘键盘焦点修复及验收见[本地记录](validation/2026-12-09-pr215-focus.md)。2026-12-09 增加 #210 K1 关键词运行时规格，实现已提交 [PR #217](https://github.com/CarefreeSongs712/mohobot/pull/217)（分支 `feat/issue210-keyword-runtime`，base 为 PR215 分支，尚未合入），初次验收见[本地记录](validation/2026-12-09-issue210-keyword-runtime.md)；2026-12-12 补充[两项 P2 修复验收](validation/2026-12-12-pr217-review-fixes.md)。不据此重定其他历史条目或其他分支的远端状态。
 
 ## 状态口径
 
@@ -42,7 +42,7 @@
 | [superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md](superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md) | 设计 | 已实现·已合入 | 2026-12-01 | [#204](https://github.com/CarefreeSongs712/mohobot/pull/204)、[#205](https://github.com/CarefreeSongs712/mohobot/pull/205) | 2026-12-03 合入 dev：市场指南/作者要求/包校验与文档治理；本次只校准状态行，保留历史正文 |
 | [superpowers/specs/2026-12-04-status-card-browser-design.md](superpowers/specs/2026-12-04-status-card-browser-design.md) | 设计提案 | 提案（未实施） | 2026-12-04（12-05 更新） | main `47a42bc` / dev `dbecd02` | P2 后续功能；当前故障、资源增长、新闻与数据护栏、持久化优先。归属结合 #207 确认，具体浏览器设计尚未批准 |
 | [superpowers/specs/2026-12-07-issue210-keyword-editor-design.md](superpowers/specs/2026-12-07-issue210-keyword-editor-design.md) | 设计规格 | 已实现·待合入（PR 评审中） | 2026-12-07 | #210 · [PR #215](https://github.com/CarefreeSongs712/mohobot/pull/215) → `dev` | S1 关键词有序编辑、同字段冲突保护与 Bot 草稿隔离；[验收记录](validation/2026-12-07-issue210-keyword-editor.md)。2026-12-09 增补重绘键盘焦点（规格 §8），[验收记录](validation/2026-12-09-pr215-focus.md)。插件通用 schema 和敏感字段协议留后续 |
-| [superpowers/specs/2026-12-09-issue210-keyword-runtime-design.md](superpowers/specs/2026-12-09-issue210-keyword-runtime-design.md) | 设计规格 | 已实现·本地验收（未推送） | 2026-12-09 | #210 · 本地分支 `feat/issue210-keyword-runtime`（基于 PR #215 head `92cb7b8e8245d2927193565fc9bd7039a444a31f`） | K1 每 Bot 关键词运行时：默认关闭、显式启用、运行时基线与 service→file 锁内联合事务；旧字典协议保留磁盘开关；[验收记录](validation/2026-12-09-issue210-keyword-runtime.md)。未 push、未开 PR、未合并 |
+| [superpowers/specs/2026-12-09-issue210-keyword-runtime-design.md](superpowers/specs/2026-12-09-issue210-keyword-runtime-design.md) | 设计规格 | 已实现·待合入（PR 评审中） | 2026-12-09（12-12 更新） | #210 · [PR #217](https://github.com/CarefreeSongs712/mohobot/pull/217) → PR #215 分支（基线 `92cb7b8e8245d2927193565fc9bd7039a444a31f`） | K1 每 Bot 关键词运行时：默认关闭、显式启用、运行时基线与 service→file 锁内联合事务；旧字典协议保留磁盘开关；[初次验收](validation/2026-12-09-issue210-keyword-runtime.md)、[保存期间草稿和事务快照修复验收](validation/2026-12-12-pr217-review-fixes.md)。尚未合入 |
 
 说明：`2026-11-30-n1-n2-maintenance-barriers-design.md` 目前只存在于本地候选分支 `bugfix/release201-n1-n2-maintenance`（`4dc1dd1`），未推送、无 PR、未进入 `dev`；该分支推送并开 PR 后再按「已实现·待合入」登记，合入后转为「已实现·已合入」。
 

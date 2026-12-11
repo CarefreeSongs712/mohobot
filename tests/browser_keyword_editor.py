@@ -37,7 +37,7 @@ from _keyword_browser_checks import (
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "mohobot/web_panel/static/index.html"
-EXPECTED_PROBES = 50
+EXPECTED_PROBES = 54
 
 
 class BiDi:

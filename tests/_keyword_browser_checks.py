@@ -1,4 +1,4 @@
-"""Original 34 browser probes, two configuration-error checks, eight runtime checks, and six focus checks.
+"""Original 34 browser probes, two configuration-error checks, 12 runtime checks, and six focus checks.
 
 Only browser_keyword_editor.py executes these; no production imports or temp harnesses.
 """
@@ -983,6 +983,105 @@ async def runtime_acceptance(b, report):
         and len(disabled["entries"]) == 2,
         {"persisted": persisted, "entries": disabled["entries"]},
     )
+
+    for initial_enabled in (False, True):
+        for outcome in ("ok", "unknown"):
+            await b.ev("botConfigDrafts.clear();keywordEditorState=null;true")
+            await b.ev(SETUP)
+            if initial_enabled:
+                await b.ev(
+                    "(async()=>{fake.configs.bot_001.keyword_replies_enabled=true;"
+                    "++fake.serial;botConfigDrafts.clear();keywordEditorState=null;"
+                    "await loadBotConfig();return true})()"
+                )
+            await b.fill("#keyword-reply-0", "rules submitted before switch edit")
+            await b.ev('fake.mode="hold";true')
+            await b.click("#config-bot-save")
+            in_flight = await snap()
+            await b.click("#keyword-runtime-enabled")
+            later_draft = await snap()
+            readback_draft = None
+            if outcome == "unknown":
+                await b.ev(
+                    'fake.mode="unknown";fake.loadHolds.bot_001=true;'
+                    "fake.resolvers.bot_001();true"
+                )
+                for _ in range(80):
+                    if await b.ev("typeof fake.loadResolvers.bot_001==='function'"):
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    raise AssertionError("Timed out waiting for unknown-save readback")
+                # Native edits during the confirming GET must also survive its response.
+                await b.click("#keyword-runtime-enabled")
+                await b.click("#keyword-runtime-enabled")
+                readback_draft = await snap()
+                await b.ev(
+                    'fake.mode="ok";fake.loadHolds.bot_001=false;'
+                    "fake.loadResolvers.bot_001();true"
+                )
+            else:
+                await b.ev('fake.mode="ok";fake.resolvers.bot_001();true')
+            confirmed = await wait_not_saving()
+            baseline = await b.ev("keywordEditorState.runtimeBaseline")
+            persisted_before = await b.ev("fake.configs.bot_001.keyword_replies_enabled")
+            saved = await save()
+            persisted_after = await b.ev(
+                "({enabled:fake.configs.bot_001.keyword_replies_enabled,"
+                "reply:fake.configs.bot_001.keyword_reply_editor.entries[0].reply})"
+            )
+            second_body = (saved["puts"][-1].get("body") or {})
+            b.probe(
+                "runtime-rule-save-keeps-later-"
+                + ("disable" if initial_enabled else "enable")
+                + ("-after-readback" if outcome == "unknown" else "-after-success"),
+                in_flight["saving"] is True
+                and in_flight["switch"]["disabled"] is False
+                and len(in_flight["puts"]) == 1
+                and "keyword_reply_activation" not in in_flight["puts"][0]["body"]
+                and later_draft["runtimeEnabled"] is not initial_enabled
+                and later_draft["switch"]["checked"] is not initial_enabled
+                and later_draft["changed"] is True
+                and (
+                    readback_draft is None
+                    or (
+                        readback_draft["saving"] is True
+                        and readback_draft["pending"] is True
+                        and readback_draft["runtimeEnabled"] is not initial_enabled
+                        and readback_draft["switch"]["checked"] is not initial_enabled
+                    )
+                )
+                and confirmed["runtimeEnabled"] is not initial_enabled
+                and confirmed["switch"]["checked"] is not initial_enabled
+                and confirmed["pending"] is False
+                and confirmed["changed"] is True
+                and len(confirmed["puts"]) == 1
+                and "后续编辑" in confirmed["message"]
+                and persisted_before is initial_enabled
+                and len(saved["puts"]) == 2
+                and second_body == {
+                    "data": {},
+                    "keyword_reply_activation": {
+                        "version": 1,
+                        "enabled": not initial_enabled,
+                        "baseline": baseline,
+                    },
+                }
+                and persisted_after["enabled"] is not initial_enabled
+                and persisted_after["reply"] == "rules submitted before switch edit"
+                and saved["runtimeEnabled"] is not initial_enabled
+                and saved["switch"]["checked"] is not initial_enabled
+                and saved["changed"] is False,
+                {
+                    "in_flight": in_flight,
+                    "later_draft": later_draft,
+                    "readback_draft": readback_draft,
+                    "confirmed": confirmed,
+                    "persisted_before": persisted_before,
+                    "saved": saved,
+                    "persisted_after": persisted_after,
+                },
+            )
 
     await b.ev(SETUP)
     await b.click("#keyword-runtime-enabled")

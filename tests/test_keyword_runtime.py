@@ -276,6 +276,33 @@ class KeywordRuntimeServiceTests(_RuntimeFiles, unittest.IsolatedAsyncioTestCase
                 self.assertEqual(raw["keyword_replies"], {" ": "legacy", "Foo": "one", "foo": "two"})
                 self.assertEqual(raw["future"], {"keep": [1, 2]})
 
+    async def test_save_snapshot_preserves_raw_switch_for_rule_edits_and_noops(self):
+        for enabled in (_MISSING, False, True, "true", "false", 1, 0, None, [], {"old": [1]}):
+            with self.subTest(enabled=enabled):
+                self.seed({"old": "reply"}, enabled)
+                snapshot = await self.service.update_bot_config_with_snapshot(
+                    self.bot_id, {}, **self.editor_options({"new": "reply"}),
+                )
+                expected = False if enabled is _MISSING else enabled
+                self.assertIs(snapshot.config, self.instance.config)
+                self.assertIs(snapshot.config.keyword_replies_enabled, enabled is True)
+                self.assertEqual(snapshot.stored_keyword_replies_enabled, expected)
+                self.assertIs(type(snapshot.stored_keyword_replies_enabled), type(expected))
+                saved = self.path.read_bytes()
+                with patch("mohobot.persona_service._atomic_json", side_effect=AssertionError("no-op wrote")):
+                    noop = await self.service.update_bot_config_with_snapshot(self.bot_id, {})
+                    legacy = await self.service.update_bot_config(self.bot_id, {})
+                self.assertEqual(noop.stored_keyword_replies_enabled, expected)
+                self.assertIs(type(noop.stored_keyword_replies_enabled), type(expected))
+                self.assertIsInstance(legacy, BotConfig)
+                self.assertIs(legacy, self.instance.config)
+                self.assertEqual(self.path.read_bytes(), saved)
+                if enabled is _MISSING:
+                    self.assertNotIn("keyword_replies_enabled", self.raw())
+                else:
+                    self.assertEqual(self.raw()["keyword_replies_enabled"], enabled)
+                    self.assertIs(type(self.raw()["keyword_replies_enabled"]), type(enabled))
+
     async def test_activation_protocol_errors_reject_entire_patch(self):
         self.seed({"old": "reply"}, False)
         old_bytes = self.path.read_bytes()
@@ -777,6 +804,100 @@ class KeywordRuntimeAPITests(_RuntimeFiles, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 400, response.text)
         self.assertEqual(self.path.read_bytes(), old_bytes)
         self.assertIs(self.instance.config, published)
+
+    async def test_rules_only_save_returns_raw_switch_baseline_for_enable_and_close(self):
+        for stored in (_MISSING, False, True, "true", "false", 1, 0, None, [], {"old": [1]}):
+            for enabled in (True, False):
+                with self.subTest(stored=stored, enabled=enabled):
+                    self.seed({"old": "reply"}, stored)
+                    self.publish()
+                    response = await self.client.put(self.url, json={
+                        "data": {}, **self.editor_options({"new": "reply"}),
+                    })
+                    self.assertEqual(response.status_code, 200, response.text)
+                    saved = response.json()["keyword_reply_runtime"]
+                    latest = (await self.get_body())["keyword_reply_runtime"]
+                    self.assertEqual(saved, latest)
+                    expected = False if stored is _MISSING else stored
+                    self.assertEqual(saved["baseline"], keyword_runtime_baseline(
+                        self.bot_id, {"new": "reply"}, expected,
+                    ))
+                    self.assertEqual(saved["status"], "active" if stored is True else (
+                        "disabled" if stored is _MISSING or type(stored) is bool else "invalid"
+                    ))
+                    if stored is _MISSING:
+                        self.assertNotIn("keyword_replies_enabled", self.raw())
+                    else:
+                        self.assertEqual(self.raw()["keyword_replies_enabled"], stored)
+                        self.assertIs(type(self.raw()["keyword_replies_enabled"]), type(stored))
+                    saved_bytes = self.path.read_bytes()
+                    with patch("mohobot.persona_service._atomic_json", side_effect=AssertionError("no-op wrote")):
+                        noop = await self.client.put(self.url, json={
+                            "data": {}, **self.editor_options({"new": "reply"}),
+                        })
+                    self.assertEqual(noop.status_code, 200, noop.text)
+                    self.assertEqual(noop.json()["keyword_reply_runtime"], saved)
+                    self.assertEqual(self.path.read_bytes(), saved_bytes)
+                    response = await self.client.put(self.url, json={
+                        "data": {}, "keyword_reply_activation": {
+                            "version": 1, "enabled": enabled, "baseline": saved["baseline"],
+                        },
+                    })
+                    self.assertEqual(response.status_code, 200, response.text)
+                    if stored is _MISSING and enabled is False:
+                        self.assertNotIn("keyword_replies_enabled", self.raw())
+                    else:
+                        self.assertIs(self.raw()["keyword_replies_enabled"], enabled)
+                    self.assertEqual(response.json()["keyword_reply_runtime"],
+                                     (await self.get_body())["keyword_reply_runtime"])
+
+    async def test_rules_only_response_preserves_raw_state_without_runtime_capability(self):
+        self.panel._keyword_runtime = None
+        self.seed({"old": "reply"}, "false")
+        response = await self.client.put(self.url, json={
+            "data": {}, **self.editor_options({"new": "reply"}),
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        runtime = response.json()["keyword_reply_runtime"]
+        self.assertIs(runtime["supported"], False)
+        self.assertEqual(runtime, (await self.get_body())["keyword_reply_runtime"])
+        self.assertEqual(runtime["baseline"], keyword_runtime_baseline(
+            self.bot_id, {"new": "reply"}, "false",
+        ))
+        self.assertEqual(self.raw()["keyword_replies_enabled"], "false")
+
+    async def test_save_response_uses_its_own_snapshot_if_another_transaction_follows(self):
+        self.seed({"old": "reply"}, "false")
+        options = self.editor_options({"submitted": "reply"})
+        original_save = self.service.update_bot_config_with_snapshot
+
+        async def save_then_compete(*args, **kwargs):
+            saved = await original_save(*args, **kwargs)
+            await original_save(
+                self.bot_id, {"keyword_replies": {"competing": "reply"}},
+                keyword_reply_activation=self.activation(True),
+            )
+            return saved
+
+        with patch.object(self.service, "update_bot_config_with_snapshot", side_effect=save_then_compete):
+            response = await self.client.put(self.url, json={"data": {}, **options})
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["keyword_reply_editor"]["entries"], _entries({"submitted": "reply"}))
+        returned = body["keyword_reply_runtime"]
+        self.assertEqual(returned["baseline"], keyword_runtime_baseline(
+            self.bot_id, {"submitted": "reply"}, "false",
+        ))
+        latest = (await self.get_body())["keyword_reply_runtime"]
+        self.assertNotEqual(returned["baseline"], latest["baseline"])
+        self.assertEqual(self.raw()["keyword_replies"], {"competing": "reply"})
+        self.assertIs(self.raw()["keyword_replies_enabled"], True)
+        stale = await self.client.put(self.url, json={
+            "data": {}, "keyword_reply_activation": {
+                "version": 1, "enabled": False, "baseline": returned["baseline"],
+            },
+        })
+        self.assertEqual(stale.status_code, 409, stale.text)
 
     async def test_get_and_unrelated_save_keep_legacy_raw_switch_semantics(self):
         for enabled in (_MISSING, "true", "false", None, 1, 0):
