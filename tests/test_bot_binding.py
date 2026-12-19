@@ -15,7 +15,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mohobot.bot_manager import BotInstance, BotManager
-from mohobot.models.config import BotConfig
 
 
 class FakeWS:
