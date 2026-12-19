@@ -191,9 +191,7 @@ tbody tr:hover { background: rgba(255,255,255,.025); }
   border-radius: 14px; padding: 36px; box-shadow: 0 18px 50px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.04);
 }
 .login-box h1 {
-  font-size: 22px; margin-bottom: 6px; text-align: center;
-  background: linear-gradient(90deg, #a7c4ff, #5b8cff);
-  -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
+  font-size: 22px; margin-bottom: 6px; text-align: center; color: var(--accent);
 }
 .login-box .sub { color: var(--text-dim); text-align: center; font-size: 13px; margin-bottom: 26px; }
 .login-box input {
@@ -284,6 +282,17 @@ tbody tr:hover { background: rgba(255,255,255,.025); }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
+}
+@media (forced-colors: active) {
+  .btn:not(.secondary):not(.danger) {
+    background: ButtonFace; color: ButtonText; border: 1px solid ButtonText; box-shadow: none;
+  }
+  .btn:not(.secondary):not(.danger):hover {
+    background: Highlight; border-color: Highlight; color: HighlightText;
+  }
+  .log-toolbar .filter-btn.active {
+    background: Highlight; border-color: Highlight; color: HighlightText; box-shadow: none;
+  }
 }
 </style>
 </head>
