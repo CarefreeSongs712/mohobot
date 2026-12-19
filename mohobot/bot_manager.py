@@ -247,7 +247,7 @@ class BotManager:
         # QQ 唯一: 解绑其他 bot 对该 QQ 的绑定
         self._unbind_qq_from_others(qq_int, exclude_bot_id=bot_id)
         cfg.qq = qq_int
-        cfg.save(cfg_path)
+        cfg.save(cfg_path, preserve_keyword_replies_enabled=True)
 
         # 先降级旧 QQ 的所有角色, 再晋升目标 QQ, 避免覆盖 _bots 后留下旧绑定。
         inst = self._bots.get(bot_id)
@@ -285,7 +285,7 @@ class BotManager:
             return False
         old_qq = cfg.qq
         cfg.qq = 0
-        cfg.save(cfg_path)
+        cfg.save(cfg_path, preserve_keyword_replies_enabled=True)
 
         inst = self._bots.get(bot_id)
         if inst is not None:
@@ -312,7 +312,7 @@ class BotManager:
             cfg = BotConfig.load(entry / "config.json")
             if cfg.bot_id and cfg.bot_id != exclude_bot_id and str(cfg.qq) == qq_str:
                 cfg.qq = 0
-                cfg.save(entry / "config.json")
+                cfg.save(entry / "config.json", preserve_keyword_replies_enabled=True)
                 inst = self._bots.get(cfg.bot_id)
                 if inst is not None:
                     self._bots.pop(cfg.bot_id, None)
@@ -349,7 +349,7 @@ class BotManager:
             cfg.bot_id = self.next_bot_id()
             if not cfg.nickname:
                 cfg.nickname = cfg.bot_id
-            cfg.save(cfg_path)
+            cfg.save(cfg_path, preserve_keyword_replies_enabled=True)
 
             new_dir = self._bots_dir / cfg.bot_id
             if new_dir != entry and not new_dir.exists():

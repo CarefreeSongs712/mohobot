@@ -185,7 +185,7 @@ class PersonaService:
                     stream.flush()
                     os.fsync(stream.fileno())
             cfg.persona = ""
-            cfg.save(path)
+            cfg.save(path, preserve_keyword_replies_enabled=True)
             instance = self._bot_manager.get(bot_id)
             if instance is not None:
                 instance.config = cfg

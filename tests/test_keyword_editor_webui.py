@@ -78,7 +78,7 @@ const rows = () => state().entries;
 const calls = [];
 let bots, beforePut = null, beforeGet = null;
 const token = (id, entries) => id + ':' + JSON.stringify(entries);
-const runtimeToken = bot => 'runtime-v1:' + token(bot.id, bot.entries) + ':' +
+const runtimeToken = bot => 'runtime-v1:' + token(bot.id, bot.rawKeywordReplies == null ? bot.entries : bot.rawKeywordReplies) + ':' +
   (bot.config.keyword_replies_enabled === true ? '1' : '0');
 function runtimeView(id) {
   const bot = bots.get(id);
@@ -89,8 +89,14 @@ function runtimeView(id) {
 }
 function read(id) {
   const bot = bots.get(id);
-  return {...clone(bot.config), keyword_replies: Object.fromEntries(bot.entries.map(row => [row.keyword, row.reply])),
-    keyword_reply_editor: {version: 1, editable: true, entries: clone(bot.entries), baseline: token(id, bot.entries)},
+  const rawReplies = Object.hasOwn(bot, 'rawKeywordReplies') && bot.rawKeywordReplies !== null
+    ? bot.rawKeywordReplies : Object.fromEntries(bot.entries.map(row => [row.keyword, row.reply]));
+  const validReplies = rawReplies && typeof rawReplies === 'object' && !Array.isArray(rawReplies) &&
+    Object.entries(rawReplies).every(([keyword, reply]) => typeof keyword === 'string' && typeof reply === 'string');
+  const editorEntries = validReplies ? clone(bot.entries) : [];
+  return {...clone(bot.config), keyword_replies: clone(rawReplies),
+    keyword_reply_editor: {version: 1, editable: validReplies, entries: clone(editorEntries),
+      baseline: token(id, validReplies ? bot.entries : rawReplies)},
     keyword_reply_runtime: runtimeView(id)};
 }
 function apply(id, body) {
@@ -104,7 +110,10 @@ function apply(id, body) {
       return response({detail: {message: '启用状态已改变', field: 'keyword_reply_activation'}}, 409);
     bot.config.keyword_replies_enabled = activation.enabled;
   }
-  if (Object.hasOwn(body, 'keyword_reply_entries')) bot.entries = clone(body.keyword_reply_entries);
+  if (Object.hasOwn(body, 'keyword_reply_entries')) {
+    bot.entries = clone(body.keyword_reply_entries);
+    bot.rawKeywordReplies = Object.fromEntries(bot.entries.map(row => [row.keyword, row.reply]));
+  }
   Object.assign(bot.config, clone(body.data));
   return response({status: 'ok', keyword_reply_editor: read(id).keyword_reply_editor,
     keyword_reply_runtime: read(id).keyword_reply_runtime});
@@ -124,12 +133,14 @@ context.api = async (path, options = {}) => {
 };
 const puts = () => calls.filter(call => call.method === 'PUT');
 async function reset(entries = [{keyword: '10', reply: '  第一行,\n第二行[CQ:at,qq=1]  '}, {keyword: '2', reply: '后项'}], options = {}) {
-  bots = new Map(['bot_001', 'bot_002'].map(id => [id, {id, entries: clone(entries), runtimeStatus: 'active', config: {
+  bots = new Map(['bot_001', 'bot_002'].map(id => [id, {id, entries: clone(entries),
+    rawKeywordReplies: Object.fromEntries(entries.map(row => [row.keyword, row.reply])), runtimeStatus: 'active', config: {
     bot_id: id, nickname: id, persona_id: 'persona_001', command_prefix: '/', enabled: true,
     keyword_replies_enabled: false, touch_replies: ['  keep unchanged  '], tts_enabled: false, tts_voice_id: '',
   }}]));
   const extra = options.bot1 || {};
   const first = bots.get('bot_001');
+  if (Object.hasOwn(extra, 'rawKeywordReplies')) first.rawKeywordReplies = clone(extra.rawKeywordReplies);
   if (extra.runtimeStatus) first.runtimeStatus = extra.runtimeStatus;
   if (extra.runtimeMessage) first.runtimeMessage = extra.runtimeMessage;
   if (extra.config) Object.assign(first.config, clone(extra.config));
@@ -388,6 +399,18 @@ async function reset(entries = [{keyword: '10', reply: '  第一行,\n第二行[
   assert.equal(puts().length, 1);
   assert.equal(rows()[0].reply, 'not committed');
   assert.match(status(), /不会自动重写/);
+
+  // An activation-only disable lost acknowledgement can be confirmed using the
+  // opaque baseline even when malformed keyword rules are intentionally readonly.
+  await reset([{keyword: 'valid', reply: 'value'}], {bot1: {
+    rawKeywordReplies: {bad: 1}, runtimeStatus: 'invalid', config: {keyword_replies_enabled: true},
+  }});
+  context.updateKeywordRuntime(false);
+  beforePut = (id, body) => { apply(id, body); throw new TypeError('acknowledgement lost'); };
+  await context.saveBotConfig();
+  assert.equal(puts().length, 1);
+  assert.equal(state().pending, null, 'matching opaque baseline may confirm activation without editor support');
+  assert.match(status(), /回读确认/);
 
   // Runtime activation is a separate explicit switch with its own baseline.
   await reset();

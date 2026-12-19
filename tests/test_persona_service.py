@@ -96,6 +96,29 @@ class PersonaServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(list(path.parent.glob("*.persona-backup-*.bak"))), 1)
         self.assertEqual(self.service.get_persona(self.bots.load_bot_config(self.bot.bot_id).persona_id)["content"], "legacy body")
 
+    async def test_persona_migration_preserves_raw_keyword_switch(self):
+        missing = object()
+        for stored in (missing, False, True, "true", 0, None, [], {}):
+            with self.subTest(stored=stored):
+                path = self.bots._bot_config_path(self.bot.bot_id)
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw["persona"] = "legacy persona for migration"
+                if stored is missing:
+                    raw.pop("keyword_replies_enabled", None)
+                else:
+                    raw["keyword_replies_enabled"] = stored
+                path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+                await self.service._migrate_bot(self.bot.bot_id)
+                migrated = json.loads(path.read_text(encoding="utf-8"))
+                if stored is missing:
+                    self.assertNotIn("keyword_replies_enabled", migrated)
+                else:
+                    self.assertEqual(migrated["keyword_replies_enabled"], stored)
+                    self.assertIs(type(migrated["keyword_replies_enabled"]), type(stored))
+                self.assertEqual(migrated["persona"], "")
+                self.assertNotEqual(migrated["persona_id"], "persona_001")
+
     async def test_migration_reuse_backup_idempotence(self):
         legacy_paths = []
         for n in range(2, 5):

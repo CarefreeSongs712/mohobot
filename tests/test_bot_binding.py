@@ -92,6 +92,36 @@ async def test_bind_unbind_lifecycle() -> None:
     print("[3] bind/unbind lifecycle + QQ unique OK")
 
 
+async def test_keyword_switch_raw_values_survive_binding_updates() -> None:
+    missing = object()
+    for value in (missing, False, True, "true", "false", 0, None, [], {}):
+        with tempfile.TemporaryDirectory(prefix="bind-keyword-switch-") as directory:
+            bm = BotManager(data_dir=directory)
+            bm.create_bot(nickname="A", qq=123456)
+            bm.create_bot(nickname="B", qq=0)
+            paths = [bm._bot_config_path(bot_id) for bot_id in ("bot_001", "bot_002")]
+            for path in paths:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if value is missing:
+                    raw.pop("keyword_replies_enabled", None)
+                else:
+                    raw["keyword_replies_enabled"] = value
+                path.write_text(json.dumps(raw), encoding="utf-8")
+
+            # This both changes the target bot and saves the previous owner as
+            # unbound; neither operation owns the keyword activation field.
+            assert bm.bind_qq("bot_002", 123456)
+            assert bm.unbind_qq("bot_002")
+            for path in paths:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if value is missing:
+                    assert "keyword_replies_enabled" not in raw, raw
+                else:
+                    assert type(raw["keyword_replies_enabled"]) is type(value), raw
+                    assert raw["keyword_replies_enabled"] == value, raw
+    print("[6] bind/unbind preserve raw keyword activation values OK")
+
+
 async def test_unregister_race() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="ur_"))
     bm = BotManager(data_dir=str(tmp))

@@ -1150,19 +1150,33 @@ class BotConfig:
             keyword_replies_enabled=raw.get("keyword_replies_enabled", False) is True,
         )
 
-    def save(self, path: str | Path) -> None:
-        """Save to JSON file."""
+    def save(
+        self, path: str | Path, *, preserve_keyword_replies_enabled: bool = False,
+    ) -> None:
+        """Save to JSON file.
+
+        Unrelated writers may preserve the raw keyword switch; the shared config
+        service is the explicit activation path that may replace it.
+        """
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
 
         import json
         import os
         import tempfile
+        data = self.to_dict()
+        if preserve_keyword_replies_enabled and path.is_file():
+            with path.open("r", encoding="utf-8") as source:
+                raw = json.load(source)
+            if isinstance(raw, dict) and "keyword_replies_enabled" in raw:
+                data["keyword_replies_enabled"] = raw["keyword_replies_enabled"]
+            else:
+                data.pop("keyword_replies_enabled", None)
         # Synchronous callers cannot await file_store locks; replace atomically.
         fd, temporary = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(temporary, path)

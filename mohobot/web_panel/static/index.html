@@ -1952,9 +1952,13 @@ async function verifyUnknownBotSave(state) {
     const ordinaryMatch = Object.entries(snapshot.data).every(([key, value]) => sameBotValue(latest[key], value));
     const keywordMatch = snapshot.entries === null || (keywordViewSupported(latest.keyword_reply_editor) &&
       sameBotValue(copyKeywordRows(latest.keyword_reply_editor.entries), snapshot.entries));
+    const latestEditor = latest.keyword_reply_editor;
+    const activationRulesMatch = snapshot.entries === null
+      ? Boolean(latestEditor && typeof latestEditor.baseline === 'string' && latestEditor.baseline === snapshot.keywordBaseline)
+      : keywordViewSupported(latestEditor) &&
+        sameBotValue(copyKeywordRows(latestEditor.entries), snapshot.runtimeEntries);
     const runtimeMatch = snapshot.activation === null || (keywordRuntimeSupported(latest.keyword_reply_runtime) &&
-      latest.keyword_reply_runtime.enabled === snapshot.activation.enabled && keywordViewSupported(latest.keyword_reply_editor) &&
-      sameBotValue(copyKeywordRows(latest.keyword_reply_editor.entries), snapshot.runtimeEntries));
+      latest.keyword_reply_runtime.enabled === snapshot.activation.enabled && activationRulesMatch);
     if (ordinaryMatch && keywordMatch && runtimeMatch) {
       confirmBotSave(state, snapshot, latest.keyword_reply_editor, latest.keyword_reply_runtime);
       botDraftMessage(state, '请求结果已通过回读确认；' + (botDraftChanged(state) ? '后续编辑仍未保存。' : '本次配置已保存。'));
@@ -2179,6 +2183,7 @@ async function saveBotConfig() {
   }
   const snapshot = {
     data,
+    keywordBaseline: state.baseline,
     runtimeEditVersion: state.runtimeEditVersion,
     entries: keywordsChanged ? copyKeywordRows(state.entries) : null,
     activation: runtimeChanged ? {

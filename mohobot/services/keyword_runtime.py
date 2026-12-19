@@ -83,7 +83,7 @@ def build_keyword_reply_runtime(
         "applied": False,
     }
     if not supported:
-        status, message = "unavailable", "当前服务未接入关键词运行时，仍可编辑保存规则"
+        status, message = "unavailable", "关键词运行时不可用，无法修改启用状态"
     elif current_config is not None and (
         current_config.enabled != config.enabled
         or keyword_runtime_baseline(bot_id, current_config.keyword_replies,

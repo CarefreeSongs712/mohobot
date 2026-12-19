@@ -898,10 +898,17 @@ class WebPanel:
                 if cfg.bot_id != bot_id:
                     raise HTTPException(status_code=400, detail="Bot 配置身份不一致")
             data = body.data
-            for k, v in data.items():
-                if hasattr(cfg, k):
-                    setattr(cfg, k, v)
-            cfg.save(config_path)
+            allowed = set(BotConfig.__dataclass_fields__) - {
+                "bot_id", "persona", "keyword_replies_enabled",
+            }
+            for key, value in data.items():
+                if key in allowed:
+                    setattr(cfg, key, value)
+            if isinstance(cfg, BotConfig):
+                cfg.save(config_path, preserve_keyword_replies_enabled=True)
+            else:
+                # Keep compatibility with lightweight legacy test doubles/callers.
+                cfg.save(config_path)
 
             # Apply to live instance if connected
             if self._bot_manager:

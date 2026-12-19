@@ -152,8 +152,17 @@ class KeywordRuntimeHelperTests(unittest.TestCase):
                         raw["keyword_replies_enabled"] = stored
                     path.write_text(json.dumps(raw), encoding="utf-8")
                     before = path.read_bytes()
-                    self.assertIs(BotConfig.load(path).keyword_replies_enabled, stored is True)
+                    loaded = BotConfig.load(path)
+                    self.assertIs(loaded.keyword_replies_enabled, stored is True)
                     self.assertEqual(path.read_bytes(), before)
+                    loaded.nickname = "unrelated update"
+                    loaded.save(path, preserve_keyword_replies_enabled=True)
+                    saved = json.loads(path.read_text(encoding="utf-8"))
+                    if stored is _MISSING:
+                        self.assertNotIn("keyword_replies_enabled", saved)
+                    else:
+                        self.assertEqual(saved["keyword_replies_enabled"], stored)
+                        self.assertIs(type(saved["keyword_replies_enabled"]), type(stored))
 
     def test_runtime_baseline_binds_bot_content_order_and_strict_stored_state(self):
         rules = {"10": "ten", "2": "two", "__proto__": "\n[CQ:at,qq=1]"}
@@ -239,6 +248,8 @@ class KeywordRuntimeHelperTests(unittest.TestCase):
                 self.assertEqual(view["status"], status)
                 self.assertIs(view["applied"], applied)
                 self.assertTrue(view["message"])
+                if status == "unavailable":
+                    self.assertIn("无法修改启用状态", view["message"])
                 self.assertNotIn("PRIVATE_TEST_VALUE", json.dumps(view))
 
     def test_disabled_disk_with_enabled_live_snapshot_is_pending_reload(self):
@@ -688,6 +699,32 @@ class KeywordRuntimeAPITests(_RuntimeFiles, unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(response.status_code, 400, response.text)
                     self.assertEqual(response.json()["detail"]["field"], "keyword_reply_activation")
                     self.assertEqual(self.path.read_bytes(), old_bytes)
+
+    async def test_legacy_put_fallback_ignores_unknown_and_protected_fields(self):
+        self.panel._persona_service = None
+        self.seed({"a": "reply"}, "malformed", nickname="before")
+        old = self.raw()
+        response = await self.client.put(self.url, json={"data": {
+            "nickname": "after",
+            "__dict__": {"keyword_replies": {"injected": "value"}},
+            "save": "not callable",
+            "to_dict": "shadowed",
+            "bot_id": "bot_999",
+            "persona": "legacy injection",
+        }})
+        self.assertEqual(response.status_code, 200, response.text)
+        updated = self.raw()
+        self.assertEqual(updated["nickname"], "after")
+        self.assertEqual(updated["keyword_replies"], old["keyword_replies"])
+        self.assertEqual(updated["keyword_replies_enabled"], "malformed")
+        self.assertEqual(updated["bot_id"], self.bot_id)
+        self.assertEqual(updated["persona"], old["persona"])
+        self.assertIsInstance(BotConfig.load(self.path), BotConfig)
+
+        unchanged = self.path.read_bytes()
+        response = await self.client.put(self.url, json={"data": {"keyword_replies_enabled": True}})
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(self.path.read_bytes(), unchanged)
 
     async def test_absent_runtime_or_shared_service_disables_capability_and_returns_503(self):
         self.seed({"old": "reply"}, False)
