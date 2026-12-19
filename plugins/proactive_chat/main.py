@@ -8,7 +8,7 @@
 - 打扰控制: 免打扰时段(quiet_hours)跳过并重排; 连续 max_unanswered_times 次
   未回复则暂停, 用户回复即恢复;
 - 冷启动: enable_auto_trigger 开启时, 启动后静默 N 分钟且无消息的会话补建任务;
-- 重启恢复: 到期任务持久化在 data/proactive_chat/state.json, 重启后照常触发
+- 重启恢复: 到期任务持久化在 data/proactive_chat/state.sqlite3, 重启后照常触发
   (超过容忍期的过期任务清理, 不补发);
 - 发送形态与被动回复一致: 复用 MessageHandler 的分段/段间延迟/TTS 管线,
   上下文回写只追加 assistant 一条(主动提示词当轮生效, 不落盘)。

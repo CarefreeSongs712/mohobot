@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from copy import deepcopy
 from datetime import datetime
@@ -104,6 +105,9 @@ class ProactiveEngine:
         self.state_path = Path(state_path)
         self._store = ProactiveStateStore(self.state_path)
         self._config = dict(_DEFAULT_CONFIG)
+        # 状态提交中的排期资格校验与配置更新串行化, 避免提交事务校验后
+        # 到 SQLite commit 前发生启停变更。
+        self._config_lock = threading.RLock()
         # generation 只随全局启停变化递增；名单资格在目标会话事务内重验，
         # 避免修改其他用户的名单使本会话丢失登记/排期。epoch 随任意配置
         # 变化递增，用于丢弃旧配置生成的内容并恢复仍被允许会话的排期。
@@ -121,15 +125,16 @@ class ProactiveEngine:
     # ── 配置 ──────────────────────────────────────────────
 
     def update_config(self, config: dict[str, Any]) -> None:
-        updated = dict(self._config, **(config or {}))
-        if updated != self._config:
-            self._config_epoch += 1
-            if updated.get("enable", True) != self._config.get("enable", True):
-                # 停用后重新启用也不能复活此前认领的任务。
-                self._config_generation += 1
-            self._config = updated
-        if not updated.get("enable", True):
-            self._pending_disable_cleanup = True
+        with self._config_lock:
+            updated = dict(self._config, **(config or {}))
+            if updated != self._config:
+                self._config_epoch += 1
+                if updated.get("enable", True) != self._config.get("enable", True):
+                    # 停用后重新启用也不能复活此前认领的任务。
+                    self._config_generation += 1
+                self._config = updated
+            if not updated.get("enable", True):
+                self._pending_disable_cleanup = True
 
     def _cfg(self) -> dict[str, Any]:
         return self._config
@@ -158,13 +163,15 @@ class ProactiveEngine:
     async def _mutate_session(self, key: str, fn: Callable[[dict], None], *,
                               expected_revision: int | None = None,
                               generation: int | None = None,
-                              extra_guard: Callable[[], bool] | None = None) -> dict | None:
+                              extra_guard: Callable[[], bool] | None = None,
+                              transaction_lock=None) -> dict | None:
         def _guard() -> bool:
             return (not self._closed
                     and (generation is None or generation == self._config_generation)
                     and (extra_guard is None or extra_guard()))
         return await self._store.mutate(
             key, fn, expected_revision=expected_revision, guard=_guard,
+            transaction_lock=transaction_lock,
         )
 
     async def _read_session(self, key: str) -> dict | None:
@@ -174,9 +181,10 @@ class ProactiveEngine:
         return await self._store.read_all()
 
     async def close(self) -> None:
-        self._closed = True
-        self._config_generation += 1
-        self._config_epoch += 1
+        with self._config_lock:
+            self._closed = True
+            self._config_generation += 1
+            self._config_epoch += 1
         await self._store.close()
 
     # ── 事件钩子 ──────────────────────────────────────────
@@ -658,15 +666,13 @@ class ProactiveEngine:
                 )
                 # 生成/发送期间热更新的上限或停用立刻生效: 已发送的消息仍计数,
                 # 但不再安排下一次触发(停用清理同样会清掉待发触发)。
-                pause = (
-                    not fresh.get("enable", True)
-                    or not self._within_cap(
-                        {"unanswered_count": unanswered_count + 1}, fresh,
-                    )
+                pause = not self._within_cap(
+                    {"unanswered_count": unanswered_count + 1}, fresh,
                 )
             # CAS: 读状态与写状态之间是 await 边界, 用户在缝隙里回复时
-            # 不能把观察钩子刚写入的归零/重排覆盖掉。这里不校验配置代次:
-            # 消息确实已发出, 计数应回写; 停用/上限只通过 pause 影响排期。
+            # 不能把观察钩子刚写入的归零/重排覆盖掉。消息确实已发出, 计数应回写;
+            # 但发送期间停用或停用后重启用都使本轮失去排期资格。此检查也放在
+            # 状态行事务内, 因为 disable cleanup 可能已执行, 不会再移除本次新排期。
             await self._mutate_session(
                 key,
                 _record_sent_if_idle(
@@ -676,8 +682,13 @@ class ProactiveEngine:
                     now=now,
                     next_trigger=next_trigger,
                     pause=pause,
+                    allow_schedule=lambda: (
+                        generation == self._config_generation
+                        and bool(self._cfg().get("enable", True))
+                    ),
                 ),
                 expected_revision=revision,
+                transaction_lock=self._config_lock,
             )
             schedule_note = f", 下一次排期: {scheduled_at:.0f}" if scheduled_at is not None else ""
             logger.info(
@@ -945,6 +956,7 @@ def _record_sent_if_idle(
     now: float,
     next_trigger: float,
     pause: bool = False,
+    allow_schedule: Callable[[], bool] | None = None,
 ) -> Callable[[dict], None]:
     """消息已发出后的计数/排期写入, 同样带用户回复 CAS。
 
@@ -959,7 +971,7 @@ def _record_sent_if_idle(
             return
         entry["unanswered_count"] = unanswered_count + 1
         entry["last_scheduled_at"] = now
-        if pause:
+        if pause or (allow_schedule is not None and not allow_schedule()):
             entry.pop("next_trigger_time", None)
             entry.pop("auto_trigger_at", None)
         else:

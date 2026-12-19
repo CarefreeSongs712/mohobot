@@ -545,6 +545,46 @@ async def test_config_change_during_send_respects_new_cap_and_disable():
                 await engine.close()
 
 
+async def test_explicit_schedule_during_send_stays_cleared_after_disable():
+    # Cover both an outstanding cleanup and the disable/re-enable race. Cleanup
+    # runs after the trigger was claimed (so it leaves the row revision intact);
+    # final bookkeeping must still notice the invalidated generation.
+    for cleanup, reenable in ((False, False), (True, False), (True, True)):
+        with tempfile.TemporaryDirectory() as td:
+            engine, _, _, mh, _ = await _due_engine(
+                Path(td) / "state.json", "已发送正文 [SCHEDULE: 1970-01-01 09:00]",
+            )
+            original = mh.send_proactive_reply
+            sending, release = asyncio.Event(), asyncio.Event()
+
+            async def send(bot_id, event, text):
+                sending.set()
+                await release.wait()
+                return await original(bot_id, event, text)
+
+            mh.send_proactive_reply = send
+            task = asyncio.create_task(engine.tick())
+            try:
+                await asyncio.wait_for(sending.wait(), 5)
+                engine.update_config({"enable": False})
+                if cleanup:
+                    await engine.tick()
+                    assert "next_trigger_time" not in await engine._read_session("bot_001:123")
+                if reenable:
+                    engine.update_config({"enable": True})
+                release.set()
+                await task
+
+                entry = await engine._read_session("bot_001:123")
+                assert mh.sent == [{"bot_id": "bot_001", "text": "已发送正文"}]
+                assert entry["unanswered_count"] == 1
+                assert "next_trigger_time" not in entry, (cleanup, reenable, entry)
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
+                await engine.close()
+
+
 async def test_config_recovery_never_overwrites_new_message_or_deleted_row():
     for remove in (False, True):
         with tempfile.TemporaryDirectory() as td:

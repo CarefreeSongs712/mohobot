@@ -220,6 +220,9 @@ class ProactiveStateStore:
                         self._initialize_with_retry(conn)
                         self._initialized = True
             conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            transaction_lock = getattr(fn, "_transaction_lock", None)
+            if transaction_lock is not None:
+                transaction_lock.acquire()
             try:
                 result = fn(conn)
                 conn.commit()
@@ -227,6 +230,9 @@ class ProactiveStateStore:
             except BaseException:
                 conn.rollback()
                 raise
+            finally:
+                if transaction_lock is not None:
+                    transaction_lock.release()
 
     def _key_lock(self, parts: tuple[str, str]) -> asyncio.Lock:
         lock = self._key_locks.get(parts)
@@ -267,7 +273,8 @@ class ProactiveStateStore:
 
     async def mutate(self, key: str, fn: Callable[[dict], None], *,
                      expected_revision: int | None = None,
-                     guard: Callable[[], bool] | None = None) -> dict | None:
+                     guard: Callable[[], bool] | None = None,
+                     transaction_lock=None) -> dict | None:
         parts = _parts(key)
 
         def _update(conn):
@@ -290,6 +297,8 @@ class ProactiveStateStore:
                 return None
             return self._save(conn, key, entry)
 
+        if transaction_lock is not None:
+            _update._transaction_lock = transaction_lock
         return await self._run(self._operation, _update, True, lock=self._key_lock(parts))
 
     async def mutate_all(self, fn: Callable[[dict], None]) -> dict:
