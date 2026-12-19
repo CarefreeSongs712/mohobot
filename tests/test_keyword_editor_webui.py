@@ -30,9 +30,14 @@ Object.defineProperty(Element.prototype, 'value', {
 });
 const parseInnerHTML = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML').set;
 Object.defineProperty(Element.prototype, 'innerHTML', {set(html) {
-  const removedFocus = this.contains(document.activeElement);
+  const active = document.activeElement;
+  const removedFocus = this.contains(active);
   parseInnerHTML.call(this, html);
-  if (removedFocus) document.activeElement = document.body;
+  if (removedFocus) {
+    document.activeElement = document.body;
+    // Simulate the browser change event caused by blurring a dirty text control.
+    if (active._dirty) document.getElementById('config-bot-form')?.onchange?.();
+  }
   for (const node of this.descendants()) {
     if (node.tagName === 'textarea' && node.value.startsWith('\n')) node.value = node.value.slice(1);
   }
@@ -78,10 +83,14 @@ const rows = () => state().entries;
 const calls = [];
 let bots, beforePut = null, beforeGet = null;
 const token = (id, entries) => id + ':' + JSON.stringify(entries);
+let readonlyMode = false, readonlyValue, readonlyEntries = [];
 function read(id) {
   const bot = bots.get(id);
-  return {...clone(bot.config), keyword_replies: Object.fromEntries(bot.entries.map(row => [row.keyword, row.reply])),
-    keyword_reply_editor: {version: 1, editable: true, entries: clone(bot.entries), baseline: token(id, bot.entries)}};
+  return {...clone(bot.config), keyword_replies: readonlyMode ? clone(readonlyValue) :
+    Object.fromEntries(bot.entries.map(row => [row.keyword, row.reply])),
+    keyword_reply_editor: readonlyMode
+      ? {version: 1, editable: false, entries: clone(readonlyEntries), baseline: token(id, bot.entries), message: '只读'}
+      : {version: 1, editable: true, entries: clone(bot.entries), baseline: token(id, bot.entries)}};
 }
 function apply(id, body) {
   const bot = bots.get(id);
@@ -113,6 +122,7 @@ async function reset(entries = [{keyword: '10', reply: '  第一行,\n第二行[
     touch_replies: ['  keep unchanged  '], tts_enabled: false, tts_voice_id: '',
   }}]));
   beforePut = beforeGet = null;
+  readonlyMode = false; readonlyValue = undefined; readonlyEntries = [];
   calls.length = 0;
   run('botConfigDrafts.clear(); keywordEditorState = null; ++botConfigGeneration; ++pageRequestGeneration;');
   select.value = 'bot_001';
@@ -138,6 +148,17 @@ async function reset(entries = [{keyword: '10', reply: '  第一行,\n第二行[
     assert.notEqual(document.activeElement, previous, 'a detached button cannot keep focus');
     assert.equal(puts().length, 0);
   }
+  // Repainting while a dirty editor field is focused may dispatch native change.
+  // The repaint-side event must not erase the async success message.
+  await reset();
+  const edited = document.getElementById('keyword-reply-0');
+  context.updateKeywordEntry(0, 'reply', 'typing during refresh');
+  edited.focus(); edited._dirty = true;
+  await context.compareLatestKeywords();
+  assert.match(status(), /已读取最新配置供对照/);
+  assert.equal(state().message, '已读取最新配置供对照，当前草稿与基线未改变。');
+  assert.equal(rows()[0].reply, 'typing during refresh');
+
   // A late read preserves wherever the user moved, including a textarea selection.
   for (const inside of [false, true]) {
     await reset();
@@ -367,6 +388,24 @@ async function reset(entries = [{keyword: '10', reply: '  第一行,\n第二行[
   assert.equal(puts().length, 1);
   assert.equal(rows()[0].reply, 'not committed');
   assert.match(status(), /不会自动重写/);
+
+  // Read-only malformed values remain truthful; valid mappings use ordered server entries.
+  for (const value of [null, 'legacy-broken-value', ['not', 'a', 'mapping'], {'10': 'ten', '2': 'two'}]) {
+    await reset();
+    run('botConfigDrafts.clear(); keywordEditorState = null;');
+    readonlyMode = true;
+    readonlyValue = clone(value);
+    readonlyEntries = Object.entries(value || {}).map(([keyword, reply]) => ({keyword, reply}));
+    if (Array.isArray(value) || value === null || typeof value !== 'object') readonlyEntries = [];
+    await context.loadBotConfig();
+    const editor = document.getElementById('keyword-replies-editor');
+    const initial = editor.descendants().filter(node => node.tagName === 'pre').at(-1);
+    const expected = value && !Array.isArray(value) && typeof value === 'object' ? readonlyEntries : value;
+    assert.deepEqual(JSON.parse(initial.textContent), expected);
+    await context.compareLatestKeywords();
+    const latest = editor.descendants().filter(node => node.tagName === 'pre').at(-1);
+    assert.deepEqual(JSON.parse(latest.textContent), expected);
+  }
 
   // Unsupported protocol is visibly read-only while unrelated field saves still work.
   await reset();
