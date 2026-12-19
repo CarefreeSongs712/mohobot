@@ -1653,12 +1653,23 @@ function _botProviderOptions(selected) {
 // Ordered keyword rows remain arrays: numeric keywords must not pass through an object.
 const botConfigDrafts = new Map();
 let keywordEditorState = null;
+let repaintingKeywordEditor = false;
 const copyBotValue = value => JSON.parse(JSON.stringify(value));
 const sameBotValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const copyKeywordRows = rows => rows.map(row => ({keyword: row.keyword, reply: row.reply}));
 function keywordViewSupported(view) {
   return Boolean(view && view.version === 1 && view.editable === true && typeof view.baseline === 'string' &&
     Array.isArray(view.entries) && view.entries.every(row => row && typeof row.keyword === 'string' && typeof row.reply === 'string'));
+}
+function keywordReadonlyValue(config) {
+  const value = Object.hasOwn(config, 'keyword_replies') ? config.keyword_replies : {};
+  const isMapping = value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.values(value).every(reply => typeof reply === 'string');
+  const view = config.keyword_reply_editor;
+  if (isMapping && view?.version === 1 && Array.isArray(view.entries) &&
+      view.entries.every(row => row && typeof row.keyword === 'string' && typeof row.reply === 'string'))
+    return view.entries;
+  return value;
 }
 function readBotConfigFields() {
   const value = id => document.getElementById('cfg-' + id)?.value || '';
@@ -1769,7 +1780,7 @@ function renderKeywordEditor(state, focusTargetId = '') {
   if (state.runtimeSupported && state.runtimeView?.status === 'invalid') html +=
     '<button type="button" class="btn btn-sm secondary" onclick="disableInvalidKeywordRuntime()">保留规则，改为关闭状态</button>';
   if (!state.editable) {
-    html += '<p role="status">' + esc(state.compatibility) + '</p><pre>' + esc(JSON.stringify(state.config.keyword_replies ?? {}, null, 2)) + '</pre>';
+    html += '<p role="status">' + esc(state.compatibility) + '</p><pre>' + esc(JSON.stringify(keywordReadonlyValue(state.config), null, 2)) + '</pre>';
   } else {
     const legacyProblem = state.entries.some((row, i, all) => !row.keyword.trim() ||
       all.some((other, j) => j !== i && other.keyword.toLowerCase() === row.keyword.toLowerCase()));
@@ -1793,13 +1804,19 @@ function renderKeywordEditor(state, focusTargetId = '') {
     html += '<details open><summary>服务器最新关键词（只读，尚未覆盖草稿）</summary>' +
       '<p>' + esc(state.latest.keyword_reply_runtime?.message || '此服务未返回运行时能力') +
       ' · 最新开关：' + (state.latest.keyword_reply_runtime?.enabled === true ? '启用' : '关闭') + '</p><pre>' +
-      esc(JSON.stringify(state.latest.keyword_reply_editor?.entries ?? state.latest.keyword_replies, null, 2)) + '</pre></details>';
+      esc(JSON.stringify(keywordReadonlyValue(state.latest), null, 2)) + '</pre></details>';
     if (keywordViewSupported(state.latest.keyword_reply_editor) &&
         (!state.runtimeSupported || keywordRuntimeSupported(state.latest.keyword_reply_runtime))) html +=
       '<button id="keyword-accept-latest" type="button" class="btn btn-sm secondary" onclick="acceptLatestKeywordBaseline()">确认已对照，保留草稿并使用最新基线</button>';
   }
-  if (hadFocus) focused.blur?.();
-  root.innerHTML = html;
+  // Detaching the active node can dispatch a native change event in browsers.
+  // Ignore that synthetic repaint-side event so an async status is not cleared.
+  repaintingKeywordEditor = true;
+  try {
+    root.innerHTML = html;
+  } finally {
+    repaintingKeywordEditor = false;
+  }
   if (state.editable) state.entries.forEach((row, i) => {
     // HTML parsing strips a textarea's initial LF. Assign literal values after
     // rendering; unchanged legacy CR/CRLF remain in the draft, not read from DOM.
@@ -2063,7 +2080,7 @@ async function loadBotConfig() {
     }
     document.getElementById('cfg-persona_id').dataset.initialId = state.fields.persona_id;
     form.oninput = form.onchange = () => {
-      if (!botDraftIsCurrent(state)) return;
+      if (repaintingKeywordEditor || !botDraftIsCurrent(state)) return;
       state.message = '';
       state.error = false;
       captureBotConfigDraft();
