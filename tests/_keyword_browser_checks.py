@@ -1,4 +1,4 @@
-"""Original 34 browser probes, two configuration-error checks, and six focus checks.
+"""Original 34 browser probes, two configuration-error checks, 12 runtime checks, and six focus checks.
 
 Only browser_keyword_editor.py executes these; no production imports or temp harnesses.
 """
@@ -8,11 +8,12 @@ import json
 
 
 SETUP = r"""(async()=>{
-window.fake={calls:[], mode:'ok', serial:0, holds:{}, resolvers:{}, loadHolds:{}, loadResolvers:{},confirmations:[],xss:0};
+window.fake={calls:[], mode:'ok', serial:0, holds:{}, resolvers:{}, loadHolds:{}, loadResolvers:{},confirmations:[],xss:0,runtimeCapability:true};
 const rows=[{keyword:'10',reply:'multi\nline'},{keyword:'2',reply:'next'}];
-const config=id=>({bot_id:id,nickname:id==='bot_001'?'Acceptance One':'Acceptance Two',persona_id:'persona_001',enabled:true,command_prefix:'/',keyword_replies:{'10':'multi\nline','2':'next'},keyword_reply_editor:{version:1,editable:true,entries:structuredClone(rows),baseline:'opaque-'+id+'-0'}});
+const config=id=>({bot_id:id,nickname:id==='bot_001'?'Acceptance One':'Acceptance Two',persona_id:'persona_001',enabled:true,command_prefix:'/',keyword_replies:{'10':'multi\nline','2':'next'},keyword_replies_enabled:false,keyword_reply_editor:{version:1,editable:true,entries:structuredClone(rows),baseline:'opaque-'+id+'-0'}});
 fake.configs={bot_001:config('bot_001'),bot_002:config('bot_002')};
 const response=(body,status=200)=>new Response(JSON.stringify(body),{status,headers:{'content-type':'application/json'}});
+const runtime=id=>{const c=fake.configs[id];return {version:1,supported:true,enabled:c.keyword_replies_enabled===true,baseline:'runtime-v1:'+id+'-'+fake.serial+'-'+(c.keyword_replies_enabled===true?1:0),status:'active',applied:true,message:'关键词运行时已接入；启用后对本 Bot 生效。'}};
 window.confirm=message=>{fake.confirmations.push(message);return true};
 api=async(path,options={})=>{
  const method=options.method||'GET'; const body=options.body?structuredClone(options.body):null;
@@ -21,16 +22,22 @@ api=async(path,options={})=>{
  const m=path.match(/^\/api\/bots\/(bot_001|bot_002)\/config$/);
  if(!m) throw new Error('Unexpected fake API path '+path);
  const id=m[1];
- if(method==='GET') { if(fake.loadFailure) return response({detail:{message:'Bot 配置加载失败，请检查配置文件后重试',field:'config'}},503); if(fake.loadHolds[id]) await new Promise(resolve=>fake.loadResolvers[id]=resolve); return response(fake.configs[id]); }
+ if(method==='GET') { if(fake.loadFailure) return response({detail:{message:'Bot 配置加载失败，请检查配置文件后重试',field:'config'}},503); if(fake.loadHolds[id]) await new Promise(resolve=>fake.loadResolvers[id]=resolve); const data=structuredClone(fake.configs[id]); if(fake.runtimeCapability) data.keyword_reply_runtime=runtime(id); return response(data); }
  if(method!=='PUT') throw new Error('Unexpected fake API method '+method);
  if(fake.mode==='conflict') return response({detail:{message:'baseline conflict'}},409);
  if(fake.mode==='rowerror') return response({detail:{row:2,message:'server rejects row two'}},422);
+ if(body.keyword_reply_entries && body.keyword_reply_baseline!==fake.configs[id].keyword_reply_editor.baseline) return response({detail:{message:'关键词已被其他请求修改',field:'keyword_reply_baseline'}},409);
+ if(body.keyword_reply_activation && body.keyword_reply_activation.baseline!==runtime(id).baseline) return response({detail:{message:'关键词启用状态已被其他请求修改',field:'keyword_reply_activation'}},409);
+ if(body.keyword_reply_activation && !fake.runtimeCapability) return response({detail:{message:'当前服务未接入关键词运行时',field:'keyword_reply_activation'}},503);
  Object.assign(fake.configs[id],body.data||{});
  if(body.keyword_reply_entries){ fake.configs[id].keyword_reply_editor={version:1,editable:true,entries:structuredClone(body.keyword_reply_entries),baseline:'opaque-'+id+'-'+(++fake.serial)}; fake.configs[id].keyword_replies=Object.fromEntries(body.keyword_reply_entries.map(r=>[r.keyword,r.reply])); }
+ if(body.keyword_reply_activation){ fake.configs[id].keyword_replies_enabled=body.keyword_reply_activation.enabled===true; ++fake.serial; }
  if(fake.mode==='hold') await new Promise(resolve=>fake.resolvers[id]=resolve);
  if(fake.mode==='unknown') throw new TypeError('simulated lost acknowledgement');
  if(fake.mode==='unknown-unmatched'){fake.configs[id].keyword_reply_editor.entries=[{keyword:'external',reply:'other'}];throw new TypeError('simulated ambiguous acknowledgement')}
- return response({status:'ok',keyword_reply_editor:fake.configs[id].keyword_reply_editor});
+ const result={status:'ok',keyword_reply_editor:fake.configs[id].keyword_reply_editor};
+ if(fake.runtimeCapability) result.keyword_reply_runtime=runtime(id);
+ return response(result);
 };
 window.fetch=()=>{throw new Error('Unexpected network fetch after fake API injection')};
 document.getElementById('login-wrap').classList.add('hidden');
@@ -724,6 +731,14 @@ async def extra_acceptance(b, report):
 
 async def focus_acceptance(b, report):
     """Native pointer actions, keyboard continuation, and delayed-read focus."""
+    # Reload the panel first: earlier suites leave the headless window's
+    # sequential focus navigation start point behind, and that stale state
+    # survives DOM re-renders. A real user switches pages with a fresh document,
+    # so exercise the focus checks on one too.
+    await b.call(
+        "browsingContext.navigate",
+        {"context": b.context, "url": report["url"], "wait": "complete"},
+    )
     await b.call(
         "browsingContext.setViewport",
         {"context": b.context, "viewport": {"width": 1280, "height": 900}, "devicePixelRatio": 1},
@@ -733,12 +748,32 @@ async def focus_acceptance(b, report):
 
     async def reset():
         await b.ev(
-            '(async()=>{botConfigDrafts.clear();keywordEditorState=null;'
+            '(async()=>{const a=document.activeElement;if(a&&a.blur)a.blur();'
+            'botConfigDrafts.clear();keywordEditorState=null;'
             'document.getElementById("config-bot-select").value="bot_001";'
             'await loadBotConfig();return true})()'
         )
 
+    element = "({id:document.activeElement.id,tag:document.activeElement.tagName,"
+    element += "html:(document.activeElement.outerHTML||'').slice(0,120)})"
+
+    async def wait_focus(target):
+        for _ in range(120):
+            current = await b.ev(element)
+            if current["id"] == target:
+                return current
+            await asyncio.sleep(0.02)
+        return await b.ev(element)
+
     async def tab_roundtrip(target):
+        await wait_focus(target)
+        # Firefox updates its sequential focus navigation start point on a later
+        # frame than the programmatic focus restore; pressing Tab immediately can
+        # still navigate from the old (removed) position. Let two frames settle.
+        await b.ev(
+            "new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))"
+        )
+        started = await b.ev(element)
         await b.call(
             "input.performActions",
             {
@@ -754,10 +789,19 @@ async def focus_acceptance(b, report):
                 }],
             },
         )
-        previous = await b.ev("document.activeElement.id")
+        previous_element = await b.ev(element)
+        previous = previous_element["id"]
         await b.keys(special=["\ue004"])
-        current = await b.ev("document.activeElement.id")
-        return {"previous": previous, "current": current, "passed": previous != target and current == target}
+        current_element = await b.ev(element)
+        current = current_element["id"]
+        return {
+            "started": started,
+            "previous_element": previous_element,
+            "previous": previous,
+            "current_element": current_element,
+            "current": current,
+            "passed": previous != target and current == target,
+        }
 
     for action, target in (
         ("keyword-compare-latest", "keyword-compare-latest"),
@@ -832,4 +876,308 @@ async def focus_acceptance(b, report):
         {"state": state, "tab": tab},
     )
     report["focus_fake_calls"] = await b.ev("structuredClone(fake.calls)")
+    await b.ev("botConfigDrafts.clear();keywordEditorState=null;true")
+
+
+async def runtime_acceptance(b, report):
+    """Per-bot keyword runtime switch against the fake API, including conflicts."""
+    await b.ev(SETUP)
+
+    async def snap():
+        state = await b.state()
+        state["switch"] = await b.ev(
+            "({checked:document.getElementById('keyword-runtime-enabled').checked,"
+            "disabled:document.getElementById('keyword-runtime-enabled').disabled,"
+            "status:document.getElementById('keyword-runtime-status').textContent})"
+        )
+        return state
+
+    async def wait_not_saving():
+        for _ in range(80):
+            state = await snap()
+            if not state["saving"]:
+                return state
+            await asyncio.sleep(0.05)
+        raise AssertionError("Timed out waiting for save to finish")
+
+    async def save():
+        await b.click("#config-bot-save")
+        return await wait_not_saving()
+
+    def activation_puts(state):
+        return [
+            put
+            for put in state["puts"]
+            if (put.get("body") or {}).get("keyword_reply_activation") is not None
+        ]
+
+    fresh = await snap()
+    b.probe(
+        "runtime-switch-default-off-visible",
+        fresh["switch"]["checked"] is False
+        and fresh["switch"]["disabled"] is False
+        and fresh["runtimeSupported"] is True
+        and "关键词运行时" in fresh["switch"]["status"]
+        and fresh["changed"] is False
+        and not fresh["puts"],
+        {"state": fresh},
+    )
+
+    await b.click("#keyword-runtime-enabled")
+    draft = await snap()
+    confirmations = await b.ev("structuredClone(fake.confirmations)")
+    saved = await save()
+    activation = activation_puts(saved)
+    b.probe(
+        "runtime-enable-confirmation-saves-activation-only",
+        draft["switch"]["checked"] is True
+        and draft["changed"] is True
+        and len(confirmations) == 1
+        and "启用" in confirmations[0]
+        and len(saved["puts"]) == 1
+        and len(activation) == 1
+        and (activation[0].get("body") or {}).get("keyword_reply_entries") is None
+        and activation[0]["body"]["keyword_reply_activation"]["version"] == 1
+        and activation[0]["body"]["keyword_reply_activation"]["enabled"] is True
+        and isinstance(
+            activation[0]["body"]["keyword_reply_activation"].get("baseline"), str
+        )
+        and saved["switch"]["checked"] is True
+        and saved["changed"] is False
+        and "其他请求" not in saved["message"],
+        {"draft": draft, "confirmations": confirmations, "saved": saved},
+    )
+
+    await b.fill("#keyword-reply-0", "enabled rule edit")
+    rule_saved = await save()
+    rule_puts = [
+        put
+        for put in rule_saved["puts"]
+        if (put.get("body") or {}).get("keyword_reply_entries") is not None
+    ]
+    await b.click("#keyword-runtime-enabled")
+    disable_state = await snap()
+    saved_activation_count = len(activation_puts(rule_saved))
+    disabled = await save()
+    disable_puts = activation_puts(disabled)[saved_activation_count:]
+    persisted = await b.ev(
+        "({rules:structuredClone(fake.configs.bot_001.keyword_replies),"
+        "enabled:fake.configs.bot_001.keyword_replies_enabled})"
+    )
+    b.probe(
+        "runtime-rule-save-refreshes-baseline-for-later-disable",
+        len(rule_puts) == 1
+        and "keyword_reply_activation" not in (rule_puts[0].get("body") or {})
+        and disable_state["changed"] is True
+        and len(disable_puts) == 1
+        and disable_puts[0]["body"]["keyword_reply_activation"]["enabled"] is False
+        and disabled["switch"]["checked"] is False
+        and disabled["changed"] is False
+        and "其他请求" not in disabled["message"],
+        {"rule_saved": rule_saved, "disable_state": disable_state, "disabled": disabled},
+    )
+    b.probe(
+        "runtime-disable-keeps-rules",
+        persisted["enabled"] is False
+        and persisted["rules"] == {"10": "enabled rule edit", "2": "next"}
+        and len(disabled["entries"]) == 2,
+        {"persisted": persisted, "entries": disabled["entries"]},
+    )
+
+    for initial_enabled in (False, True):
+        for outcome in ("ok", "unknown"):
+            await b.ev("botConfigDrafts.clear();keywordEditorState=null;true")
+            await b.ev(SETUP)
+            if initial_enabled:
+                await b.ev(
+                    "(async()=>{fake.configs.bot_001.keyword_replies_enabled=true;"
+                    "++fake.serial;botConfigDrafts.clear();keywordEditorState=null;"
+                    "await loadBotConfig();return true})()"
+                )
+            await b.fill("#keyword-reply-0", "rules submitted before switch edit")
+            await b.ev('fake.mode="hold";true')
+            await b.click("#config-bot-save")
+            in_flight = await snap()
+            await b.click("#keyword-runtime-enabled")
+            later_draft = await snap()
+            readback_draft = None
+            if outcome == "unknown":
+                await b.ev(
+                    'fake.mode="unknown";fake.loadHolds.bot_001=true;'
+                    "fake.resolvers.bot_001();true"
+                )
+                for _ in range(80):
+                    if await b.ev("typeof fake.loadResolvers.bot_001==='function'"):
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    raise AssertionError("Timed out waiting for unknown-save readback")
+                # Native edits during the confirming GET must also survive its response.
+                await b.click("#keyword-runtime-enabled")
+                await b.click("#keyword-runtime-enabled")
+                readback_draft = await snap()
+                await b.ev(
+                    'fake.mode="ok";fake.loadHolds.bot_001=false;'
+                    "fake.loadResolvers.bot_001();true"
+                )
+            else:
+                await b.ev('fake.mode="ok";fake.resolvers.bot_001();true')
+            confirmed = await wait_not_saving()
+            baseline = await b.ev("keywordEditorState.runtimeBaseline")
+            persisted_before = await b.ev("fake.configs.bot_001.keyword_replies_enabled")
+            saved = await save()
+            persisted_after = await b.ev(
+                "({enabled:fake.configs.bot_001.keyword_replies_enabled,"
+                "reply:fake.configs.bot_001.keyword_reply_editor.entries[0].reply})"
+            )
+            second_body = (saved["puts"][-1].get("body") or {})
+            b.probe(
+                "runtime-rule-save-keeps-later-"
+                + ("disable" if initial_enabled else "enable")
+                + ("-after-readback" if outcome == "unknown" else "-after-success"),
+                in_flight["saving"] is True
+                and in_flight["switch"]["disabled"] is False
+                and len(in_flight["puts"]) == 1
+                and "keyword_reply_activation" not in in_flight["puts"][0]["body"]
+                and later_draft["runtimeEnabled"] is not initial_enabled
+                and later_draft["switch"]["checked"] is not initial_enabled
+                and later_draft["changed"] is True
+                and (
+                    readback_draft is None
+                    or (
+                        readback_draft["saving"] is True
+                        and readback_draft["pending"] is True
+                        and readback_draft["runtimeEnabled"] is not initial_enabled
+                        and readback_draft["switch"]["checked"] is not initial_enabled
+                    )
+                )
+                and confirmed["runtimeEnabled"] is not initial_enabled
+                and confirmed["switch"]["checked"] is not initial_enabled
+                and confirmed["pending"] is False
+                and confirmed["changed"] is True
+                and len(confirmed["puts"]) == 1
+                and "后续编辑" in confirmed["message"]
+                and persisted_before is initial_enabled
+                and len(saved["puts"]) == 2
+                and second_body == {
+                    "data": {},
+                    "keyword_reply_activation": {
+                        "version": 1,
+                        "enabled": not initial_enabled,
+                        "baseline": baseline,
+                    },
+                }
+                and persisted_after["enabled"] is not initial_enabled
+                and persisted_after["reply"] == "rules submitted before switch edit"
+                and saved["runtimeEnabled"] is not initial_enabled
+                and saved["switch"]["checked"] is not initial_enabled
+                and saved["changed"] is False,
+                {
+                    "in_flight": in_flight,
+                    "later_draft": later_draft,
+                    "readback_draft": readback_draft,
+                    "confirmed": confirmed,
+                    "persisted_before": persisted_before,
+                    "saved": saved,
+                    "persisted_after": persisted_after,
+                },
+            )
+
+    await b.ev(SETUP)
+    await b.click("#keyword-runtime-enabled")
+    await b.ev(
+        "fake.configs.bot_001.keyword_replies_enabled=true;++fake.serial;true"
+    )
+    conflict = await save()
+    await b.ev("(async()=>{await compareLatestKeywords();return true})()")
+    details = await b.ev(
+        "document.querySelector('#keyword-replies-editor details')?.textContent || ''"
+    )
+    await b.click("#keyword-accept-latest")
+    adopted = await snap()
+    await b.click("#keyword-runtime-enabled")
+    fixed = await save()
+    fixed_config = await b.ev("fake.configs.bot_001.keyword_replies_enabled")
+    b.probe(
+        "runtime-activation-conflict-keeps-draft-and-adopts-baseline",
+        "其他请求" in conflict["message"]
+        and conflict["switch"]["checked"] is True
+        and conflict["changed"] is True
+        and "最新开关：启用" in details
+        and adopted["runtimeEnabled"] is True
+        and adopted["switch"]["checked"] is True
+        and adopted["changed"] is False
+        and "其他请求" not in fixed["message"]
+        and fixed["switch"]["checked"] is False
+        and fixed["changed"] is False
+        and fixed_config is False,
+        {
+            "conflict": conflict,
+            "details": details,
+            "adopted": adopted,
+            "fixed": fixed,
+            "fixed_config": fixed_config,
+        },
+    )
+
+    await b.ev(SETUP)
+    await b.ev(
+        "(async()=>{fake.runtimeCapability=false;botConfigDrafts.clear();"
+        "keywordEditorState=null;await loadBotConfig();return true})()"
+    )
+    unsupported = await snap()
+    puts_before = len(unsupported["puts"])
+    await b.click("#config-bot-save")
+    after_save = await wait_not_saving()
+    b.probe(
+        "runtime-unsupported-switch-disabled-no-activation-write",
+        unsupported["runtimeSupported"] is False
+        and unsupported["switch"]["disabled"] is True
+        and "未接入" in unsupported["switch"]["status"]
+        and len(after_save["puts"]) == puts_before,
+        {"state": unsupported, "after_save": after_save},
+    )
+
+    await b.ev(SETUP)
+    await b.click("#keyword-runtime-enabled")
+    await b.ev(
+        '(async()=>{document.getElementById("config-bot-select").value="bot_002";'
+        "await loadBotConfig();return true})()"
+    )
+    other = await snap()
+    await b.ev(
+        '(async()=>{document.getElementById("config-bot-select").value="bot_001";'
+        "await loadBotConfig();return true})()"
+    )
+    back = await snap()
+    b.probe(
+        "runtime-draft-isolated-per-bot",
+        other["switch"]["checked"] is False
+        and other["changed"] is False
+        and back["runtimeEnabled"] is True
+        and back["switch"]["checked"] is True
+        and back["changed"] is True,
+        {"other": other, "back": back},
+    )
+
+    await b.ev(SETUP)
+    await b.ev(
+        "(async()=>{fake.configs.bot_001.keyword_reply_editor={version:1,editable:true,"
+        'entries:[{keyword:"",reply:"legacy blank"}],baseline:"opaque-bot_001-0"};'
+        'fake.configs.bot_001.keyword_replies={"":"legacy blank"};'
+        "botConfigDrafts.clear();keywordEditorState=null;await loadBotConfig();return true})()"
+    )
+    await b.click("#keyword-runtime-enabled")
+    blocked = await save()
+    blocked_config = await b.ev("fake.configs.bot_001.keyword_replies_enabled")
+    b.probe(
+        "runtime-enable-blocked-by-invalid-legacy-rules",
+        len(blocked["puts"]) == 0
+        and blocked["switch"]["checked"] is True
+        and blocked["changed"] is True
+        and "启用前请先修复" in blocked["message"]
+        and blocked_config is False,
+        {"state": blocked, "config_enabled": blocked_config},
+    )
+    report["runtime_fake_calls"] = await b.ev("structuredClone(fake.calls)")
     await b.ev("botConfigDrafts.clear();keywordEditorState=null;true")
