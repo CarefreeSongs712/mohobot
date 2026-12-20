@@ -867,6 +867,7 @@ class MessageHandler:
         text = ""
         markers: list[str] = []
         first_photo: dict | None = None  # 需要识别概要的第一张照片(其余照片只留占位)
+        first_photo_marker_index: int | None = None
         for seg in segs:
             if not isinstance(seg, dict):
                 continue
@@ -887,6 +888,7 @@ class MessageHandler:
                     markers.append("[图片]")
                     if first_photo is None:
                         first_photo = seg
+                        first_photo_marker_index = len(markers) - 1
                 continue
             markers.append(self._SEG_PLACEHOLDERS.get(stype, "[消息]"))
 
@@ -895,11 +897,9 @@ class MessageHandler:
                 bot_id, first_photo, describe_missing=describe_missing,
             )
             if desc:
-                # 替换第一张照片的 "[图片]" 占位为 带概要 形式
-                for i in range(len(markers) - 1, -1, -1):
-                    if markers[i] == "[图片]":
-                        markers[i] = f"[图片]（概要：{desc}）"
-                        break
+                # 只替换被描述的第一张照片对应的 marker。
+                if first_photo_marker_index is not None:
+                    markers[first_photo_marker_index] = f"[图片]（概要：{desc}）"
 
         body = " ".join(m for m in markers if m)
         if text or body:

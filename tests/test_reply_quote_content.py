@@ -8,11 +8,13 @@
 3. 引用(reply)消息解析: get_msg 取内容+发送者+图片概要, 结果带 TTL 缓存
 4. 解析失败(查不到/无内容)静默返回 "" 并短缓存, 不重复打接口
 5. 引用内容并入该条 user 消息(_build_user_store_content), 供后续轮次追溯
+6. 多图概要只附到被描述的首张无 summary 照片, 保持现有文字/表情/引用渲染顺序
 """
 
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -113,6 +115,120 @@ async def test_bad_desc_keeps_placeholder():
     h = _handler(_image_cache=_DescribeCache("[图片下载失败]"))
     out = await h._render_message_content("bot_001", [IMG_PHOTO], describe_missing=True)
     assert out == "[图片]", out
+
+
+async def test_two_photos_summary_matches_described_photo():
+    first = {"type": "image", "data": {"file": "photo_A.jpg"}}
+    second = {"type": "image", "data": {"file": "photo_B.jpg"}}
+    for describe_missing in (False, True):
+        describe = AsyncMock(return_value="DESC_OF_photo_A.jpg")
+        h = _handler(_describe_seg_image=describe)
+        out = await h._render_message_content(
+            "bot_001", [first, second], describe_missing=describe_missing,
+        )
+        assert out == "[图片]（概要：DESC_OF_photo_A.jpg） [图片]", out
+        describe.assert_awaited_once_with(
+            "bot_001", first, describe_missing=describe_missing,
+        )
+
+
+async def test_three_photos_summary_matches_described_photo():
+    photos = [
+        {"type": "image", "data": {"file": "photo_A.jpg"}},
+        {"type": "image", "data": {"file": "photo_B.jpg"}},
+        {"type": "image", "data": {"file": "photo_C.jpg"}},
+    ]
+    for describe_missing in (False, True):
+        describe = AsyncMock(return_value="DESC_OF_photo_A.jpg")
+        h = _handler(_describe_seg_image=describe)
+        out = await h._render_message_content(
+            "bot_001", photos, describe_missing=describe_missing,
+        )
+        assert out == "[图片]（概要：DESC_OF_photo_A.jpg） [图片] [图片]", out
+        describe.assert_awaited_once_with(
+            "bot_001", photos[0], describe_missing=describe_missing,
+        )
+
+
+async def test_summary_image_before_photo_keeps_own_marker():
+    second = {"type": "image", "data": {"file": "photo_B.jpg"}}
+    for describe_missing in (False, True):
+        describe = AsyncMock(return_value="DESC_OF_photo_B.jpg")
+        h = _handler(_describe_seg_image=describe)
+        out = await h._render_message_content(
+            "bot_001", [IMG_STICKER, second], describe_missing=describe_missing,
+        )
+        assert out == "[动画表情] [图片]（概要：DESC_OF_photo_B.jpg）", out
+        describe.assert_awaited_once_with(
+            "bot_001", second, describe_missing=describe_missing,
+        )
+
+
+async def test_all_images_with_summary_skip_description():
+    images = [
+        IMG_STICKER,
+        {"type": "image", "data": {"file": "photo_B.jpg", "summary": "图片"}},
+        {"type": "image", "data": {"file": "photo_C.jpg", "summary": "[风景]"}},
+    ]
+    for describe_missing in (False, True):
+        describe = AsyncMock(return_value="UNUSED_DESCRIPTION")
+        h = _handler(_describe_seg_image=describe)
+        out = await h._render_message_content(
+            "bot_001", images, describe_missing=describe_missing,
+        )
+        assert out == "[动画表情] [图片] [风景]", out
+        describe.assert_not_awaited()
+
+
+async def test_single_photo_summary_matches_described_photo():
+    for describe_missing in (False, True):
+        describe = AsyncMock(return_value="DESC_OF_photo.jpg")
+        h = _handler(_describe_seg_image=describe)
+        out = await h._render_message_content(
+            "bot_001", [IMG_PHOTO], describe_missing=describe_missing,
+        )
+        assert out == "[图片]（概要：DESC_OF_photo.jpg）", out
+        describe.assert_awaited_once_with(
+            "bot_001", IMG_PHOTO, describe_missing=describe_missing,
+        )
+
+
+async def test_photo_summary_does_not_replace_later_image_summary():
+    later = {"type": "image", "data": {"file": "photo_B.jpg", "summary": "图片"}}
+    describe = AsyncMock(return_value="DESC_OF_photo.jpg")
+    h = _handler(_describe_seg_image=describe)
+    out = await h._render_message_content("bot_001", [IMG_PHOTO, later])
+    assert out == "[图片]（概要：DESC_OF_photo.jpg） [图片]", out
+    describe.assert_awaited_once_with("bot_001", IMG_PHOTO, describe_missing=False)
+
+
+async def test_mixed_segments_keep_photo_marker_and_rendering_order():
+    first = {"type": "image", "data": {"file": "photo_A.jpg"}}
+    second = {"type": "image", "data": {"file": "photo_B.jpg"}}
+    message = [
+        {"type": "reply", "data": {"id": "42"}},
+        {"type": "text", "data": {"text": "前文"}},
+        {"type": "at", "data": {"qq": "123"}},
+        IMG_STICKER,
+        {"type": "face", "data": {"id": "1"}},
+        first,
+        {"type": "text", "data": {"text": "两图之间"}},
+        second,
+        {"type": "text", "data": {"text": "末尾"}},
+    ]
+    for describe_missing in (False, True):
+        describe = AsyncMock(return_value="DESC_OF_photo_A.jpg")
+        h = _handler(_describe_seg_image=describe)
+        out = await h._render_message_content(
+            "bot_001", message, describe_missing=describe_missing,
+        )
+        assert out == (
+            "前文两图之间末尾 [动画表情] [表情] "
+            "[图片]（概要：DESC_OF_photo_A.jpg） [图片]"
+        ), out
+        describe.assert_awaited_once_with(
+            "bot_001", first, describe_missing=describe_missing,
+        )
 
 
 def test_extract_reply_id():
