@@ -1,0 +1,352 @@
+{
+  "recorded_at": "2026-12-09T13:45:22+08:00",
+  "branch": "feat/issue210-keyword-editor",
+  "base_commit": "6db376d401d1c3005a2af779e3b1888bedaafd1e",
+  "remote_dev_checked": "1bd570316d7d8d7aead84dc0e08359967b71f283",
+  "scope": "修复 PR #215 行评论 #discussion_r4851725459（P3）：关键词编辑器整块重绘后恢复键盘焦点，含异步读取期间焦点已转移、空列表回退，以及 Firefox Tab 起点；不改配置协议、保存事务或草稿状态机",
+  "decisions": {
+    "capture-at-repaint": "在重绘前捕获 activeElement/是否在编辑器内/控件ID/文本选区；异步响应到达时不抢回用户已移动的焦点",
+    "operation-targets": "对照→对照按钮；采用基线→保存按钮；清空或删除末行→添加规则按钮；原控件消失时按添加/对照回退",
+    "blur-before-replace": "替换 innerHTML 前先对聚焦节点 blur()；否则 Firefox 的 Tab 导航起点仍停在被移除节点",
+    "stable-ids": "为三个操作按钮补固定 ID，业务数据不参与构造",
+    "no-protocol-change": "配置读写、baseline 冲突、草稿状态机不变"
+  },
+  "sources_sha256": {
+    "mohobot/web_panel/static/index.html": "26b19cf02d014b8f446a8688a9c85a97e08498246eadd4b58c74d3faff8e4e00",
+    "tests/_keyword_browser_checks.py": "53af04fc15d495c0be98fe3cca1e997e8fbc5e867dbffe281170ea878f12495d",
+    "tests/browser_keyword_editor.py": "80ea971a48a0a537c1105dbc73f4b3bfe1af6ed731ceaee73abc0c0988767de9",
+    "tests/test_keyword_editor_webui.py": "7f9749c69105ce599cb8fda6ea1de625401f04095763df4fdcd0b50133be11f5",
+    "docs/DEVELOPMENT.md": "192a831b17d7f884b701d9dcddb4315c9ab2509cab8c63e95f3f54a4a1aeb656",
+    "docs/DESIGN-INDEX.md": "bfadd7d7cf08d5b3a52abb9a5f506e60608daaa83dcd1bd6b3a0ada60b643371",
+    "docs/superpowers/specs/2026-12-07-issue210-keyword-editor-design.md": "dd266c63f0aa4f77b8fed1a86f2fe4f4abfaff53167a2e3f9b369b9b8fde7bca",
+    "docs/validation/2026-12-09-pr215-focus.md": "e492c47239791fe37472dba93c98c4aedadf25ec577300f90afa2afba4c9ef03"
+  },
+  "environment": {
+    "platform": "Linux 6.8.0-134-generic x86_64",
+    "python": "3.12.3",
+    "sqlite": "3.45.1",
+    "pytest": "8.4.2",
+    "firefox": "Mozilla Firefox 160.0.1",
+    "time_zone": "Asia/Shanghai"
+  },
+  "isolation": {
+    "mode": "PR215 独立 git worktree 内运行；未复制/未改动主工作区，未触碰业务数据与配置",
+    "network": "测试命令清除 http_proxy/https_proxy/all_proxy 及大写变体、no_proxy；无外网请求",
+    "browser": "临时 profile、回环静态 HTTP、内存假 API；不登录真实面板、不启动真实 Bot",
+    "data": "pytest 临时目录与脚本自身 --output 新目录；输入源码哈希稳定"
+  },
+  "checks": [
+    {
+      "label": "keyword-editor-dom",
+      "command": [
+        ".venv/bin/python",
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "tests/test_keyword_editor_webui.py"
+      ],
+      "exit_code": 0,
+      "summary": "1 passed in 6.39s",
+      "log": "/tmp/pr215-final-dom.log",
+      "log_sha256": "6ea838fdb95b377f0b924e15a590a104ad4ff95efb8447ee16342e950bf7d319"
+    },
+    {
+      "label": "root-pytest",
+      "command": [
+        ".venv/bin/python",
+        "-m",
+        "pytest",
+        "-q",
+        "-n",
+        "4",
+        "--dist",
+        "loadfile",
+        "-p",
+        "no:cacheprovider",
+        "tests",
+        "--ignore=tests/test_concurrency.py"
+      ],
+      "exit_code": 0,
+      "summary": "1662 passed, 7 warnings in 88.16s (0:01:28)",
+      "log": "/tmp/pr215-final-pytest.log",
+      "log_sha256": "d61d6ed26c4a6978a39cb12e106453cea33ed81f0afee47c625e88282523c6d5"
+    },
+    {
+      "label": "firefox-acceptance",
+      "command": [
+        ".venv/bin/python",
+        "-B",
+        "tests/browser_keyword_editor.py",
+        "--firefox",
+        "/snap/firefox/current/usr/lib/firefox/firefox",
+        "--output",
+        "/tmp/mohobot-pr215-focus-firefox-20261209-v7"
+      ],
+      "exit_code": 0,
+      "summary": "42/42 probes passed; source_stable=true; cleanup all true",
+      "report": "browser 段"
+    },
+    {
+      "label": "concurrency",
+      "command": [
+        ".venv/bin/python",
+        "tests/test_concurrency.py"
+      ],
+      "exit_code": 0,
+      "summary": "ALL CONCURRENCY TESTS PASSED",
+      "log": "/tmp/pr215-final-concurrency.log",
+      "log_sha256": "718f63320b869be9517c456023c8941e970ed2816f23bc74d459b0bc37755ecf"
+    },
+    {
+      "label": "ban-pipeline",
+      "command": [
+        ".venv/bin/python",
+        "tests/test_ban_pipeline.py"
+      ],
+      "exit_code": 0,
+      "summary": "Ran 14 tests; OK",
+      "log": "/tmp/pr215-final-ban.log",
+      "log_sha256": "94d3e576b8a5e9af28a04f9f0814a8dcabc8d2f7bb070375769e7d9e79d3176a"
+    },
+    {
+      "label": "plugin-reload",
+      "command": [
+        ".venv/bin/python",
+        "tests/test_plugin_reload.py"
+      ],
+      "exit_code": 0,
+      "summary": "ALL PLUGIN HOT-RELOAD TESTS PASSED",
+      "log": "/tmp/pr215-final-reload.log",
+      "log_sha256": "3c5ae7daa7f46c60f5c714d7b37bf758ad6b1bf7fe81292506a1f2399b21df7e"
+    },
+    {
+      "label": "smoke-startup",
+      "command": [
+        ".venv/bin/python",
+        "tests/smoke_startup.py"
+      ],
+      "exit_code": 0,
+      "summary": "startup OK; shutdown OK (offline, no sockets)",
+      "log": "/tmp/pr215-final-smoke.log",
+      "log_sha256": "656e7378c193844a0e458fc3cf40d3c9c08d211ac811f1bb053afb6eb9111715"
+    },
+    {
+      "label": "legacy-run-all",
+      "command": [
+        ".venv/bin/python",
+        "tests/_run_all.py"
+      ],
+      "exit_code": 0,
+      "summary": "180 passed, 0 failed (file-counted)",
+      "log": "/tmp/pr215-final-legacy.log",
+      "log_sha256": "867075bc49bd5df7f2a60dbaf1744795ebb101e38a53ed81715d6a2e95535328"
+    }
+  ],
+  "browser": {
+    "full_report": "/tmp/mohobot-pr215-focus-firefox-20261209-v7/report.json",
+    "full_report_sha256": "d21d7b91e53fb7f135edcb633d541075722906118244bf15eaa82d277a35cd3d",
+    "browser_version": "Firefox 160.0.1",
+    "browser_user_agent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0",
+    "scope": "实际面板 HTML、回环静态 HTTP、内存假 API、原生指针与键盘操作",
+    "expected_total": 42,
+    "passed": 42,
+    "total": 42,
+    "source_stable": true,
+    "tested_sources_sha256": {
+      "mohobot/web_panel/static/index.html": "26b19cf02d014b8f446a8688a9c85a97e08498246eadd4b58c74d3faff8e4e00",
+      "tests/browser_keyword_editor.py": "80ea971a48a0a537c1105dbc73f4b3bfe1af6ed731ceaee73abc0c0988767de9",
+      "tests/_keyword_browser_checks.py": "53af04fc15d495c0be98fe3cca1e997e8fbc5e867dbffe281170ea878f12495d"
+    },
+    "cleanup": {
+      "http_closed": true,
+      "http_thread_stopped": true,
+      "bidi_closed": true,
+      "firefox_reaped": true,
+      "firefox_group_reaped": true
+    },
+    "exitcode": 0,
+    "probes": [
+      {
+        "name": "unchanged-no-put",
+        "passed": true
+      },
+      {
+        "name": "keyboard-tab-focus",
+        "passed": true
+      },
+      {
+        "name": "real-controls-numeric-order-multiline-add-move-delete-save",
+        "passed": true
+      },
+      {
+        "name": "blank-row-error-focus",
+        "passed": true
+      },
+      {
+        "name": "duplicate-row-error-focus",
+        "passed": true
+      },
+      {
+        "name": "hostile-html-remains-literal",
+        "passed": true
+      },
+      {
+        "name": "narrow-editor-fit",
+        "passed": true
+      },
+      {
+        "name": "409-retains-draft",
+        "passed": true
+      },
+      {
+        "name": "comparison-read-only",
+        "passed": true
+      },
+      {
+        "name": "explicit-latest-baseline-adoption",
+        "passed": true
+      },
+      {
+        "name": "server-row-error-focus",
+        "passed": true
+      },
+      {
+        "name": "quick-bot-switch-late-response-and-draft",
+        "passed": true
+      },
+      {
+        "name": "pending-save-keeps-later-edits",
+        "passed": true
+      },
+      {
+        "name": "followup-save-only-later-draft",
+        "passed": true
+      },
+      {
+        "name": "unknown-response-readback-no-duplicate-put",
+        "passed": true
+      },
+      {
+        "name": "unknown-mismatch-repeated-save-readonly",
+        "passed": true
+      },
+      {
+        "name": "clear-all-empty-array-save",
+        "passed": true
+      },
+      {
+        "name": "native-controls-newline-normalization-explicit",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-starts-once",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-switch-other-bot-available",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-reentry-no-duplicate",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-reentry-ack-reenables-save",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-reentry-further-edit-and-followup-save",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-no-duplicate-after-completion",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-other-bot-draft-and-server-isolation",
+        "passed": true
+      },
+      {
+        "name": "leading-lf-literal-config-load",
+        "passed": true
+      },
+      {
+        "name": "leading-lf-literal-reorder-rerender",
+        "passed": true
+      },
+      {
+        "name": "leading-lf-first-content-line-keyboard-edit",
+        "passed": true
+      },
+      {
+        "name": "leading-lf-literal-edit-reorder-save-exact-payload",
+        "passed": true
+      },
+      {
+        "name": "legacy-cr-crlf-newline-key-load-keeps-raw-model",
+        "passed": true
+      },
+      {
+        "name": "legacy-cr-crlf-newline-key-noop-no-put",
+        "passed": true
+      },
+      {
+        "name": "legacy-cr-crlf-newline-key-reorder-save-raw-payload",
+        "passed": true
+      },
+      {
+        "name": "legacy-cr-crlf-newline-key-unrelated-edit-preserves-raw",
+        "passed": true
+      },
+      {
+        "name": "configuration-503-preserves-draft-and-prevents-writes",
+        "passed": true
+      },
+      {
+        "name": "configuration-503-explicit-reload-restores-draft-and-save",
+        "passed": true
+      },
+      {
+        "name": "actual-api-wrappers-unchanged-no-real-api-http",
+        "passed": true
+      },
+      {
+        "name": "repaint-focus-and-tab-keyword-compare-latest",
+        "passed": true
+      },
+      {
+        "name": "repaint-focus-and-tab-keyword-accept-latest",
+        "passed": true
+      },
+      {
+        "name": "repaint-focus-and-tab-keyword-clear-all",
+        "passed": true
+      },
+      {
+        "name": "late-comparison-preserves-outside-focus",
+        "passed": true
+      },
+      {
+        "name": "late-comparison-preserves-editor-selection",
+        "passed": true
+      },
+      {
+        "name": "delete-final-row-focuses-add-rule",
+        "passed": true
+      }
+    ],
+    "screenshots": {
+      "desktop": "/tmp/mohobot-pr215-focus-firefox-20261209-v7/regression-desktop.png",
+      "narrow": "/tmp/mohobot-pr215-focus-firefox-20261209-v7/regression-narrow.png"
+    }
+  },
+  "limits": [
+    "仅 Linux x86_64 / Firefox 160.0.1 / Python 3.12 实测；不证明 Windows、macOS、其他浏览器或真实后端与真实 Bot 行为",
+    "无头 BiDi 不执行按钮默认激活；动作由真实指针点击触发，按键仅用于验证 Tab 连续性",
+    "真实 Firefox 验收按需执行，不进入无浏览器的 CI；PR CI 以仓库既有门禁为准",
+    "未访问生产、未启动真实机器人或 LLM，未执行迁移、同步、数据清理、合并或部署，未向 GitHub 发表评论",
+    "本记录不改写 2026-12-07 与 2026-12-08 的历史验收数字"
+  ]
+}
