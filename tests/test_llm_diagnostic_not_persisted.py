@@ -258,8 +258,7 @@ async def test_proactive_chat_never_sends_llm_failure_text():
 
         assert sent == [], f"诊断被当作主动消息发出: {sent}"
         assert appended == [], appended
-        from mohobot.file_store import json_read
-        entry = (await json_read(Path(td) / "state.json"))["sessions"]["bot_001:123"]
+        entry = await engine._read_session("bot_001:123")
         assert entry["unanswered_count"] == 0
         assert entry["next_trigger_time"] == now[0] + 60, "失败后应正常重排"
 
