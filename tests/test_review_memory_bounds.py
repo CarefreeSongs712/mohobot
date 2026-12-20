@@ -1,0 +1,462 @@
+"""Review loader memory bounds (issue #236): rows load on demand and get evicted.
+
+Session list, classification counts and search rely only on each file's resident
+summary; rows are loaded when a session is opened or new bytes are parsed, and
+evicted once the hot budget is exceeded. Every assertion compares a budgeted
+instance against an instance that keeps everything in memory, and checks the
+summary-driven counts against plain row iteration. Synthetic history only.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _review_cache import cache_entry, cache_files  # noqa: E402
+from review.loader import (  # noqa: E402
+    MohobotData,
+    content_fingerprint,
+    entry_identity,
+)
+from review.main import _drop_legacy_sidecar  # noqa: E402
+
+ADMIN = "90001"
+BOTS = {"bot_001": "111", "bot_002": "222", "bot_003": "333"}
+BASE = 1_700_000_000
+EXEMPT = {ADMIN}
+PRIVATE = "bot_002/private/2000002"
+GROUP = "_merged/group/1000002"
+QUERIES = (
+    (" needle-alpha ", "", ""), ("NEEDLE-beta", "", "group"),
+    ("no-mid-message", "", "private"), ("引用路人", "bot_001", ""),
+    ("@ 提问", "bot_002", "group"), ("引用 bot", "bot_001", "group"),
+    ("不存在的词", "", ""),
+)
+
+
+def _append(path: Path, events: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as stream:
+        for event in events:
+            stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def _text(value: str) -> list[dict]:
+    return [{"type": "text", "data": {"text": value}}]
+
+
+def _user(mid: str, uid: str, text: str, time: int, *, message=None, group=None) -> dict:
+    event = {
+        "post_type": "message", "message_type": "group" if group else "private",
+        "time": time, "self_id": 111, "user_id": uid, "message_id": mid,
+        "sender": {"nickname": f"昵称{uid}", "card": f"成员{uid}"},
+        "message": message if message is not None else _text(text),
+    }
+    if group:
+        event["group_id"] = group
+    return event
+
+
+def _sent(mid: str, bot: str, text: str, time: int, *, group=None) -> dict:
+    event = {
+        "post_type": "message_sent", "message_type": "group" if group else "private",
+        "time": time, "self_id": int(BOTS[bot]), "user_id": 0, "message_id": mid,
+        "bot_id": bot, "source": "llm", "sender": {"nickname": bot},
+        "message": _text(text),
+    }
+    if group:
+        event["group_id"] = group
+    return event
+
+
+def _build(root: Path) -> None:
+    """12 private chats (3 bots x 4) and 3 merged groups with pending references.
+
+    Private files mix ordinary users, an exempt admin and a message_id-less row
+    that is archived twice (same content fingerprint). Group files contain bot
+    messages from two bots, @ and reply hits, replies to other members that never
+    resolve (pending forever), a duplicated message_id-less @-mention (listed
+    once) and plain messages that are not admitted at all. The largest file
+    holds 120 hot rows (100 published + 20 pending).
+    """
+    for bot, qq in BOTS.items():
+        (root / "bots" / bot).mkdir(parents=True)
+        (root / "bots" / bot / "config.json").write_text(
+            json.dumps({"nickname": bot.upper(), "qq": qq}), encoding="utf-8",
+        )
+    for b, bot in enumerate(BOTS, 1):
+        for c in range(4):
+            events = []
+            for r in range(20 + 3 * c):
+                uid = ADMIN if r % 10 == 5 else str(3_000_000 + c)
+                text = "NEEDLE-BETA 私聊" if r % 4 == 2 else f"needle-alpha 私聊消息 {r}"
+                events.append(_user(f"p{b}{c}-{r}", uid, text, BASE + r * 10))
+                events.append(_sent(f"pb{b}{c}-{r}", bot, f"bot 回复 {r}", BASE + r * 10 + 5))
+            no_mid = _user("", str(3_000_000 + c), "no-mid-message 私聊", BASE + 999)
+            events += [no_mid, dict(no_mid)]
+            _append(root / "history" / bot / "private" / f"{2_000_000 + c}.jsonl", events)
+    for g in range(3):
+        gid = str(1_000_000 + g)
+        events = []
+        for r in range(12 + 4 * g):
+            events.append(_sent(f"g{g}a-{r}", "bot_001", f"群回复 needle-alpha {r}",
+                                BASE + r * 10, group=gid))
+            if r % 2 == 0:
+                events.append(_sent(f"g{g}b-{r}", "bot_002", f"群回复 NEEDLE-BETA {r}",
+                                    BASE + r * 10 + 1, group=gid))
+            uid = ADMIN if r % 6 == 0 else str(4_000_000 + r)
+            events.append(_user(f"g{g}at-{r}", uid, f"@ 提问 {r}", BASE + r * 10 + 2, group=gid,
+                                message=[{"type": "at", "data": {"qq": BOTS["bot_001"]}}]
+                                + _text(f"@ 提问 {r}")))
+            if r % 2 == 0:
+                events.append(_user(f"g{g}rp-{r}", str(4_000_000 + r), f"引用 bot {r}",
+                                    BASE + r * 10 + 3, group=gid,
+                                    message=[{"type": "reply", "data": {"id": f"g{g}b-{r}"}}]
+                                    + _text(f"引用 bot {r}")))
+            # Replies to another member's message: tracked as pending, never resolved.
+            events.append(_user(f"g{g}pd-{r}", str(4_000_000 + r), f"引用路人 {r}",
+                                BASE + r * 10 + 4, group=gid,
+                                message=[{"type": "reply", "data": {"id": f"g{g}at-{r}"}}]
+                                + _text(f"引用路人 {r}")))
+            # A message_id-less row that @-mentions the bot, archived twice: both
+            # copies are published and the merged view deduplicates them.
+            no_mid = _user("", str(4_000_000 + r), "no-mid-message 群", BASE + r * 10 + 6, group=gid,
+                           message=[{"type": "at", "data": {"qq": BOTS["bot_001"]}}]
+                           + _text("no-mid-message 群"))
+            events += [no_mid, dict(no_mid)]
+            events.append(_user(f"g{g}pl-{r}", str(4_000_000 + r), f"普通聊天 {r}",
+                                BASE + r * 10 + 7, group=gid))
+        _append(root / "history" / "group" / f"{gid}.jsonl", events)
+
+
+def _identity(sk: str, row: dict) -> str:
+    return entry_identity(
+        row["mid"],
+        content_fingerprint(sk, row["kind"], row["time"], row["text"]),
+    )
+
+
+def _judgements(root: Path) -> dict[str, dict[str, dict]]:
+    """Review statuses over every session: normal / abnormal / a verdict outside every bucket."""
+    reference = MohobotData(root, exempt_uids=EXEMPT)
+    statuses: dict[str, dict[str, dict]] = {}
+    for index, session in enumerate(reference.list_sessions(force=True)):
+        sk = session["session_key"]
+        for order, row in enumerate(reference.filtered_rows(sk)):
+            bucket = (index * 7 + order) % 9
+            if bucket in (0, 1, 2):
+                status = ("normal", "abnormal", "skipped")[bucket]
+                statuses.setdefault(sk, {})[_identity(sk, row)] = {"status": status}
+    return statuses
+
+
+def _abnormal_map(statuses: dict[str, dict[str, dict]]) -> dict[str, dict]:
+    return {
+        sk: {identity: {"id": number, "tags": ["其他"], "note": ""}
+             for number, identity in enumerate(states, 1)
+             if states[identity]["status"] == "abnormal"}
+        for sk, states in statuses.items()
+    }
+
+
+def _hot(data: MohobotData) -> tuple[int, int]:
+    """(rows held in memory, loaded files)."""
+    loaded = [idx for idx in data._file_cache.values() if idx.loaded]
+    return (sum(len(idx.rows) + len(idx.pending_references) for idx in loaded), len(loaded))
+
+
+def _page(data: MohobotData, sk: str, statuses, abnormal, page: int) -> tuple:
+    result = data.page_entries(sk, statuses.get(sk, {}), abnormal.get(sk, {}), page, 5)
+    return (result["total"], result["unreviewed"], result["abnormal_count"],
+            tuple(result["abnormal_pages"]), result["pages"],
+            tuple((e["fingerprint"], e["status"], bool(e["abnormal"])) for e in result["entries"]))
+
+
+def _hits(data: MohobotData, query: str, bot: str, chat_type: str) -> list[tuple]:
+    return [
+        (r["session_key"], r["index"], r["fingerprint"], r["content"])
+        for r in data.search_content(query, bot=bot, chat_type=chat_type, limit=10_000)
+    ]
+
+
+def _snapshot(data: MohobotData, statuses, abnormal=None, samples: list | None = None) -> dict:
+    """Everything the panel reads from the loader, reduced to comparable values."""
+    abnormal = _abnormal_map(statuses) if abnormal is None else abnormal
+    mark = (lambda: None) if samples is None else (lambda: samples.append(_hot(data)))  # noqa: E731
+    sessions = data.list_sessions(force=True)
+    mark()
+    out = {
+        "sessions": [
+            (s["session_key"], s["total"], s["last_ts"], s["display_name"],
+             tuple(s.get("bots", ())))
+            for s in sessions
+        ],
+        "counts": data.classification_counts(statuses, revision=3),
+        "exempt": data.exempt_pending_counts(statuses),
+        "pages": {}, "unreviewed": {}, "search": {},
+    }
+    mark()
+    for session in sessions:
+        sk = session["session_key"]
+        first = data.page_entries(sk, statuses.get(sk, {}), abnormal.get(sk, {}), 1, 5)
+        mark()
+        out["pages"][sk] = (_page(data, sk, statuses, abnormal, 1),
+                            _page(data, sk, statuses, abnormal, first["pages"]))
+        out["unreviewed"][sk] = (
+            tuple(data.unreviewed_fingerprints(sk, statuses.get(sk, {}))),
+            data.unreviewed_count_session(sk, statuses.get(sk, {})),
+            tuple(e["fingerprint"] for e in data.entries_by_fingerprints(
+                sk, statuses.get(sk, {}), abnormal.get(sk, {}),
+                data.unreviewed_fingerprints(sk, statuses.get(sk, {}))[:2],
+            )),
+        )
+        mark()
+    for query, bot, chat_type in QUERIES:
+        out["search"][query, bot, chat_type] = _hits(data, query, bot, chat_type)
+        mark()
+    return out
+
+
+def _row_iteration_counts(root: Path, statuses) -> dict[str, tuple[int, int, int]]:
+    """The pre-#236 algorithm: classify every distinct row of every session."""
+    data = MohobotData(root, exempt_uids=EXEMPT)
+    out = {}
+    for session in data.list_sessions(force=True):
+        sk = session["session_key"]
+        seen: set[str] = set()
+        normal = abnormal = pending = 0
+        for row in data.filtered_rows(sk):
+            identity = _identity(sk, row)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            state = statuses.get(sk, {}).get(identity)
+            if state:
+                status = state["status"]
+            elif row["kind"] == "user" and row["uid"] in EXEMPT:
+                status = "exempt"
+            else:
+                status = "unreviewed"
+            if status == "normal":
+                normal += 1
+            elif status == "abnormal":
+                abnormal += 1
+            elif status == "unreviewed":
+                pending += 1
+        out[sk] = (normal, abnormal, pending)
+    return out
+
+
+def _summary_of(data: MohobotData, path: Path) -> tuple:
+    idx = data._file_cache[str(path)]
+    return (idx.session_total(True), idx.session_total(False), idx.distinct_total(), idx.last_ts,
+            idx.display_name, tuple(idx.mid_ids), sorted(idx.mid_others), sorted(idx.nomid_fps),
+            sorted(idx.nomid_keys.items()), dict(idx.exempt_counts),
+            sorted(idx.search_text.split(chr(10))))  # prefilter only: order is irrelevant
+
+
+def test_restart_restores_summaries_only_and_rows_load_on_demand(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _build(root)
+    cache = tmp_path / "cache" / "loader_cache.db"
+    first = MohobotData(root, cache_path=cache, exempt_uids=EXEMPT)
+    expected = _snapshot(first, _judgements(root))
+    assert _hot(first)[1] == 15 and _hot(first)[0] > 700  # the old behaviour: every row stays
+    first.flush_cache()
+    stored = cache_files(cache)
+    assert len(stored) == 15
+    assert all(entry["summary"]["row_count"] > 0 for entry in stored.values())
+
+    # A restarted instance only reads metadata and summaries: no row is in memory.
+    cold = MohobotData(root, cache_path=cache, exempt_uids=EXEMPT)
+    statuses = _judgements(root)
+    assert cold.classification_counts(statuses, revision=3) == expected["counts"]
+    assert cold.exempt_pending_counts(statuses) == expected["exempt"]
+    assert _hot(cold) == (0, 0)
+    assert all(not idx.loaded for idx in cold._file_cache.values())
+    for query, bot, chat_type in QUERIES:
+        assert _hits(cold, query, bot, chat_type) == expected["search"][query, bot, chat_type]
+    assert _hot(cold) == (0, 0)  # search reads rows without loading any index
+
+    # Opening a session loads exactly that file, from the cache rather than history.
+    with patch.object(cold, "_parse_line", side_effect=AssertionError("cache miss reparse")), \
+            patch.object(cold, "_parse_merged_line", side_effect=AssertionError("cache miss reparse")):
+        rows = cold.filtered_rows(PRIVATE)
+        assert _hot(cold) == (54, 1)
+        group = cold.filtered_rows(GROUP)
+        assert _hot(cold) == (54 + 120, 2)
+    assert len(rows) == 54 and rows[0]["mid"] == "p22-0" and rows[-1]["mid"] == ""
+    assert len(group) == 80 and {row["bot"] for row in group} == {"bot_001", "bot_002"}
+    assert [row["mid"] for row in group][-1] == ""
+    assert _snapshot(cold, _judgements(root))["pages"][GROUP] == expected["pages"][GROUP]
+    assert _snapshot(cold, statuses)["search"] == expected["search"]
+
+
+def test_budgeted_instances_match_the_in_memory_instance(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _build(root)
+    statuses = _judgements(root)
+    abnormal = _abnormal_map(statuses)
+    reference = MohobotData(root, exempt_uids=EXEMPT)
+    reference._HOT_ROW_BUDGET, reference._HOT_FILE_BUDGET = 10 ** 9, 10 ** 9
+    expected = _snapshot(reference, statuses, abnormal)
+    assert _hot(reference)[1] == 15  # the reference really keeps everything in memory
+
+    for number, cache in enumerate((None, tmp_path / "loader_cache.db")):
+        data = MohobotData(root, cache_path=cache, exempt_uids=EXEMPT)
+        data._HOT_ROW_BUDGET, data._HOT_FILE_BUDGET = 150, 2
+        samples: list[tuple[int, int]] = []
+        assert _snapshot(data, statuses, abnormal, samples) == expected
+        # No single file exceeds the row budget, so the budget is a hard bound
+        # after every entry point, with or without a cache to fall back to.
+        assert max(rows for rows, _files in samples) <= 150, (number, samples)
+        assert max(files for _rows, files in samples) <= 2, (number, samples)
+        assert any(rows == 120 for rows, _files in samples)  # the largest file did get loaded
+        if cache is not None:
+            data.close()
+
+
+def test_summary_counts_equal_row_iteration(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _build(root)
+    statuses = _judgements(root)
+    assert any(state["status"] == "skipped" for states in statuses.values() for state in states.values())
+    expected = _row_iteration_counts(root, statuses)
+    assert sum(counts[0] for counts in expected.values()) > 0
+    assert sum(counts[1] for counts in expected.values()) > 0
+    assert sum(counts[2] for counts in expected.values()) > 0
+
+    for cache in (None, tmp_path / "loader_cache.db"):
+        for budget in (10 ** 9, 40):
+            data = MohobotData(root, cache_path=cache, exempt_uids=EXEMPT)
+            data._HOT_ROW_BUDGET = budget
+            assert data.classification_counts(statuses, revision=5) == expected
+            assert data.unreviewed_counts(statuses, revision=5) == {
+                sk: counts[2] for sk, counts in expected.items() if counts[2]
+            }
+            if cache is None:
+                continue
+            data.flush_cache()
+            # Restored summaries classify identically without loading a single row.
+            cold = MohobotData(root, cache_path=cache, exempt_uids=EXEMPT)
+            assert cold.classification_counts(statuses, revision=5) == expected
+            assert _hot(cold) == (0, 0)
+            counted = cold.exempt_pending_counts(statuses)
+            assert _hot(cold) == (0, 0)
+            exempt_open = 0
+            for session in cold.list_sessions(force=True):
+                sk = session["session_key"]
+                for row in cold.filtered_rows(sk):  # exempt rows still without a verdict
+                    if (row["kind"] == "user" and row["uid"] in EXEMPT
+                            and _identity(sk, row) not in statuses.get(sk, {})):
+                        exempt_open += 1
+            assert sum(counted.values()) == exempt_open > 0
+            cold.close()
+
+
+def test_incremental_summary_matches_a_fresh_full_parse(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _build(root)
+    group = root / "history" / "group" / "1000000.jsonl"
+    private = root / "history" / "bot_001" / "private" / "2000000.jsonl"
+    data = MohobotData(root, exempt_uids=EXEMPT)
+    data.list_sessions(force=True)
+    before = _summary_of(data, group)
+    with patch.object(data, "_summary_rebuild", wraps=data._summary_rebuild) as rebuild:
+        # Pure append: an exempt admin message, a bot reply and a message without id.
+        _append(private, [
+            _user("late-p", ADMIN, "needle-alpha 追加", BASE + 5_000),
+            _sent("late-pb", "bot_001", "bot 追加", BASE + 5_001),
+            _user("", "3000000", "no-mid-message 追加", BASE + 5_002),
+        ])
+        data.list_sessions(force=True)
+        # A reference to a Bot message that is archived later: pending until then.
+        _append(group, [_user("g0-wait", "4000001", "等迟到", BASE + 5_010, group="1000000",
+                              message=[{"type": "reply", "data": {"id": "g0-late"}}] + _text("等迟到"))])
+        data.list_sessions(force=True)
+        assert _summary_of(data, group) == before  # pending rows are not published
+        _append(group, [_sent("g0-late", "bot_002", "迟到的 bot", BASE + 5_011, group="1000000")])
+        data.list_sessions(force=True)
+        assert rebuild.call_count == 0  # appends and the late owner never rescan published rows
+
+    fresh = MohobotData(root, exempt_uids=EXEMPT)
+    fresh.list_sessions(force=True)
+    for target in (group, private):
+        assert _summary_of(data, target) == _summary_of(fresh, target)
+    index = data._file_cache[str(private)]
+    assert index.display_name == "成员3000000" and index.session_total(False) == 45
+    published = data.filtered_rows("_merged/group/1000000")
+    assert published[-2]["mid"] == "g0-wait" and published[-2]["bot"] == "bot_002"
+
+    # A same-length rewrite invalidates the file: the summary is rebuilt from scratch.
+    old, new = '"needle-alpha 私聊消息 1"'.encode(), '"needle-alpha 私聊消息 9"'.encode()
+    raw = private.read_bytes()
+    assert raw.count(old) == 1 and len(old) == len(new)
+    private.write_bytes(raw.replace(old, new))
+    with patch.object(data, "_summary_rebuild", wraps=data._summary_rebuild) as rebuild:
+        data.list_sessions(force=True)
+    assert rebuild.call_count == 1
+    fresh = MohobotData(root, exempt_uids=EXEMPT)
+    fresh.list_sessions(force=True)
+    assert _summary_of(data, private) == _summary_of(fresh, private)
+    rewritten = next(r for r in data.filtered_rows("bot_001/private/2000000")
+                     if r["mid"] == "p10-1")
+    assert rewritten["text"] == "needle-alpha 私聊消息 9"
+    hit = [r for r in data.search_content("私聊消息 9", bot="bot_001", chat_type="private")
+           if r["message_id"] == "p10-1"]
+    assert len(hit) == 1 and hit[0]["index"] == 2  # p10-1 follows user p10-0 and bot pb10-0
+
+
+def test_dirty_rows_are_persisted_before_eviction(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _build(root)
+    cache = tmp_path / "loader_cache.db"
+    data = MohobotData(root, cache_path=cache, exempt_uids=EXEMPT)
+    data._HOT_ROW_BUDGET, data._HOT_FILE_BUDGET = 150, 2
+    data.list_sessions(force=True)  # parses everything; eviction flushes what it removes
+    assert _hot(data) == (120, 1)  # 96 + 120 rows exceed the budget: the older group was evicted
+    assert len(data._dirty) <= 1  # only the file still in memory awaits the periodic save
+    rel = "history/group/1000000.jsonl"  # evicted while parsing the later groups
+    stored = cache_entry(cache, rel)
+    assert stored["summary"]["row_count"] == 60 and len(stored["pending_rows"]) == 12
+    data.close()
+    assert data._dirty == set()
+
+    cold = MohobotData(root, cache_path=cache, exempt_uids=EXEMPT)
+    for session in cold.list_sessions(force=True):
+        sk = session["session_key"]
+        assert cold.filtered_rows(sk) == data.filtered_rows(sk)
+        assert cold.load_entries(sk) == data.load_entries(sk)
+    assert cold._dirty == set()
+    cold.close()
+
+
+def test_close_flushes_once_then_serves_from_memory(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _build(root)
+    cache = tmp_path / "loader_cache.db"
+    rel = "history/bot_003/private/2000003.jsonl"
+    data = MohobotData(root, cache_path=cache, exempt_uids=EXEMPT)
+    data.list_sessions(force=True)
+    data.close()
+    before = cache_entry(cache, rel)
+    _append(root / rel, [_user("after-close", "3000003", "关闭之后", BASE + 6_000)])
+    sessions = {s["session_key"]: s["total"] for s in data.list_sessions(force=True)}
+    assert sessions["bot_003/private/2000003"] == before["summary"]["row_count"] + 1
+    assert data.filtered_rows("bot_003/private/2000003")[-1]["mid"] == "after-close"
+    assert data._dirty == set() and data._store is None
+    assert cache_entry(cache, rel) == before
+
+
+def test_entry_point_drops_the_legacy_json_sidecar(tmp_path: Path) -> None:
+    legacy = tmp_path / "review" / "data" / "loader_cache.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text('{"version": 13, "files": {}}', encoding="utf-8")
+    _drop_legacy_sidecar(legacy)
+    assert not legacy.exists()
+    _drop_legacy_sidecar(legacy)  # already gone: nothing to do
+    _drop_legacy_sidecar(tmp_path / "missing" / "loader_cache.json")

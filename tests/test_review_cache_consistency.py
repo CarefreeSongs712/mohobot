@@ -11,7 +11,9 @@ from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _review_cache import cache_files  # noqa: E402
 from mohobot.file_store import _TAIL_READ_CHUNK, jsonl_read_tail
 from review.loader import MohobotData, session_key
 from review.store import ReviewStore
@@ -207,7 +209,7 @@ def test_observed_deletion_invalidates_group_and_sidecar_before_recreation():
             assert "20002" not in data._merged_cache
             assert data._pending_cache is None
             data.flush_cache()
-            assert json.loads(cache.read_text(encoding="utf-8"))["files"] == {}
+            assert cache_files(cache) == {}
             # Same size/restored mtime; no assumption that the FS allocates a new inode.
             path.write_bytes(original.replace(b"A0000", b"B0000").replace(b"OLD0000", b"NEW0000"))
             os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
@@ -233,7 +235,7 @@ def test_cold_sidecar_missing_file_is_forgotten_before_recreation():
         assert cold.load_entries(sk) is None
         assert str(path) not in cold._file_cache
         cold.flush_cache()
-        assert json.loads(cache.read_text(encoding="utf-8"))["files"] == {}
+        assert cache_files(cache) == {}
 
 
 def test_sessions_external_commit_after_status_read_does_not_poison_pending_cache():

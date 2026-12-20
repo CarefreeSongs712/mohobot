@@ -31,6 +31,10 @@ from review.loader import (  # noqa: E402
 )
 from review.store import ReviewStore  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _review_cache import SCHEMA_VERSION, cache_files, cache_version  # noqa: E402
+
 
 # ── 会话键与身份 ──────────────────────────────────────────────
 
@@ -457,11 +461,11 @@ def test_loader_incremental_append_and_rewrite():
 
 
 def test_loader_sidecar_cache_persistence():
-    """sidecar 持久化: 重启(新实例)直接加载缓存, 不再冷解析; 损坏缓存安全降级。"""
+    """缓存持久化: 重启(新实例)按文件恢复, 不再冷解析; 损坏或旧格式的缓存安全降级。"""
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         _build_fake_data(root)
-        cache = root / "sidecar" / "loader_cache.json"
+        cache = root / "cache" / "loader_cache.db"
         sk = "bot_001/private/10001"
 
         # 第一次: 正常解析 + flush 落盘
@@ -470,9 +474,8 @@ def test_loader_sidecar_cache_persistence():
         assert len(rows1) == 4
         data1.flush_cache()
         assert cache.exists()
-        payload = json.loads(cache.read_text(encoding="utf-8"))
-        assert payload["version"] == MohobotData._CACHE_VERSION
-        assert any("history" in k for k in payload["files"])
+        assert cache_version(cache) == SCHEMA_VERSION
+        assert any("history" in k for k in cache_files(cache))
 
         # 第二次(模拟重启): 新实例直接加载缓存, 结果一致
         data2 = MohobotData(root, cache_path=cache)
@@ -489,7 +492,14 @@ def test_loader_sidecar_cache_persistence():
         data3 = MohobotData(root, cache_path=cache)
         assert len(data3.filtered_rows(sk)) == len(rows1)
         data3.flush_cache()
-        assert json.loads(cache.read_text(encoding="utf-8"))["version"] == MohobotData._CACHE_VERSION
+        assert cache_version(cache) == SCHEMA_VERSION
+
+        # 升级前遗留的单文件 JSON sidecar 不是 SQLite 库: 同样作废重建
+        cache.write_text(json.dumps({"version": 13, "files": {}}), encoding="utf-8")
+        data4 = MohobotData(root, cache_path=cache)
+        assert [r["mid"] for r in data4.filtered_rows(sk)] == [r["mid"] for r in rows1]
+        data4.flush_cache()
+        assert cache_version(cache) == SCHEMA_VERSION
 
 
 # ── 审核存储(身份换成 message_id, 语义不变) ──────────────────
