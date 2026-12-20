@@ -15,7 +15,6 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "plugins" / "proactive_chat"))
 
-from mohobot.file_store import json_read  # noqa: E402
 from mohobot.services.tts import HttpTTSClient, TTSJob, TTSService  # noqa: E402
 from mohobot.models.config import TTSConfig  # noqa: E402
 from proactive_chat_core.engine import ProactiveEngine, session_key  # noqa: E402
@@ -232,8 +231,8 @@ async def test_banned_during_generation_is_not_sent():
 
         assert llm.calls == 1
         assert sent == [], sent
-        state = await json_read(Path(td) / "state.json")
-        assert "bot_001:123" not in (state.get("sessions") or {}), state
+        sessions = await engine._read_sessions()
+        assert "bot_001:123" not in sessions, sessions
 
 
 async def test_ban_store_failure_fails_closed():
