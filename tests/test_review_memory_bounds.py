@@ -9,14 +9,17 @@ summary-driven counts against plain row iteration. Synthetic history only.
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _review_cache import cache_entry, cache_files  # noqa: E402
+from _review_cache import cache_entry, cache_files, cache_version  # noqa: E402
+from review.cache_store import SCHEMA_VERSION  # noqa: E402
 from review.loader import (  # noqa: E402
     MohobotData,
     content_fingerprint,
@@ -460,3 +463,87 @@ def test_entry_point_drops_the_legacy_json_sidecar(tmp_path: Path) -> None:
     assert not legacy.exists()
     _drop_legacy_sidecar(legacy)  # already gone: nothing to do
     _drop_legacy_sidecar(tmp_path / "missing" / "loader_cache.json")
+
+
+def test_duplicate_exempt_nomid_private_rows_preserve_pending_count(tmp_path: Path) -> None:
+    """Repeated no-mid admin rows share one identity in distinct_total()."""
+    root = tmp_path / "data"
+    rel = "history/bot_001/private/2000001.jsonl"
+    sk = "bot_001/private/2000001"
+    admin_msg = _user("", ADMIN, "hello alpha", BASE + 1)
+    _append(root / rel, [
+        admin_msg, dict(admin_msg), _user("m1", "3000001", "needle", BASE + 2),
+    ])
+    cache = tmp_path / "loader_cache.db"
+    data = MohobotData(root, cache_path=cache, exempt_uids=EXEMPT)
+    try:
+        data.list_sessions(force=True)
+        assert data.classification_counts({})[sk] == (0, 0, 1)
+        assert data.unreviewed_counts({}) == {sk: 1}
+        data.flush_cache()
+        _append(root / rel, [
+            dict(admin_msg), _user("m2", "3000002", "second", BASE + 3),
+        ])
+        data.list_sessions(force=True)
+        assert data.classification_counts({})[sk] == (0, 0, 2)
+        assert data.unreviewed_counts({}) == {sk: 2}
+        data.flush_cache()
+    finally:
+        data.close()
+    cold = MohobotData(root, cache_path=cache, exempt_uids=EXEMPT)
+    try:
+        assert cold.classification_counts({})[sk] == (0, 0, 2)
+        assert cold.unreviewed_counts({}) == {sk: 2}
+        assert len(cold.filtered_rows(sk)) == 5
+    finally:
+        cold.close()
+
+
+def test_corrupt_cache_content_is_rebuilt(tmp_path: Path) -> None:
+    """Internal cache corruption must be discarded and rebuilt, not crash/hide rows."""
+    sk = "bot_001/private/2000001"
+    rel = "history/bot_001/private/2000001.jsonl"
+    events = [
+        _user("m1", "3000001", "hello alpha", BASE + 1),
+        _sent("b1", "bot_001", "reply beta", BASE + 2),
+    ]
+    corruptions = {
+        "summary_bad_json": "UPDATE files SET summary = '{broken'",
+        "summary_array": "UPDATE files SET summary = '[]'",
+        "summary_wrong_type": "UPDATE files SET summary = '[1]'",
+        "bots_bad_json": "UPDATE files SET bots = '{bad'",
+        "missing_rows": "DELETE FROM cache_rows",
+        "bad_row_time": "UPDATE cache_rows SET time = 'bad'",
+        "drop_summary_column": "ALTER TABLE files DROP COLUMN summary",
+    }
+    for mode, sql in corruptions.items():
+        root = tmp_path / mode / "data"
+        _append(root / rel, events)
+        cache = tmp_path / mode / "loader_cache.db"
+        data = MohobotData(root, cache_path=cache)
+        try:
+            assert data.list_sessions(force=True)[0]["total"] == 2
+            assert [row["mid"] for row in data.filtered_rows(sk)] == ["m1", "b1"]
+            data.flush_cache()
+        finally:
+            data.close()
+        with closing(sqlite3.connect(str(cache))) as conn, conn:
+            conn.execute(sql)
+        restarted = MohobotData(root, cache_path=cache)
+        try:
+            sessions = restarted.list_sessions(force=True)
+            assert [(s["session_key"], s["total"]) for s in sessions] == [(sk, 2)], mode
+            hits = restarted.search_content("alpha", limit=10)
+            assert [h["message_id"] for h in hits] == ["m1"], mode
+            assert [row["mid"] for row in restarted.filtered_rows(sk)] == ["m1", "b1"], mode
+            restarted.flush_cache()
+            assert cache_version(cache) == SCHEMA_VERSION, mode
+        finally:
+            restarted.close()
+        cold = MohobotData(root, cache_path=cache)
+        try:
+            assert [(s["session_key"], s["total"]) for s in cold.list_sessions(force=True)] == [(sk, 2)], mode
+            assert [row["mid"] for row in cold.filtered_rows(sk)] == ["m1", "b1"], mode
+            assert cache_entry(cache, rel) is not None, mode
+        finally:
+            cold.close()

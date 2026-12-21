@@ -656,8 +656,8 @@ class MohobotData:
     def _ensure_cache_loaded(self) -> None:
         """首次使用时打开缓存库, 只载入各文件的元数据与摘要(不含行)。
 
-        缓存库不可用时当无缓存处理(冷解析兜底); 路径不合法的条目从库里删掉,
-        不让它参与后续解析。
+        缓存库不可用或内容损坏时整库作废并从 history 冷解析重建(缓存可再生);
+        路径不合法的条目从库里删掉, 不让它参与后续解析。
         """
         if self._cache_loaded:
             return
@@ -665,10 +665,17 @@ class MohobotData:
         if self._cache_path is None:
             return
         store = LoaderCacheStore(self._cache_path)
-        try:
-            store.open()
-            entries = store.load_files()
-        except CacheStoreError:
+        entries: dict[str, dict[str, Any]] | None = None
+        for attempt in range(2):
+            try:
+                store.open()
+                entries = store.load_files()
+                break
+            except CacheStoreError:
+                # 头部/版本/表结构或行级摘要损坏: 关闭并删除整库后重建一次。
+                store.discard()
+                store = LoaderCacheStore(self._cache_path)
+        if entries is None:
             store.close()
             return
         rejected: list[str] = []
@@ -700,6 +707,25 @@ class MohobotData:
         self._tick += 1
         idx.last_touch = self._tick
 
+    def _invalidate_cache_store(self) -> None:
+        """缓存内容损坏/不一致时整库作废并重建空库, 再回落冷解析。"""
+        store, self._store = self._store, None
+        if store is not None:
+            store.discard()
+        self._last_save = 0.0
+        if self._cache_path is None:
+            self._cache_loaded = False
+            return
+        fresh = LoaderCacheStore(self._cache_path)
+        try:
+            fresh.open()
+        except CacheStoreError:
+            fresh.discard()
+            self._cache_loaded = False
+            return
+        self._store = fresh
+        self._cache_loaded = True
+
     def _restore_rows(self, idx: _FileIndex, key: str) -> bool:
         """把缓存库里的行填入冷索引(冷 → 热); 没有缓存/条目/读取失败返回 False。"""
         store = self._store
@@ -708,14 +734,33 @@ class MohobotData:
         try:
             entry = store.load_entry(self._rel(key))
         except (CacheStoreError, ValueError):
+            self._invalidate_cache_store()
             return False
         if not entry:
             return False
+        summary = entry.get("summary") or {}
         try:
             idx.restore(entry)
             self._refresh_summary(idx, key)
+            stored_keys = Counter({
+                (time_, uid, text): count
+                for time_, uid, text, count in summary.get("nomid_keys", [])
+            })
+            if (idx.row_count != summary.get("row_count")
+                    or idx.rows_with_mid != summary.get("rows_with_mid")
+                    or idx.dup_keys != summary.get("dup_keys")
+                    or idx.last_ts != summary.get("last_ts")
+                    or idx.mid_others != frozenset(summary.get("mid_others") or [])
+                    or idx.nomid_fps != frozenset(summary.get("nomid") or [])
+                    or idx.mid_ids.tobytes() != (entry.get("mid_ids") or b"")
+                    or sorted(idx.search_text.split("\n")) != sorted(
+                        (entry.get("search_text") or "").split("\n"))
+                    or idx.exempt_counts != (summary.get("exempt") or {})
+                    or idx.nomid_keys != stored_keys):
+                raise CacheStoreError("缓存摘要与行内容不一致")
         except Exception:
             idx.unload()
+            self._invalidate_cache_store()
             return False
         return True
 
@@ -732,6 +777,7 @@ class MohobotData:
         try:
             packed = self._store.load_rows(self._rel(key))
         except (CacheStoreError, ValueError):
+            self._invalidate_cache_store()
             return None
         if packed is None:
             return None
@@ -879,7 +925,7 @@ class MohobotData:
     # ── 缓存落盘 ─────────────────────────────────────────────
 
     def flush_cache(self) -> None:
-        """立即落盘(进程退出/测试收尾用): 等后台保存线程结束, 再补一次同步保存。"""
+        """立即落盘(进程退出前用): 等后台保存线程结束, 再补一次同步保存; 不关闭连接。"""
         thread = self._save_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=30.0)
@@ -1783,8 +1829,7 @@ class MohobotData:
             else:
                 other += 1
         exempt = sum(
-            count for identity, count in idx.exempt_counts.items()
-            if identity not in states
+            1 for identity in idx.exempt_counts if identity not in states
         )
         total = idx.distinct_total()
         return (normal, abnormal, max(total - normal - abnormal - other - exempt, 0))

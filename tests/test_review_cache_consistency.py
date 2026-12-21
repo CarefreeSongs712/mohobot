@@ -57,34 +57,41 @@ def test_rewrite_then_append_validates_full_prefix_hot_and_sidecar():
                     path.write_bytes(original)
                     cache = root / "loader-cache.json"
                     data = MohobotData(root, cache_path=cache)
-                    before = data.enrich_entries(sk, {}, {})
-                    reviewed = {sk: {e["fingerprint"]: {"status": "normal"} for e in before}}
-                    assert data.unreviewed_counts(reviewed, revision=17).get(sk, 0) == 0
-                    data.flush_cache()
-                    if cold:
-                        data = MohobotData(root, cache_path=cache)
-                    st = path.stat()
-                    rewritten = original.replace(f"A{changed:04}".encode(), f"B{changed:04}".encode())
-                    rewritten = rewritten.replace(f"OLD{changed:04}".encode(), f"NEW{changed:04}".encode())
-                    assert len(rewritten) == len(original)
-                    assert rewritten[-64:] == original[-64:]
-                    # Real in-place write, followed by append; no synthetic stat/inode.
-                    with path.open("r+b") as stream:
-                        stream.write(rewritten)
-                        stream.write(_encoded(_message(1000, group)))
-                    assert path.stat().st_ino == st.st_ino
-                    after = data.enrich_entries(sk, reviewed[sk], {})
-                    identities = {e["fingerprint"] for e in after}
-                    assert f"mid:A{changed:04}" not in identities
-                    assert f"mid:B{changed:04}" in identities
-                    assert len(after) == 1001
-                    assert any(e["content"].startswith(f"NEW{changed:04}") for e in after)
-                    assert data.unreviewed_counts(reviewed, revision=17)[sk] == 2
-                    data.flush_cache()
-                    restarted = MohobotData(root, cache_path=cache)
-                    assert restarted.enrich_entries(sk, reviewed[sk], {}) == after
-                    assert restarted.unreviewed_counts(reviewed, revision=17)[sk] == 2
-                    restarted.flush_cache()
+                    try:
+                        before = data.enrich_entries(sk, {}, {})
+                        reviewed = {sk: {e["fingerprint"]: {"status": "normal"} for e in before}}
+                        assert data.unreviewed_counts(reviewed, revision=17).get(sk, 0) == 0
+                        data.flush_cache()
+                        if cold:
+                            data.close()
+                            data = MohobotData(root, cache_path=cache)
+                        st = path.stat()
+                        rewritten = original.replace(f"A{changed:04}".encode(), f"B{changed:04}".encode())
+                        rewritten = rewritten.replace(f"OLD{changed:04}".encode(), f"NEW{changed:04}".encode())
+                        assert len(rewritten) == len(original)
+                        assert rewritten[-64:] == original[-64:]
+                        # Real in-place write, followed by append; no synthetic stat/inode.
+                        with path.open("r+b") as stream:
+                            stream.write(rewritten)
+                            stream.write(_encoded(_message(1000, group)))
+                        assert path.stat().st_ino == st.st_ino
+                        after = data.enrich_entries(sk, reviewed[sk], {})
+                        identities = {e["fingerprint"] for e in after}
+                        assert f"mid:A{changed:04}" not in identities
+                        assert f"mid:B{changed:04}" in identities
+                        assert len(after) == 1001
+                        assert any(e["content"].startswith(f"NEW{changed:04}") for e in after)
+                        assert data.unreviewed_counts(reviewed, revision=17)[sk] == 2
+                        data.flush_cache()
+                        restarted = MohobotData(root, cache_path=cache)
+                        try:
+                            assert restarted.enrich_entries(sk, reviewed[sk], {}) == after
+                            assert restarted.unreviewed_counts(reviewed, revision=17)[sk] == 2
+                            restarted.flush_cache()
+                        finally:
+                            restarted.close()
+                    finally:
+                        data.close()
 
 
 def test_pure_append_only_parses_new_lines_and_hot_reads_do_not_parse():
@@ -195,30 +202,36 @@ def test_observed_deletion_invalidates_group_and_sidecar_before_recreation():
             st = path.stat()
             cache = root / "loader-cache.json"
             data = MohobotData(root, cache_path=cache)
-            assert data.filtered_rows(sk)
-            old_index = data._file_cache[str(path)]
-            assert "20002" in data._merged_cache
-            assert data.unreviewed_counts({}, revision=1)[sk] == 1
-            data.flush_cache()
-            path.unlink()
-            if via_scan:
-                assert data.list_sessions(force=True) == []
-            else:
-                assert data.filtered_rows(sk) == []
-            assert str(path) not in data._file_cache
-            assert "20002" not in data._merged_cache
-            assert data._pending_cache is None
-            data.flush_cache()
-            assert cache_files(cache) == {}
-            # Same size/restored mtime; no assumption that the FS allocates a new inode.
-            path.write_bytes(original.replace(b"A0000", b"B0000").replace(b"OLD0000", b"NEW0000"))
-            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
-            assert data.enrich_entries(sk, {}, {})[0]["fingerprint"] == "mid:B0000"
-            assert data._file_cache[str(path)] is not old_index
-            data.flush_cache()
-            cold = MohobotData(root, cache_path=cache)
-            assert cold.enrich_entries(sk, {}, {})[0]["fingerprint"] == "mid:B0000"
-            cold.flush_cache()
+            try:
+                assert data.filtered_rows(sk)
+                old_index = data._file_cache[str(path)]
+                assert "20002" in data._merged_cache
+                assert data.unreviewed_counts({}, revision=1)[sk] == 1
+                data.flush_cache()
+                path.unlink()
+                if via_scan:
+                    assert data.list_sessions(force=True) == []
+                else:
+                    assert data.filtered_rows(sk) == []
+                assert str(path) not in data._file_cache
+                assert "20002" not in data._merged_cache
+                assert data._pending_cache is None
+                data.flush_cache()
+                assert cache_files(cache) == {}
+                # Same size/restored mtime; no assumption that the FS allocates a new inode.
+                path.write_bytes(original.replace(b"A0000", b"B0000").replace(b"OLD0000", b"NEW0000"))
+                os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                assert data.enrich_entries(sk, {}, {})[0]["fingerprint"] == "mid:B0000"
+                assert data._file_cache[str(path)] is not old_index
+                data.flush_cache()
+                cold = MohobotData(root, cache_path=cache)
+                try:
+                    assert cold.enrich_entries(sk, {}, {})[0]["fingerprint"] == "mid:B0000"
+                    cold.flush_cache()
+                finally:
+                    cold.close()
+            finally:
+                data.close()
 
 
 def test_cold_sidecar_missing_file_is_forgotten_before_recreation():
@@ -228,14 +241,20 @@ def test_cold_sidecar_missing_file_is_forgotten_before_recreation():
         path.write_bytes(_encoded(_message(0)))
         cache = root / "loader-cache.json"
         data = MohobotData(root, cache_path=cache)
-        assert data.load_entries(sk)
-        data.flush_cache()
-        path.unlink()
-        cold = MohobotData(root, cache_path=cache)
-        assert cold.load_entries(sk) is None
-        assert str(path) not in cold._file_cache
-        cold.flush_cache()
-        assert cache_files(cache) == {}
+        try:
+            assert data.load_entries(sk)
+            data.flush_cache()
+            path.unlink()
+            cold = MohobotData(root, cache_path=cache)
+            try:
+                assert cold.load_entries(sk) is None
+                assert str(path) not in cold._file_cache
+                cold.flush_cache()
+                assert cache_files(cache) == {}
+            finally:
+                cold.close()
+        finally:
+            data.close()
 
 
 def test_sessions_external_commit_after_status_read_does_not_poison_pending_cache():
