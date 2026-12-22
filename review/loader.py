@@ -27,9 +27,11 @@ history JSONL 每行一个事件, 只增不删:
     失效; 群聊过滤在解析时按行判定(bot message_id 集合随解析同步构建,
     引用消息必然晚于被引用的 bot 发言入档)。
   - 每个文件分两层: 常驻的「摘要」(元数据、入审总数、最后时间、显示名、
-    身份集合、小写搜索文本)与按需加载的「行」(解析行、消息 ID、引用索引)。
-    会话列表 / 分类计数 / 搜索只用摘要; 行仅在打开会话或解析增量时加载,
-    超过预算按最近最少使用淘汰。常驻内存不随 history 行数增长。
+    身份集合; 搜索全文只落 SQLite, 不常驻内存)与按需加载的「行」(解析行、
+    消息 ID、引用索引)。会话列表 / 分类计数只用摘要; 搜索从 SQLite 的
+    search_text 预筛后按需读取候选行; 行仅在需要时加载, 超过预算按最近
+    最少使用淘汰, 单文件超过预算也在用完后卸载。常驻内存不随 history
+    行数增长。
   - 行按文件持久化到 SQLite 缓存(review/data/loader_cache.db, 传
     cache_path 才启用): 冷启动只读摘要, 落盘只重写有增量的文件; 没有可用
     缓存时冷解析全量 history(生产 1.2GB/219 万行, 会把面板卡住几分钟)。
@@ -266,7 +268,7 @@ class _FileIndex:
                  "loaded", "last_touch",
                  "row_count", "rows_with_mid", "dup_keys", "last_ts",
                  "display_name", "mid_ids", "mid_others", "nomid_fps",
-                 "nomid_keys", "exempt_counts", "search_text",
+                 "nomid_keys", "exempt_counts", "search_text", "cache_revision",
                  # 本次解析新增/替换的行: 摘要只处理它们, 不扫描其余行(#186)
                  "_added", "_removed", "_rebuilt", "_summary_valid")
 
@@ -283,9 +285,9 @@ class _FileIndex:
         self.mid_ids = array("q")           # 已接受行的数值型 message_id(有序)
         self.mid_others: frozenset[str] = frozenset()   # 非数值型 message_id
         self.nomid_fps: frozenset[str] = frozenset()    # 无 message_id 行的内容指纹身份
-        self.nomid_keys: Counter = Counter()            # 群合并: 无 mid 用户行的 (time, uid, text) → 行数
+        self.nomid_keys: Counter = Counter()            # 群合并: 无 mid 用户行的 (time, uid, text_hash) → 行数
         self.exempt_counts: dict[str, int] = {}         # 管理员免检行: 身份 → 行数
-        self.search_text: str = ""          # 已发布行的小写文本("\n" 连接), 搜索预筛
+        self.search_text: str = ""          # 兼容占位; 搜索全文只存 SQLite, 不常驻
         self._added: list[dict[str, Any]] = []
         self._removed: list[dict[str, Any]] = []
         self._rebuilt = False    # reset(): 行整体作废, 摘要必须全量重建
@@ -372,6 +374,7 @@ class _FileIndex:
     def restore(self, d: dict[str, Any]) -> None:
         """把含行的缓存条目填入本索引(冷 → 热); 摘要随后由解析器按行重建。"""
         self._restore_meta(d)
+        self.cache_revision = int(d.get("revision") or 0)
         self.bot_mids = {str(x) for x in (d.get("bot_mids") or [])}
         self.bot_mids_by_bot = {
             str(k): {str(x) for x in (v or [])}
@@ -387,13 +390,14 @@ class _FileIndex:
             if position in rows:
                 self.track_reference(rows[position], tuple(ats), tuple(replies),
                                      pending=position in pending_positions)
-        self.search_text = str(d.get("search_text") or "")
+        self.search_text = ""
         self._summary_valid = False  # 摘要由解析器按恢复出来的行重建
         self.loaded = True
 
     def apply_summary(self, d: dict[str, Any]) -> None:
         """只填元数据与摘要(冷启动的常驻状态, 不含行)。"""
         self._restore_meta(d)
+        self.cache_revision = int(d.get("revision") or 0)
         summary = d.get("summary") or {}
         self.row_count = int(summary.get("row_count") or 0)
         self.rows_with_mid = int(summary.get("rows_with_mid") or 0)
@@ -416,7 +420,7 @@ class _FileIndex:
         except (ValueError, TypeError):
             ids = array("q")
         self.mid_ids = ids
-        self.search_text = str(d.get("search_text") or "")
+        self.search_text = ""
         self.loaded = False
 
     def to_cache(self, path: str) -> dict[str, Any]:
@@ -442,7 +446,9 @@ class _FileIndex:
                 ],
                 "exempt": dict(self.exempt_counts),
             },
-            "mid_ids": self.mid_ids.tobytes(), "search_text": self.search_text,
+            "mid_ids": self.mid_ids.tobytes(),
+            "search_text": "\n".join(r["text"].lower() for r in rows),
+            "revision": self.cache_revision,
             "bot_mids": sorted(self.bot_mids),
             "bot_mids_by_bot": {
                 k: sorted(v) for k, v in self.bot_mids_by_bot.items()
@@ -599,11 +605,12 @@ class MohobotData:
     方法均为同步纯函数; 内部线程锁保护, 允许调用方用线程池并发执行。
     cache_path 传入时启用按文件的 SQLite 持久化(重启免冷解析)。
 
-    内存模型(issue #236): 每个文件常驻的只有元数据与摘要; 行(解析行、
-    消息 ID、引用索引)在打开会话或解析增量时才加载, 超过 _HOT_ROW_BUDGET
-    行或 _HOT_FILE_BUDGET 个文件后淘汰最近最少使用的一个。淘汰前该文件的
-    增量必然已落盘(没有缓存库时下次重新解析 history), 所以"行不在内存"
-    不等于解析结果丢失。
+    内存模型(issue #236): 每个文件常驻的只有元数据与摘要(不含搜索全文);
+    行(解析行、消息 ID、引用索引)在打开会话或解析增量时才加载, 超过
+    _HOT_ROW_BUDGET 行或 _HOT_FILE_BUDGET 个文件后淘汰最近最少使用的一个,
+    单文件自身超过行预算时也在每次入口用完即卸载。淘汰前该文件的增量
+    必然已落盘(没有缓存库时下次重新解析 history), 所以"行不在内存"不等于
+    解析结果丢失。
     """
 
     # 行(含待定引用行)与热文件数的上限: 超出后按最近最少使用淘汰
@@ -626,6 +633,10 @@ class MohobotData:
         # 管理员免检: 这些 QQ 发出的用户消息不计入待审(enrich 时标 exempt),
         # 已被判定(normal/abnormal)的结论不受影响; LLM 回复照常审。
         self._exempt_uids = {str(u) for u in (exempt_uids or [])}
+        self._config_digest = hashlib.sha256(
+            "\n".join(sorted(self._exempt_uids)).encode("utf-8")
+        ).hexdigest()
+        self._next_revision = 0
         self._file_cache: dict[str, _FileIndex] = {}     # path -> _FileIndex
         self._meta_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
         self._imgmap_cache: tuple[float, dict] | None = None
@@ -682,18 +693,38 @@ class MohobotData:
         for rel, entry in entries.items():
             try:
                 path = self._restored_history_path(rel)
-                idx = _FileIndex()
+            except (InvalidSessionKey, OSError):
+                rejected.append(rel)
+                continue
+            idx = _FileIndex()
+            if entry.get("config_digest") != self._config_digest:
+                # admins 变更: 旧免检摘要作废; 保留路径占位, 由首次读取/搜索
+                # 触发冷解析重建(包括不在列表扫描范围内的存量布局)。
+                rejected.append(rel)
+                self._file_cache[str(path)] = idx
+                continue
+            try:
                 idx.apply_summary(entry)
             except (InvalidSessionKey, OSError, TypeError, ValueError):
                 rejected.append(rel)
                 continue
             self._file_cache[str(path)] = idx
         self._store = store
+        try:
+            self._next_revision = max(self._next_revision, store.max_revision())
+        except CacheStoreError:
+            pass
         if rejected:
             try:
                 store.delete_entries(rejected)
             except CacheStoreError:
                 pass
+
+    def _entry_for_cache(self, idx: _FileIndex, key: str) -> dict[str, Any]:
+        entry = idx.to_cache(self._rel(key))
+        entry["config_digest"] = self._config_digest
+        entry["revision"] = idx.cache_revision
+        return entry
 
     def _rel(self, path: str | Path) -> str:
         """缓存库的条目键: 相对 data 目录的正斜杠路径。"""
@@ -702,6 +733,10 @@ class MohobotData:
     def _mark_dirty(self, key: str) -> None:
         if self._store is not None:
             self._dirty.add(str(key))
+            idx = self._file_cache.get(str(key))
+            if idx is not None:
+                self._next_revision += 1
+                idx.cache_revision = self._next_revision
 
     def _touch(self, idx: _FileIndex) -> None:
         self._tick += 1
@@ -753,8 +788,6 @@ class MohobotData:
                     or idx.mid_others != frozenset(summary.get("mid_others") or [])
                     or idx.nomid_fps != frozenset(summary.get("nomid") or [])
                     or idx.mid_ids.tobytes() != (entry.get("mid_ids") or b"")
-                    or sorted(idx.search_text.split("\n")) != sorted(
-                        (entry.get("search_text") or "").split("\n"))
                     or idx.exempt_counts != (summary.get("exempt") or {})
                     or idx.nomid_keys != stored_keys):
                 raise CacheStoreError("缓存摘要与行内容不一致")
@@ -763,6 +796,14 @@ class MohobotData:
             self._invalidate_cache_store()
             return False
         return True
+
+    @staticmethod
+    def _nomid_row_key(row: dict[str, Any]) -> tuple:
+        """群合并无 mid 用户行的摘要去重键: 文本只保留 SHA-256, 不驻留正文。"""
+        return (
+            row["time"], row["uid"],
+            hashlib.sha256(row["text"].encode("utf-8")).hexdigest(),
+        )
 
     @staticmethod
     def _summary_key(row: dict[str, Any]) -> tuple:
@@ -784,9 +825,10 @@ class MohobotData:
         return [dict(zip(_ROW_FIELDS, item)) for item in packed]
 
     def _refresh_summary(self, idx: _FileIndex, key: str) -> None:
-        """解析后更新常驻摘要(计数/显示名/身份集合/免检行/搜索文本)。
+        """解析后更新常驻摘要(计数/显示名/身份集合/免检行)。
 
-        摘要是会话列表、分类计数与搜索预筛的唯一依据。只处理本次新增/替换
+        摘要是会话列表与分类计数的依据; 搜索全文由 to_cache 计算并写 SQLite,
+        不驻留内存。只处理本次新增/替换
         的行, 不扫描其余已发布行(#186: 大文件上的迟到归属改判必须与行数无关);
         文件被重读或行从缓存恢复时全量重建。重建后行即可被淘汰。
         """
@@ -830,7 +872,7 @@ class MohobotData:
             else:
                 fingerprints.add(self._row_identity(sk, row))
             if merged and row["kind"] != "assistant" and not mid:
-                keys[(row["time"], row["uid"], row["text"])] += 1
+                keys[self._nomid_row_key(row)] += 1
         exempt: dict[str, int] = {}
         for row in (merged_rows if merged else rows):
             if row["kind"] == "user" and row["uid"] in self._exempt_uids:
@@ -850,7 +892,6 @@ class MohobotData:
         idx.mid_others = frozenset(others)
         idx.nomid_fps = frozenset(fingerprints)
         idx.exempt_counts = exempt
-        idx.search_text = "\n".join(row["text"].lower() for row in rows)
         idx._summary_valid = True
         idx._rebuilt = False
         idx._added = []
@@ -876,7 +917,7 @@ class MohobotData:
             idx.nomid_fps = idx.nomid_fps | {identity}
         first_of_key = True
         if merged and row["kind"] != "assistant" and not mid:
-            mark = (row["time"], row["uid"], row["text"])
+            mark = self._nomid_row_key(row)
             first_of_key = not idx.nomid_keys[mark]
             if not first_of_key:
                 idx.dup_keys += 1  # 群合并会话里会被兜底去重掉的重复行
@@ -885,8 +926,6 @@ class MohobotData:
             idx.last_ts = row["time"]
         if not merged and row["kind"] == "user" and row.get("nick"):
             idx.display_name = row["nick"]
-        text = row["text"].lower()
-        idx.search_text = f"{idx.search_text}\n{text}" if idx.search_text else text
         if (first_of_key and row["kind"] == "user"
                 and row["uid"] in self._exempt_uids):
             identity = identity or self._row_identity(sk, row)
@@ -897,7 +936,7 @@ class MohobotData:
         if key in self._dirty:
             if self._store is not None:
                 try:
-                    self._store.write_entries([idx.to_cache(self._rel(key))])
+                    self._store.write_entries([self._entry_for_cache(idx, key)])
                 except (CacheStoreError, ValueError):
                     return False
             self._dirty.discard(key)
@@ -906,6 +945,15 @@ class MohobotData:
         if path.parent.name == "group" and path.parent.parent.name == "history":
             self._merged_cache.pop(path.stem, None)  # 该列表引用着行, 一并释放
         return True
+
+    def _release_if_oversized_locked(self, key: str, idx: _FileIndex) -> bool:
+        """单个文件自身超过行预算时, 用完即卸载, 不因 keep 永久常驻。"""
+        if not idx.loaded or self._file_cache.get(key) is not idx:
+            return False
+        weight = len(idx.rows) + len(idx.pending_references)
+        if weight <= self._HOT_ROW_BUDGET and self._HOT_FILE_BUDGET >= 1:
+            return False
+        return self._unload_locked(key, idx)
 
     def _evict_locked(self, *, keep: _FileIndex) -> None:
         """热索引超出预算时淘汰最近最少使用者(当前正在使用的不淘汰)。"""
@@ -989,7 +1037,7 @@ class MohobotData:
                 if idx is None or not idx.loaded:
                     continue  # 已删除(库内同步删除)或尚未加载
                 try:
-                    snapshot.append(idx.to_cache(self._rel(path)))
+                    snapshot.append(self._entry_for_cache(idx, path))
                 except ValueError:
                     continue
             self._last_save = time.time()
@@ -1173,7 +1221,8 @@ class MohobotData:
     def _forget_file(self, path: Path) -> None:
         """已观察到删除时撤销该文件及派生缓存, 不依赖重建后的 inode/时钟。"""
         with self._lock:
-            if self._file_cache.pop(str(path), None) is None:
+            idx = self._file_cache.pop(str(path), None)
+            if idx is None:
                 return
             if path.parent.name == "group" and path.parent.parent.name == "history":
                 self._merged_cache.pop(path.stem, None)
@@ -1182,10 +1231,14 @@ class MohobotData:
             key = str(path)
             self._dirty.discard(key)
             if self._store is not None:
+                self._next_revision += 1
+                idx.cache_revision = self._next_revision
                 try:
-                    self._store.delete_entries([self._rel(key)])
+                    self._store.delete_entries(
+                        [self._rel(key)], revision=self._next_revision,
+                    )
                 except (CacheStoreError, ValueError):
-                    self._mark_dirty(key)  # 库里删不掉: 留到下次落盘时不再写回
+                    pass  # 删除失败时旧条目将在加载/恢复时被拒绝或重建
 
     def _read_file_index(self, path: Path, *, need_rows: bool = True) -> _FileIndex | None:
         """读一个 history 文件的索引(增量: 只解析新增字节)。损坏返回 None。
@@ -1237,6 +1290,8 @@ class MohobotData:
             if unchanged and (idx.loaded or not need_rows):
                 # 文件没变: 不需要行就不加载(摘要足以回答总数/时间/显示名)
                 self._touch(idx)
+                if not need_rows:
+                    self._release_if_oversized_locked(key, idx)
                 return idx
             if not idx.loaded:
                 # 冷索引: 有缓存则恢复行(与已存元数据一致), 再走下面的身份校验;
@@ -1245,6 +1300,8 @@ class MohobotData:
                     if unchanged:
                         self._touch(idx)
                         self._evict_locked(keep=idx)
+                        if not need_rows:
+                            self._release_if_oversized_locked(key, idx)
                         return idx
                 else:
                     idx.reset()
@@ -1358,6 +1415,8 @@ class MohobotData:
             idx.verified_identity = idx.identity()
             self._touch(idx)
             self._evict_locked(keep=idx)
+            if not need_rows:
+                self._release_if_oversized_locked(key, idx)
             return idx
 
     def _parse_line(
@@ -1686,8 +1745,10 @@ class MohobotData:
             idx = self._read_file_index(path)
             if not idx:
                 return []
+            rows = list(idx.rows)
             self._maybe_save_cache()
-            return list(idx.rows)
+            self._release_if_oversized_locked(str(path), idx)
+            return rows
 
     def _merged_rows(self, group_id: str) -> list[dict[str, Any]]:
         """群聊合并会话的行: 单文件解析结果按时间排序 + 兜底去重。
@@ -1701,7 +1762,9 @@ class MohobotData:
             idx = self._read_file_index(path)
             if not idx:
                 return []
-            return self._merged_index_rows(group_id, idx)
+            out = self._merged_index_rows(group_id, idx)
+            self._release_if_oversized_locked(str(path), idx)
+            return out
 
     @staticmethod
     def _is_merged_path(path: Path) -> bool:
@@ -1754,7 +1817,9 @@ class MohobotData:
             idx = self._read_file_index(path)
             if idx is None:
                 return None
-            return list(idx.rows)
+            rows = list(idx.rows)
+            self._release_if_oversized_locked(str(path), idx)
+            return rows
 
     def classification_counts(
         self, statuses: dict[str, dict[str, Any]], revision: int | None = None,
@@ -1863,7 +1928,7 @@ class MohobotData:
                     sk = session_key(path.parts[-3], path.parts[-2], path.stem)
                 states = statuses.get(sk, {})
                 n = sum(
-                    count for identity, count in idx.exempt_counts.items()
+                    1 for identity in idx.exempt_counts
                     if identity not in states
                 )
                 if n:
@@ -1875,9 +1940,9 @@ class MohobotData:
     ) -> list[dict[str, Any]]:
         """按内容子串搜索全部入审消息(与审核界面同一数据集)。
 
-        两步: 先用每个文件常驻的小写文本(摘要)预筛出有命中的文件, 再只读
-        这些文件的行逐行匹配(在内存的直接用, 冷文件只读出已发布的行),
-        匹配语义与整表扫描完全一致。
+        持久化缓存存在时由 SQLite 的 search_text 列预筛候选文件, 正文不常驻
+        内存; 内存中的增量文件直接按当前行匹配。随后只读候选文件的行逐行
+        确认(冷文件只读出已发布的行), 单文件超过行预算时用完即卸载。
         搜索范围 = 会话明细能展示的范围(群聊仅 bot 相关消息)。
         返回按时间倒序的命中列表, 带条目在会话内的序号(index,
         与 filtered_rows/enrich_entries 的顺序一致), 前端据此跳页定位;
@@ -1893,8 +1958,10 @@ class MohobotData:
                 s["session_key"]: s
                 for s in (self._scan_cache[1] if self._scan_cache else [])
             }
-            candidates: list[tuple[str, str, str, str, str, bool]] = []
-            for path_str, idx in list(self._file_cache.items()):
+            # 先刷新所有文件的新增/变更摘要(不恢复冷行), 再查询磁盘缓存索引,
+            # 这样新追加到文件的消息不会被旧的 search_text 预筛漏掉。
+            views: list[tuple[str, str, str, str, str, bool]] = []
+            for path_str in list(self._file_cache):
                 path = Path(path_str)
                 merged = self._is_merged_path(path)
                 if merged:
@@ -1911,14 +1978,47 @@ class MohobotData:
                         continue
                 if chat_type and ct != chat_type:
                     continue
-                if ql in idx.search_text:
+                idx = self._read_file_index(path, need_rows=False)
+                if not idx or not idx.row_count:
+                    continue
+                views.append((path_str, sk, bot_id, ct, chat_id, merged))
+
+            matching: set[str] = set()
+            persisted: set[str] = set()
+            have_index = False
+            store = self._store
+            if store is not None:
+                try:
+                    matching, persisted = store.search_files(ql)
+                    have_index = True
+                except CacheStoreError:
+                    self._invalidate_cache_store()
+
+            candidates: list[tuple[str, str, str, str, str, bool]] = []
+            for path_str, sk, bot_id, ct, chat_id, merged in views:
+                idx = self._file_cache.get(path_str)
+                if idx is None:
+                    continue
+                rel = self._rel(path_str)
+                if path_str in self._dirty:
+                    candidate = (not idx.loaded) or any(
+                        ql in row["text"].lower() for row in idx.rows
+                    )
+                elif have_index and rel in persisted:
+                    candidate = rel in matching
+                else:
+                    candidate = (not idx.loaded) or any(
+                        ql in row["text"].lower() for row in idx.rows
+                    )
+                if candidate:
                     candidates.append((path_str, sk, bot_id, ct, chat_id, merged))
+
             out: list[dict[str, Any]] = []
             for path_str, sk, bot_id, ct, chat_id, merged in candidates:
-                # 文件有变化就先增量解析(行进内存, 随后按预算淘汰)
                 idx = self._read_file_index(Path(path_str), need_rows=False)
                 if not idx or not idx.row_count:
                     continue
+                loaded_idx: _FileIndex | None = idx if idx.loaded else None
                 if idx.loaded:
                     rows = idx.rows
                 else:
@@ -1929,6 +2029,7 @@ class MohobotData:
                         idx = self._read_file_index(Path(path_str))
                         if not idx or not idx.loaded:
                             continue
+                        loaded_idx = idx
                         rows = idx.rows
                 if merged:
                     rows = self._merged_dedup(rows)
@@ -1952,6 +2053,8 @@ class MohobotData:
                         "message_id": row["mid"],
                         "fingerprint": self._row_identity(sk, row),
                     })
+                if loaded_idx is not None:
+                    self._release_if_oversized_locked(path_str, loaded_idx)
         out.sort(key=lambda x: x["timestamp"], reverse=True)
         return out[: max(1, int(limit))]
 

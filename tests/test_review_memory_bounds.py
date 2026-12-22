@@ -547,3 +547,248 @@ def test_corrupt_cache_content_is_rebuilt(tmp_path: Path) -> None:
             assert cache_entry(cache, rel) is not None, mode
         finally:
             cold.close()
+
+
+def test_single_file_over_row_budget_is_released_after_use(tmp_path: Path) -> None:
+    """A file larger than the whole hot budget must not stay resident."""
+    root = tmp_path / "data"
+    hist = root / "history" / "bot_001" / "private" / "2000101.jsonl"
+    sk = "bot_001/private/2000101"
+    _append(hist, [
+        _user("m1", "3000001", "first needle-alpha", BASE + 1),
+        _user("m2", "3000001", "second", BASE + 2),
+        _user("m3", "3000001", "third", BASE + 3),
+    ])
+    cache = tmp_path / "loader_cache.db"
+    for cache_path in (None, cache):
+        data = MohobotData(root, cache_path=cache_path)
+        data._HOT_ROW_BUDGET = 1
+        data._HOT_FILE_BUDGET = 1
+        try:
+            assert data.list_sessions(force=True)[0]["total"] == 3
+            assert _hot(data) == (0, 0)
+            assert [row["mid"] for row in data.filtered_rows(sk)] == ["m1", "m2", "m3"]
+            assert _hot(data) == (0, 0)
+            assert data._file_cache[str(hist)].search_text == ""  # no full text resident
+            hits = data.search_content("needle-alpha")
+            assert [hit["message_id"] for hit in hits] == ["m1"]
+            assert _hot(data) == (0, 0)
+        finally:
+            data.close()
+    cold = MohobotData(root, cache_path=cache)
+    cold._HOT_ROW_BUDGET = 1
+    cold._HOT_FILE_BUDGET = 1
+    try:
+        assert cold.list_sessions(force=True)[0]["total"] == 3
+        assert [hit["message_id"] for hit in cold.search_content("needle-alpha")] == ["m1"]
+        assert [row["mid"] for row in cold.filtered_rows(sk)] == ["m1", "m2", "m3"]
+        assert _hot(cold) == (0, 0)
+        assert cold._file_cache[str(hist)].search_text == ""
+    finally:
+        cold.close()
+
+
+def test_search_text_resident_summary_is_bounded(tmp_path: Path) -> None:
+    """Full searchable text lives in SQLite, not in each resident _FileIndex."""
+    root = tmp_path / "data"
+    _build(root)
+    cache = tmp_path / "loader_cache.db"
+    data = MohobotData(root, cache_path=cache, exempt_uids=EXEMPT)
+    try:
+        assert data.search_content("needle-alpha", limit=100)
+        assert all(idx.search_text == "" for idx in data._file_cache.values())
+        stored = cache_files(cache)
+        assert stored and all("search_text" not in entry for entry in stored.values())
+    finally:
+        data.close()
+
+
+def test_cache_row_semantic_tamper_is_invalidated_on_search(tmp_path: Path) -> None:
+    """Valid-SQLite but semantically wrong cached rows must rebuild from history."""
+    root = tmp_path / "data"
+    sk = "bot_001/private/2000103"
+    rel = "history/bot_001/private/2000103.jsonl"
+    _append(root / rel, [
+        _user("m1", "3000001", "needle alpha", BASE + 1),
+        _sent("b1", "bot_001", "reply beta", BASE + 2),
+    ])
+    cache = tmp_path / "loader_cache.db"
+    data = MohobotData(root, cache_path=cache)
+    try:
+        assert data.search_content("alpha")
+        data.flush_cache()
+    finally:
+        data.close()
+    with closing(sqlite3.connect(str(cache))) as conn, conn:
+        conn.execute("UPDATE cache_rows SET text = 'needle gamma' WHERE text = 'needle alpha'")
+    cold = MohobotData(root, cache_path=cache)
+    try:
+        assert [hit["message_id"] for hit in cold.search_content("alpha")] == ["m1"]
+        assert cold.search_content("gamma") == []
+        assert [row["text"] for row in cold.filtered_rows(sk)] == ["needle alpha", "reply beta"]
+    finally:
+        cold.close()
+    # Summary semantic fields are covered by the same integrity check.
+    with closing(sqlite3.connect(str(cache))) as conn, conn:
+        row = conn.execute(
+            "SELECT summary FROM files WHERE path = ?", (rel,)
+        ).fetchone()
+        summary = json.loads(row[0])
+        summary["display_name"] = "WRONG"
+        conn.execute(
+            "UPDATE files SET summary = ?, search_text = 'nothing' WHERE path = ?",
+            (json.dumps(summary), rel),
+        )
+    restarted = MohobotData(root, cache_path=cache)
+    try:
+        sessions = restarted.list_sessions(force=True)
+        assert sessions and sessions[0]["display_name"] != "WRONG"
+        assert [hit["message_id"] for hit in restarted.search_content("alpha")] == ["m1"]
+    finally:
+        restarted.close()
+
+
+def test_exempt_summary_is_rebuilt_when_admin_list_changes(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    sk = "bot_001/private/2000102"
+    hist = root / "history" / "bot_001" / "private" / "2000102.jsonl"
+    admin = _user("", ADMIN, "admin no mid", BASE + 1)
+    _append(hist, [admin, dict(admin), _user("m1", "3000001", "ordinary", BASE + 2)])
+    cache = tmp_path / "loader_cache.db"
+    first = MohobotData(root, cache_path=cache, exempt_uids=EXEMPT)
+    try:
+        assert first.classification_counts({})[sk] == (0, 0, 1)
+        assert first.exempt_pending_counts({}) == {sk: 1}  # unique identity, not 2 rows
+        first.flush_cache()
+    finally:
+        first.close()
+    # Restart after admins are cleared: the old exempt summary must not be used.
+    changed = MohobotData(root, cache_path=cache, exempt_uids=set())
+    try:
+        assert changed.classification_counts({})[sk] == (0, 0, 2)
+        assert changed.unreviewed_counts({}) == {sk: 2}
+        assert changed.exempt_pending_counts({}) == {}
+        assert changed.list_sessions(force=True)[0]["total"] == 3
+    finally:
+        changed.close()
+
+
+def test_stale_background_cache_save_cannot_overwrite_newer_revision(tmp_path: Path) -> None:
+    """Old background snapshot must not overwrite a newer eviction save (N4)."""
+    import threading
+    import time
+
+    from review.cache_store import LoaderCacheStore
+
+    root = tmp_path / "data"
+    sk = "bot_001/private/2000104"
+    hist = root / "history" / "bot_001" / "private" / "2000104.jsonl"
+    _append(hist, [_user("m1", "3000001", "first", BASE + 1)])
+    cache = tmp_path / "loader_cache.db"
+    seed = MohobotData(root, cache_path=cache)
+    try:
+        seed.filtered_rows(sk)
+        seed.flush_cache()
+    finally:
+        seed.close()
+
+    data = MohobotData(root, cache_path=cache)
+    data._HOT_ROW_BUDGET = 100
+    data._HOT_FILE_BUDGET = 10
+    data._last_save = time.time() + 1000
+    entered, release = threading.Event(), threading.Event()
+    orig_write = LoaderCacheStore.write_entries
+    state = {"first": True}
+
+    def slow_write(self, entries):
+        if state["first"]:
+            state["first"] = False
+            entered.set()
+            assert release.wait(10)
+        return orig_write(self, entries)
+
+    try:
+        _append(hist, [_user("m2", "3000001", "second", BASE + 2)])
+        assert [row["mid"] for row in data.filtered_rows(sk)] == ["m1", "m2"]
+        with patch.object(LoaderCacheStore, "write_entries", slow_write):
+            thread = threading.Thread(target=lambda: data._save_cache(force=True))
+            thread.start()
+            assert entered.wait(5)
+            _append(hist, [_user("m3", "3000001", "third", BASE + 3)])
+            data._HOT_ROW_BUDGET = 1
+            data.list_sessions(force=True)  # parses m3, evicts oversized index synchronously
+            release.set()
+            thread.join(10)
+            assert not thread.is_alive()
+    finally:
+        release.set()
+        data.close()
+    cold = MohobotData(root, cache_path=cache)
+    try:
+        assert [row["mid"] for row in cold.filtered_rows(sk)] == ["m1", "m2", "m3"]
+        assert [hit["message_id"] for hit in cold.search_content("third")] == ["m3"]
+    finally:
+        cold.close()
+
+
+def test_stale_background_save_cannot_resurrect_deleted_file(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    from review.cache_store import LoaderCacheStore
+
+    root = tmp_path / "data"
+    sk = "bot_001/private/2000105"
+    hist = root / "history" / "bot_001" / "private" / "2000105.jsonl"
+    _append(hist, [_user("m1", "3000001", "first", BASE + 1)])
+    cache = tmp_path / "loader_cache.db"
+    seed = MohobotData(root, cache_path=cache)
+    try:
+        seed.filtered_rows(sk)
+        seed.flush_cache()
+    finally:
+        seed.close()
+
+    data = MohobotData(root, cache_path=cache)
+    data._HOT_ROW_BUDGET = 100
+    data._HOT_FILE_BUDGET = 10
+    data._last_save = time.time() + 1000
+    entered, release = threading.Event(), threading.Event()
+    orig_write = LoaderCacheStore.write_entries
+    state = {"first": True}
+
+    def slow_write(self, entries):
+        if state["first"]:
+            state["first"] = False
+            entered.set()
+            assert release.wait(10)
+        return orig_write(self, entries)
+
+    try:
+        _append(hist, [_user("m2", "3000001", "second", BASE + 2)])
+        data.filtered_rows(sk)
+        with patch.object(LoaderCacheStore, "write_entries", slow_write):
+            thread = threading.Thread(target=lambda: data._save_cache(force=True))
+            thread.start()
+            assert entered.wait(5)
+            hist.unlink()
+            assert data.list_sessions(force=True) == []
+            release.set()
+            thread.join(10)
+            assert not thread.is_alive()
+    finally:
+        release.set()
+        data.close()
+    cold = MohobotData(root, cache_path=cache)
+    try:
+        assert cold.list_sessions(force=True) == []
+        assert cache_files(cache) == {}
+    finally:
+        cold.close()
+    _append(hist, [_user("m3", "3000001", "recreated", BASE + 3)])
+    again = MohobotData(root, cache_path=cache)
+    try:
+        assert again.list_sessions(force=True)[0]["total"] == 1
+        assert [hit["message_id"] for hit in again.search_content("recreated")] == ["m3"]
+    finally:
+        again.close()

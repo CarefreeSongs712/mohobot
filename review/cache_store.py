@@ -3,11 +3,12 @@
 只保存 loader 的可再生缓存(解析行、消息 ID、引用索引与每文件摘要), 不保存
 审核结论(那是 data/review.db)。一个条目对应一个 history 文件:
 
-- ``load_files`` 只读 ``files`` 表(元数据 + 摘要 + 搜索文本), 冷启动的开销
-  与 history 行数无关;
+- ``load_files`` 只读 ``files`` 表的元数据与摘要(逐条校验摘要后丢弃搜索
+  文本), 冷启动的常驻内存与 history 行数无关;
 - ``load_entry`` 在文件需要增量解析时才读出该文件的完整索引, ``load_rows``
   只读已发布的行(搜索用), 两者都不改动其它文件;
-- ``write_entries`` 按文件整体替换条目, 一次事务只涉及有增量的文件。
+- ``write_entries`` 按文件整体替换条目并带上单调 revision, 旧快照不能
+  覆盖更新的写入; 一次事务只涉及有增量的文件。
 
 文件损坏或版本不符时由 ``open`` 清空重建。旧的单文件 JSON sidecar 不是
 SQLite 库, 同样按损坏处理。所有异常都抛 ``CacheStoreError``, 调用方按
@@ -16,6 +17,8 @@ SQLite 库, 同样按损坏处理。所有异常都抛 ``CacheStoreError``, 调�
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import sqlite3
@@ -23,16 +26,21 @@ import threading
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _TABLES = ("files", "cache_rows", "bot_mids", "meta")
 _FILE_COLUMNS = (
     "id", "path", "mtime", "mtime_ns", "ctime_ns", "change_ns", "size", "offset",
     "inode", "tail_anchor", "head_anchor", "prefix_digest", "bots",
-    "bot_self_ids", "summary", "mid_ids", "search_text",
+    "bot_self_ids", "summary", "mid_ids", "search_text", "revision",
+    "config_digest", "deleted", "files_digest", "published_digest", "rows_digest",
 )
 _VALUE_COLUMNS = _FILE_COLUMNS[2:]
+_FILES_DIGEST_COLUMNS = tuple(
+    column for column in _FILE_COLUMNS
+    if column not in ("id", "deleted", "files_digest", "published_digest", "rows_digest")
+)
 _ROW_COLUMNS = (
     "position", "ord", "kind", "mid", "uid", "nick", "text", "image_url",
     "time", "bot", "source", "ats", "replies",
@@ -46,7 +54,10 @@ _SCHEMA = (
     "size INTEGER NOT NULL, offset INTEGER NOT NULL, inode INTEGER NOT NULL, "
     "tail_anchor BLOB NOT NULL, head_anchor BLOB NOT NULL, prefix_digest TEXT NOT NULL, "
     "bots TEXT NOT NULL, bot_self_ids TEXT NOT NULL, summary TEXT NOT NULL, "
-    "mid_ids BLOB NOT NULL, search_text TEXT NOT NULL)",
+    "mid_ids BLOB NOT NULL, search_text TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, "
+    "config_digest TEXT NOT NULL DEFAULT '', deleted INTEGER NOT NULL DEFAULT 0, "
+    "files_digest TEXT NOT NULL DEFAULT '', published_digest TEXT NOT NULL DEFAULT '', "
+    "rows_digest TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS cache_rows ("
     "file INTEGER NOT NULL, position INTEGER NOT NULL, ord INTEGER, "
     "kind TEXT NOT NULL, mid TEXT NOT NULL, uid TEXT NOT NULL, nick TEXT NOT NULL, "
@@ -61,6 +72,47 @@ _SCHEMA = (
 
 class CacheStoreError(Exception):
     """缓存库不可用; 调用方按无缓存处理。"""
+
+
+def _digest_default(value: Any) -> Any:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {"__bytes__": base64.b64encode(bytes(value)).decode("ascii")}
+    raise TypeError(f"不可序列化的缓存值: {type(value).__name__}")
+
+
+def _digest_value(value: Any) -> str:
+    raw = json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        default=_digest_default,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _normalize_digest_value(value: Any) -> Any:
+    if isinstance(value, memoryview):
+        return bytes(value)
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    return value
+
+
+def _sort_raw_rows(rows: list[list]) -> list[list]:
+    return sorted(rows, key=lambda row: (
+        row[1] is None, row[1] if row[1] is not None else -1, row[0],
+    ))
+
+
+def _text_digest_from_texts(texts: list[str]) -> str:
+    hasher = hashlib.sha256()
+    for index, text in enumerate(texts):
+        if index:
+            hasher.update(b"\n")
+        hasher.update(text.lower().encode("utf-8"))
+    return hasher.hexdigest()
+
+
+def _text_digest_from_search_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 class LoaderCacheStore:
@@ -157,7 +209,7 @@ class LoaderCacheStore:
         for table in _TABLES:
             conn.execute(f"DROP TABLE IF EXISTS {table}")
 
-    # ── 读 ───────────────────────────────────────────────────
+    # ── 摘要 / 行校验 ────────────────────────────────────────
 
     @staticmethod
     def _load_json(raw: Any, label: str, expected: type) -> Any:
@@ -283,6 +335,20 @@ class LoaderCacheStore:
                 raise CacheStoreError("缓存条目 mid_ids 非法")
             if not isinstance(entry["search_text"], str):
                 raise CacheStoreError("缓存条目 search_text 非法")
+            if type(entry["revision"]) is not int or entry["revision"] < 0:
+                raise CacheStoreError("缓存条目 revision 非法")
+            if not isinstance(entry["config_digest"], str):
+                raise CacheStoreError("缓存条目 config_digest 非法")
+            if type(entry["deleted"]) is not int or entry["deleted"] not in (0, 1):
+                raise CacheStoreError("缓存条目 deleted 非法")
+            for key in ("files_digest", "published_digest", "rows_digest"):
+                value = entry[key]
+                if not isinstance(value, str):
+                    raise CacheStoreError(f"缓存条目 {key} 非法")
+                if entry["deleted"] == 0 and (
+                    len(value) != 64 or any(c not in "0123456789abcdef" for c in value)
+                ):
+                    raise CacheStoreError(f"缓存条目 {key} 非法")
             entry["bots"] = bots
             entry["bot_self_ids"] = bot_self_ids
             entry["summary"] = summary
@@ -293,71 +359,137 @@ class LoaderCacheStore:
         except (IndexError, KeyError, TypeError, ValueError) as exc:
             raise CacheStoreError(f"缓存条目解码失败: {exc}") from exc
 
+    @staticmethod
+    def _files_digest_from_fields(fields: dict[str, Any]) -> str:
+        payload = [
+            [column, _normalize_digest_value(fields[column])]
+            for column in _FILES_DIGEST_COLUMNS
+        ]
+        return _digest_value(payload)
+
+    @classmethod
+    def _verify_files_digest(cls, entry: dict[str, Any], row: tuple) -> None:
+        fields = {
+            column: _normalize_digest_value(row[index])
+            for index, column in enumerate(_FILE_COLUMNS)
+        }
+        if cls._files_digest_from_fields(fields) != entry["files_digest"]:
+            raise CacheStoreError("缓存条目文件摘要校验失败")
+
+    @staticmethod
+    def _verify_search_text(search_text: str, published_raw: list[list]) -> None:
+        texts = [row[6] for row in published_raw]
+        if _text_digest_from_texts(texts) != _text_digest_from_search_text(search_text):
+            raise CacheStoreError("缓存搜索摘要与行内容不一致")
+
     def _file_id(self, conn: sqlite3.Connection, path: str) -> int | None:
         row = conn.execute("SELECT id FROM files WHERE path = ?", (path,)).fetchone()
         return int(row[0]) if row else None
 
     def load_files(self) -> dict[str, dict[str, Any]]:
-        """全部条目的元数据与摘要(不含行): {相对路径: 条目}。"""
+        """全部有效条目的元数据与摘要(不含行与搜索全文): {相对路径: 条目}。"""
         columns = ", ".join(_FILE_COLUMNS)
         with self._lock:
             if self._conn is None:
                 raise CacheStoreError("缓存库未打开")
             try:
-                rows = self._conn.execute(f"SELECT {columns} FROM files").fetchall()
-            except sqlite3.Error as exc:
+                cursor = self._conn.execute(
+                    f"SELECT {columns} FROM files WHERE deleted = 0"
+                )
+                entries: dict[str, dict[str, Any]] = {}
+                for row in cursor:
+                    entry = self._decode(row)
+                    self._verify_files_digest(entry, row)
+                    entry.pop("search_text", None)
+                    entries[entry["path"]] = entry
+                return entries
+            except CacheStoreError:
+                raise
+            except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
                 raise CacheStoreError(f"缓存库读取失败: {exc}") from exc
-            entries = (self._decode(row) for row in rows)
-            return {entry["path"]: entry for entry in entries}
 
-    def _load_rows(self, path: str, *, published_only: bool) -> tuple[int | None, Any]:
-        columns = ", ".join(_ROW_COLUMNS)
-        clause = " AND ord IS NOT NULL" if published_only else ""
-        conn = self._conn
-        if conn is None:
-            raise CacheStoreError("缓存库未打开")
-        file_id = self._file_id(conn, path)
-        if file_id is None:
-            return file_id, None
-        cursor = conn.execute(
-            f"SELECT {columns} FROM cache_rows WHERE file = ?{clause} ORDER BY ord",
-            (file_id,),
-        )
-        return file_id, cursor
+    def search_files(self, query_lower: str) -> tuple[set[str], set[str]]:
+        """返回 (搜索文本命中的相对路径集合, 全部有效条目的相对路径集合)。
+
+        搜索文本只在 SQLite 游标中逐条读取, 不把全部正文复制进常驻内存。
+        """
+        with self._lock:
+            if self._conn is None:
+                raise CacheStoreError("缓存库未打开")
+            matching: set[str] = set()
+            persisted: set[str] = set()
+            try:
+                cursor = self._conn.execute(
+                    "SELECT path, search_text FROM files WHERE deleted = 0"
+                )
+                for path, search_text in cursor:
+                    if not isinstance(path, str) or not isinstance(search_text, str):
+                        raise CacheStoreError("缓存搜索条目类型非法")
+                    persisted.add(path)
+                    if query_lower in search_text:
+                        matching.add(path)
+                return matching, persisted
+            except CacheStoreError:
+                raise
+            except sqlite3.Error as exc:
+                raise CacheStoreError(f"缓存搜索读取失败: {exc}") from exc
 
     def load_rows(self, path: str) -> list[list] | None:
         """某个条目已发布的行(按会话顺序), 不构建索引; 条目不存在返回 None。"""
+        columns = ", ".join(_FILE_COLUMNS)
+        row_columns = ", ".join(_ROW_COLUMNS)
         with self._lock:
+            if self._conn is None:
+                raise CacheStoreError("缓存库未打开")
             try:
-                file_id, cursor = self._load_rows(path, published_only=True)
-                if cursor is None:
+                file_row = self._conn.execute(
+                    f"SELECT {columns} FROM files WHERE path = ?", (path,)
+                ).fetchone()
+                if file_row is None:
                     return None
+                entry = self._decode(file_row)
+                if entry["deleted"]:
+                    return None
+                self._verify_files_digest(entry, file_row)
+                file_id = entry["id"]
+                cursor = self._conn.execute(
+                    f"SELECT {row_columns} FROM cache_rows WHERE file = ? "
+                    "AND ord IS NOT NULL ORDER BY ord",
+                    (file_id,),
+                )
+                raw_rows: list[list] = []
                 rows: list[list] = []
                 for item in cursor:
                     self._validate_row(item, require_ord=True)
+                    raw = list(item)
+                    raw_rows.append(raw)
                     rows.append([
                         item[2], item[3], item[4], item[5], item[6], item[7], item[8],
                         item[9], item[10], item[0],
                     ])
-                summary_row = self._conn.execute(
-                    "SELECT summary FROM files WHERE id = ?", (file_id,)
-                ).fetchone()
-                if summary_row is None:
-                    raise CacheStoreError("缓存条目缺少摘要")
-                summary = self._validate_summary(
-                    self._load_json(summary_row[0], "summary", dict),
-                )
+                published_raw = _sort_raw_rows(raw_rows)
+                if self._digest_value(published_raw) != entry["published_digest"]:
+                    raise CacheStoreError("缓存行摘要校验失败")
+                summary = entry["summary"]
                 if summary["row_count"] != len(rows):
                     raise CacheStoreError("缓存摘要与已发布行数不一致")
                 if summary["rows_with_mid"] != sum(1 for row in rows if row[1]):
                     raise CacheStoreError("缓存摘要与带 mid 行数不一致")
+                self._verify_search_text(entry["search_text"], published_raw)
                 return rows
-            except sqlite3.Error as exc:
+            except CacheStoreError:
+                raise
+            except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
                 raise CacheStoreError(f"缓存行读取失败({path}): {exc}") from exc
+
+    @staticmethod
+    def _digest_value(value: Any) -> str:
+        return _digest_value(value)
 
     def load_entry(self, path: str) -> dict[str, Any] | None:
         """单个条目的全部内容(含行、待定行、引用、消息 ID); 不存在返回 None。"""
         columns = ", ".join(_FILE_COLUMNS)
+        row_columns = ", ".join(_ROW_COLUMNS)
         with self._lock:
             if self._conn is None:
                 raise CacheStoreError("缓存库未打开")
@@ -368,12 +500,21 @@ class LoaderCacheStore:
                 if row is None:
                     return None
                 entry = self._decode(row)
-                file_id, cursor = self._load_rows(path, published_only=False)
+                if entry["deleted"]:
+                    return None
+                self._verify_files_digest(entry, row)
+                file_id = entry["id"]
+                cursor = self._conn.execute(
+                    f"SELECT {row_columns} FROM cache_rows WHERE file = ? ORDER BY ord",
+                    (file_id,),
+                )
+                raw_rows: list[list] = []
                 published: list[list] = []
                 pending: list[list] = []
                 references: list[list] = []
                 for item in cursor:
                     self._validate_row(item, require_ord=False)
+                    raw_rows.append(list(item))
                     fields = [item[2], item[3], item[4], item[5], item[6], item[7],
                               item[8], item[9], item[10], item[0]]
                     (published if item[1] is not None else pending).append(fields)
@@ -383,18 +524,31 @@ class LoaderCacheStore:
                             self._load_json(item[11], "ats", list),
                             self._load_json(item[12], "replies", list),
                         ])
+                sorted_raw = _sort_raw_rows(raw_rows)
+                published_raw = [raw for raw in sorted_raw if raw[1] is not None]
+                if self._digest_value(published_raw) != entry["published_digest"]:
+                    raise CacheStoreError("缓存已发布行摘要校验失败")
+                by_bot: dict[str, list[str]] = {}
+                bot_pairs: list[list[str]] = []
+                for mid, bot in self._conn.execute(
+                    "SELECT mid, bot FROM bot_mids WHERE file = ? ORDER BY mid, bot",
+                    (file_id,),
+                ):
+                    if not isinstance(mid, str) or not isinstance(bot, str):
+                        raise CacheStoreError("缓存 bot_mids 条目非法")
+                    by_bot.setdefault(bot, []).append(mid)
+                    bot_pairs.append([mid, bot])
+                bots_digest = _digest_value([sorted_raw, bot_pairs])
+                if bots_digest != entry["rows_digest"]:
+                    raise CacheStoreError("缓存全量行摘要校验失败")
                 summary = entry["summary"]
                 if summary["row_count"] != len(published):
                     raise CacheStoreError("缓存摘要与已发布行数不一致")
                 if summary["rows_with_mid"] != sum(1 for fields in published if fields[1]):
                     raise CacheStoreError("缓存摘要与带 mid 行数不一致")
-                by_bot: dict[str, list[str]] = {}
-                for mid, bot in self._conn.execute(
-                    "SELECT mid, bot FROM bot_mids WHERE file = ?", (file_id,)
-                ):
-                    if not isinstance(mid, str) or not isinstance(bot, str):
-                        raise CacheStoreError("缓存 bot_mids 条目非法")
-                    by_bot.setdefault(bot, []).append(mid)
+                self._verify_search_text(entry["search_text"], published_raw)
+            except CacheStoreError:
+                raise
             except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
                 raise CacheStoreError(f"缓存条目读取失败({path}): {exc}") from exc
         entry["rows"] = published
@@ -406,8 +560,20 @@ class LoaderCacheStore:
 
     # ── 写 ───────────────────────────────────────────────────
 
+    def max_revision(self) -> int:
+        with self._lock:
+            if self._conn is None:
+                raise CacheStoreError("缓存库未打开")
+            try:
+                row = self._conn.execute(
+                    "SELECT COALESCE(MAX(revision), 0) FROM files"
+                ).fetchone()
+                return int(row[0]) if row else 0
+            except sqlite3.Error as exc:
+                raise CacheStoreError(f"缓存版本号读取失败: {exc}") from exc
+
     def write_entries(self, entries: list[dict[str, Any]]) -> None:
-        """整体替换给定条目; 任一条失败则整个事务回滚。"""
+        """整体替换给定条目; 旧 revision 不会覆盖更新的条目。"""
         if not entries:
             return
         file_sql = (
@@ -427,39 +593,81 @@ class LoaderCacheStore:
                 with self._conn as conn:
                     for entry in entries:
                         path = entry["path"]
-                        file_id = self._file_id(conn, path)
-                        conn.execute(file_sql, (file_id, path) + self._file_values(entry))
+                        revision = int(entry.get("revision") or 0)
+                        existing = conn.execute(
+                            "SELECT id, revision FROM files WHERE path = ?", (path,)
+                        ).fetchone()
+                        if existing is not None and revision < int(existing[1]):
+                            continue  # stale background snapshot
+                        file_id = int(existing[0]) if existing is not None else None
+                        targets = {item[0]: item for item in entry.get("references") or []}
+                        raw_rows = [
+                            list(values)
+                            for values in self._row_values(entry, targets)
+                        ]
+                        sorted_raw = _sort_raw_rows(raw_rows)
+                        published_raw = [
+                            raw for raw in sorted_raw if raw[1] is not None
+                        ]
+                        bot_pairs = sorted({
+                            (str(mid), str(bot))
+                            for mid, bot in self._mid_values(entry)
+                        })
+                        base_fields = self._file_db_fields(entry)
+                        files_digest = self._files_digest_from_fields(base_fields)
+                        base_fields["deleted"] = 0
+                        base_fields["files_digest"] = files_digest
+                        base_fields["published_digest"] = _digest_value(published_raw)
+                        base_fields["rows_digest"] = _digest_value(
+                            [sorted_raw, bot_pairs]
+                        )
+                        values = tuple(base_fields[column] for column in _VALUE_COLUMNS)
+                        conn.execute(file_sql, (file_id, path) + values)
                         if file_id is None:
                             file_id = self._file_id(conn, path)
                         conn.execute("DELETE FROM cache_rows WHERE file = ?", (file_id,))
                         conn.execute("DELETE FROM bot_mids WHERE file = ?", (file_id,))
-                        targets = {item[0]: item for item in entry["references"]}
                         conn.executemany(
                             row_sql,
-                            (
-                                [file_id] + values
-                                for values in self._row_values(entry, targets)
-                            ),
+                            ([file_id] + raw for raw in sorted_raw),
                         )
                         conn.executemany(
                             "INSERT OR IGNORE INTO bot_mids (file, mid, bot) VALUES (?, ?, ?)",
-                            ((file_id, mid, bot) for mid, bot in self._mid_values(entry)),
+                            ([file_id, mid, bot] for mid, bot in bot_pairs),
                         )
+            except CacheStoreError:
+                raise
             except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
                 raise CacheStoreError(f"缓存条目写入失败: {exc}") from exc
 
     @staticmethod
-    def _file_values(entry: dict[str, Any]) -> tuple:
+    def _file_db_fields(entry: dict[str, Any]) -> dict[str, Any]:
         summary = entry["summary"]
-        return (
-            entry["mtime"], entry["mtime_ns"], entry["ctime_ns"],
-            entry["change_ns"], entry["size"], entry["offset"], entry["inode"],
-            entry["tail_anchor"], entry["head_anchor"], entry["prefix_digest"],
-            json.dumps(entry["bots"], ensure_ascii=False),
-            json.dumps(entry["bot_self_ids"], ensure_ascii=False),
-            json.dumps(summary, ensure_ascii=False, sort_keys=True),
-            entry["mid_ids"], entry["search_text"],
-        )
+        mid_ids = entry.get("mid_ids") or b""
+        if isinstance(mid_ids, (bytearray, memoryview)):
+            mid_ids = bytes(mid_ids)
+        bots = entry.get("bots") or []
+        bot_self_ids = entry.get("bot_self_ids") or {}
+        return {
+            "path": entry["path"],
+            "mtime": float(entry["mtime"]),
+            "mtime_ns": entry["mtime_ns"],
+            "ctime_ns": entry["ctime_ns"],
+            "change_ns": entry["change_ns"],
+            "size": entry["size"],
+            "offset": entry["offset"],
+            "inode": entry["inode"],
+            "tail_anchor": bytes(entry.get("tail_anchor") or b""),
+            "head_anchor": bytes(entry.get("head_anchor") or b""),
+            "prefix_digest": entry.get("prefix_digest") or "",
+            "bots": json.dumps(bots, ensure_ascii=False),
+            "bot_self_ids": json.dumps(bot_self_ids, ensure_ascii=False),
+            "summary": json.dumps(summary, ensure_ascii=False, sort_keys=True),
+            "mid_ids": mid_ids,
+            "search_text": str(entry.get("search_text") or ""),
+            "revision": int(entry.get("revision") or 0),
+            "config_digest": str(entry.get("config_digest") or ""),
+        }
 
     @staticmethod
     def _row_values(entry: dict[str, Any], targets: dict[int, list]):
@@ -495,7 +703,9 @@ class LoaderCacheStore:
                       if mid not in attributed)
         return values
 
-    def delete_entries(self, paths: list[str]) -> None:
+    def delete_entries(
+        self, paths: list[str], *, revision: int | None = None,
+    ) -> None:
         if not paths:
             return
         with self._lock:
@@ -504,15 +714,26 @@ class LoaderCacheStore:
             try:
                 with self._conn as conn:
                     for path in paths:
+                        existing = conn.execute(
+                            "SELECT id, revision FROM files WHERE path = ?", (path,)
+                        ).fetchone()
+                        if existing is None:
+                            continue
+                        file_id = int(existing[0])
                         conn.execute(
-                            "DELETE FROM cache_rows WHERE file = "
-                            "(SELECT id FROM files WHERE path = ?)", (path,)
+                            "DELETE FROM cache_rows WHERE file = ?", (file_id,)
                         )
                         conn.execute(
-                            "DELETE FROM bot_mids WHERE file = "
-                            "(SELECT id FROM files WHERE path = ?)", (path,)
+                            "DELETE FROM bot_mids WHERE file = ?", (file_id,)
                         )
-                        conn.execute("DELETE FROM files WHERE path = ?", (path,))
+                        if revision is None:
+                            conn.execute("DELETE FROM files WHERE id = ?", (file_id,))
+                        else:
+                            new_revision = max(int(revision), int(existing[1]))
+                            conn.execute(
+                                "UPDATE files SET deleted = 1, revision = ? WHERE id = ?",
+                                (new_revision, file_id),
+                            )
             except sqlite3.Error as exc:
                 raise CacheStoreError(f"缓存条目删除失败: {exc}") from exc
 
