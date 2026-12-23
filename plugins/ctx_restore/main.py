@@ -17,6 +17,8 @@ from typing import Any
 
 from loguru import logger
 
+from mohobot.utils.cq_code import extract_plain_text, extract_reply_id
+
 RESTORE_TRIGGERS = ("/恢复", "确认", "取消")
 PENDING_TTL = 600.0  # /恢复 → 确认 的等待窗口(秒)
 
@@ -382,24 +384,8 @@ class Plugin:
 
     @staticmethod
     def _plain_text(event: Any) -> str:
-        message = getattr(event, "message", None)
-        if isinstance(message, str):
-            return message.strip()
-        parts: list[str] = []
-        if isinstance(message, list):
-            for seg in message:
-                if isinstance(seg, dict) and seg.get("type") == "text":
-                    parts.append(str((seg.get("data") or {}).get("text", "") or ""))
-        return "".join(parts).strip()
+        return extract_plain_text(getattr(event, "message", None))
 
     @staticmethod
     def _reply_id(event: Any) -> str:
-        message = getattr(event, "message", None)
-        if not isinstance(message, list):
-            return ""
-        for seg in message:
-            if isinstance(seg, dict) and seg.get("type") == "reply":
-                rid = str((seg.get("data") or {}).get("id", "") or "")
-                if rid.isdigit():
-                    return rid
-        return ""
+        return extract_reply_id(getattr(event, "message", None))
