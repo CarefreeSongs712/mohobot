@@ -792,3 +792,179 @@ def test_stale_background_save_cannot_resurrect_deleted_file(tmp_path: Path) -> 
         assert [hit["message_id"] for hit in again.search_content("recreated")] == ["m3"]
     finally:
         again.close()
+
+
+def test_two_writers_cas_reject_stale_snapshot(tmp_path: Path) -> None:
+    """N8: 两个独立 loader 共享缓存库时, 旧基线快照不能覆盖新写入。"""
+    root = tmp_path / "data"
+    sk = "bot_001/private/2000110"
+    hist = root / "history" / "bot_001" / "private" / "2000110.jsonl"
+    _append(hist, [_user("m1", "3000001", "stale-query", BASE + 1)])
+    cache = tmp_path / "loader_cache.db"
+    seed = MohobotData(root, cache_path=cache)
+    try:
+        seed.filtered_rows(sk)
+        seed.flush_cache()
+    finally:
+        seed.close()
+    a = MohobotData(root, cache_path=cache)
+    b = MohobotData(root, cache_path=cache)
+    try:
+        assert [row["mid"] for row in a.filtered_rows(sk)] == ["m1"]
+        assert [row["mid"] for row in b.filtered_rows(sk)] == ["m1"]
+        stale_entry = b._entry_for_cache(b._file_cache[str(hist)], str(hist))
+        _append(hist, [_user("m2", "3000001", "fresh-query", BASE + 2)])
+        assert [row["mid"] for row in a.filtered_rows(sk)] == ["m1", "m2"]
+        a.flush_cache()
+        # B 不知道 A 已提交新 revision, 仍写入自己的旧基线快照。
+        from review.cache_store import LoaderCacheStore
+
+        store = LoaderCacheStore(cache)
+        try:
+            store.open()
+            store.write_entries([stale_entry])
+        finally:
+            store.close()
+        assert [hit["message_id"] for hit in a.search_content("fresh-query")] == ["m2"]
+    finally:
+        a.close()
+        b.close()
+    cold = MohobotData(root, cache_path=cache)
+    try:
+        assert [row["mid"] for row in cold.filtered_rows(sk)] == ["m1", "m2"]
+        assert [hit["message_id"] for hit in cold.search_content("fresh-query")] == ["m2"]
+        assert [hit["message_id"] for hit in cold.search_content("stale-query")] == ["m1"]
+    finally:
+        cold.close()
+
+
+def test_two_writers_no_seed_cas_reject_stale_insert(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    sk = "bot_001/private/2000113"
+    hist = root / "history" / "bot_001" / "private" / "2000113.jsonl"
+    _append(hist, [_user("m1", "3000001", "first", BASE + 1)])
+    cache = tmp_path / "loader_cache.db"
+    a = MohobotData(root, cache_path=cache)
+    b = MohobotData(root, cache_path=cache)
+    try:
+        a.filtered_rows(sk)
+        b.filtered_rows(sk)
+        stale_entry = b._entry_for_cache(b._file_cache[str(hist)], str(hist))
+        _append(hist, [_user("m2", "3000001", "fresh-query", BASE + 2)])
+        assert [row["mid"] for row in a.filtered_rows(sk)] == ["m1", "m2"]
+        a.flush_cache()
+        from review.cache_store import LoaderCacheStore
+
+        store = LoaderCacheStore(cache)
+        try:
+            store.open()
+            store.write_entries([stale_entry])
+        finally:
+            store.close()
+        assert [hit["message_id"] for hit in a.search_content("fresh-query")] == ["m2"]
+    finally:
+        a.close()
+        b.close()
+    cold = MohobotData(root, cache_path=cache)
+    try:
+        assert [row["mid"] for row in cold.filtered_rows(sk)] == ["m1", "m2"]
+        assert [hit["message_id"] for hit in cold.search_content("fresh-query")] == ["m2"]
+    finally:
+        cold.close()
+
+
+def test_delete_before_first_cache_write_blocks_stale_insert(tmp_path: Path) -> None:
+    """N9: 数据库尚无该 path 时删除仍写墓碑, 旧快照不能随后插入孤儿条目。"""
+    root = tmp_path / "data"
+    sk = "bot_001/private/2000111"
+    hist = root / "history" / "bot_001" / "private" / "2000111.jsonl"
+    _append(hist, [_user("m1", "3000001", "old", BASE + 1)])
+    cache = tmp_path / "loader_cache.db"
+    data = MohobotData(root, cache_path=cache)
+    try:
+        data.filtered_rows(sk)
+        stale_entry = data._entry_for_cache(data._file_cache[str(hist)], str(hist))
+        hist.unlink()
+        assert data.list_sessions(force=True) == []
+        from review.cache_store import LoaderCacheStore
+
+        store = LoaderCacheStore(cache)
+        try:
+            store.open()
+            store.write_entries([stale_entry])
+            assert list(store.load_tombstones()) == [
+                "history/bot_001/private/2000111.jsonl"
+            ]
+        finally:
+            store.close()
+    finally:
+        data.close()
+    cold = MohobotData(root, cache_path=cache)
+    try:
+        assert cold.list_sessions(force=True) == []
+        assert cache_files(cache) == {}
+    finally:
+        cold.close()
+    _append(hist, [_user("m2", "3000001", "recreated", BASE + 2)])
+    again = MohobotData(root, cache_path=cache)
+    try:
+        assert again.list_sessions(force=True)[0]["total"] == 1
+        assert [hit["message_id"] for hit in again.search_content("recreated")] == ["m2"]
+    finally:
+        again.close()
+
+
+def test_evicted_cold_summary_keeps_no_identity_collections(tmp_path: Path) -> None:
+    """N10: 行淘汰/冷恢复后身份集合不常驻, 标量总数与分类仍正确。"""
+    root = tmp_path / "data"
+    sk = "bot_001/private/2000112"
+    hist = root / "history" / "bot_001" / "private" / "2000112.jsonl"
+    events = [
+        _user(str(100000 + i), "3000001", f"msg-{i}", BASE + i)
+        for i in range(1200)
+    ]
+    events.extend(
+        _user(f"nonnum-{i}", "3000001", f"text-{i}", BASE + 1200 + i)
+        for i in range(300)
+    )
+    events.extend(
+        _user("", "3000001", f"nomid-{i}", BASE + 1500 + i)
+        for i in range(200)
+    )
+    events.append(_user("", ADMIN, "admin-nomid", BASE + 1800))
+    _append(hist, events)
+    total = len(events)
+    cache = tmp_path / "loader_cache.db"
+    for cache_path in (None, cache):
+        for phase in ("first", "cold"):
+            if phase == "cold" and cache_path is None:
+                continue
+            if phase == "first" and cache_path is cache:
+                data = MohobotData(root, cache_path=cache_path, exempt_uids=EXEMPT)
+            elif phase == "cold":
+                data = MohobotData(root, cache_path=cache_path, exempt_uids=EXEMPT)
+            else:
+                data = MohobotData(root, cache_path=None, exempt_uids=EXEMPT)
+            data._HOT_ROW_BUDGET = 1
+            data._HOT_FILE_BUDGET = 1
+            try:
+                assert data.list_sessions(force=True)[0]["total"] == total
+                idx = data._file_cache[str(hist)]
+                assert idx.loaded is False
+                assert len(idx.mid_ids) == 0
+                assert len(idx.mid_others) == 0
+                assert len(idx.nomid_fps) == 0
+                assert len(idx.nomid_keys) == 0
+                assert len(idx.exempt_counts) == 0
+                assert idx.distinct_total() == total
+                assert _hot(data) == (0, 0)
+                assert data.classification_counts({})[sk] == (0, 0, total - 1)
+                assert data.exempt_pending_counts({}) == {sk: 1}
+                assert _hot(data) == (0, 0)
+                assert idx.loaded is False and idx.mid_ids.tobytes() == b""
+            finally:
+                data.close()
+    entries = cache_files(cache)
+    summary = entries["history/bot_001/private/2000112.jsonl"]["summary"]
+    assert summary["nomid_count"] == 201
+    assert summary["rows_with_mid"] == 1500
