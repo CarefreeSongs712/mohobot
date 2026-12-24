@@ -944,8 +944,13 @@ class MohobotData:
         if key in self._dirty:
             if self._store is not None:
                 try:
-                    self._store.write_entries([self._entry_for_cache(idx, key)])
+                    rejected = self._store.write_entries(
+                        [self._entry_for_cache(idx, key)]
+                    )
                 except (CacheStoreError, ValueError):
+                    return False
+                if rejected:
+                    # CAS 冲突: 保留 dirty 与行, 由下一次保存按最新 history 刷新后重试。
                     return False
             self._dirty.discard(key)
         idx.unload()
@@ -1025,35 +1030,66 @@ class MohobotData:
         self._save_thread = thread
         thread.start()
 
+    def _refresh_rejected_locked(self, rejected: dict[str, int]) -> None:
+        """CAS 冲突后按当前 history 刷新索引, 更新基线 revision 并重新标脏。"""
+        for cache_path, existing_revision in rejected.items():
+            path = Path(cache_path)
+            key = str(path if path.is_absolute() else self.data_dir / path)
+            idx = self._file_cache.get(key)
+            if idx is None:
+                continue  # 已删除/已写墓碑, 无需再覆盖
+            try:
+                loaded = self._read_file_index(Path(key))
+            except (OSError, ValueError):
+                loaded = None
+            if loaded is None or not loaded.loaded:
+                if self._file_cache.get(key) is idx:
+                    self._dirty.add(key)  # 暂时读失败: 保留下次重试
+                continue
+            loaded.cache_base_revision = int(existing_revision)
+            self._next_local_version += 1
+            loaded.cache_local_version = self._next_local_version
+            self._dirty.add(key)
+
     def _save_cache(self, force: bool = False) -> None:
         """把有增量的文件写入缓存库: 锁内只做快照(行字段复制), 写盘在锁外。
 
-        快照期间又被标脏的文件留在 _dirty 里下次再写; 写失败同样保留重试。
+        快照期间又被标脏的文件留在 _dirty 里下次再写; 写失败保留重试; CAS
+        冲突时按当前 history 刷新被拒条目、更新基线 revision 并有限重试,
+        不会静默丢弃 dirty path。
         """
         store = self._store
         if store is None:
             return
-        with self._lock:
-            if not self._dirty:
-                return
-            if not force and time.time() - self._last_save < self._SAVE_MIN_INTERVAL:
-                return
-            paths, self._dirty = self._dirty, set()
-            snapshot = []
-            for path in sorted(paths):
-                idx = self._file_cache.get(path)
-                if idx is None or not idx.loaded:
-                    continue  # 已删除(库内同步删除)或尚未加载
-                try:
-                    snapshot.append(self._entry_for_cache(idx, path))
-                except ValueError:
-                    continue
-            self._last_save = time.time()
-        try:
-            store.write_entries(snapshot)
-        except CacheStoreError:
+        for attempt in range(4):
             with self._lock:
-                self._dirty.update(paths)  # 写失败 → 留到下次重试
+                if not self._dirty:
+                    return
+                if attempt == 0 and not force and time.time() - self._last_save < self._SAVE_MIN_INTERVAL:
+                    return
+                paths, self._dirty = self._dirty, set()
+                snapshot = []
+                for path in sorted(paths):
+                    idx = self._file_cache.get(path)
+                    if idx is None or not idx.loaded:
+                        continue  # 已删除(库内同步删除)或尚未加载
+                    try:
+                        snapshot.append(self._entry_for_cache(idx, path))
+                    except ValueError:
+                        continue
+                self._last_save = time.time()
+            if not snapshot:
+                return
+            try:
+                rejected = store.write_entries(snapshot)
+            except CacheStoreError:
+                with self._lock:
+                    self._dirty.update(paths)  # 写失败 → 留到下次重试
+                return
+            if not rejected:
+                return
+            with self._lock:
+                self._refresh_rejected_locked(rejected)
 
     # ── 目录工具 ─────────────────────────────────────────────
 

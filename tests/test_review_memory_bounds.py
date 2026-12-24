@@ -968,3 +968,94 @@ def test_evicted_cold_summary_keeps_no_identity_collections(tmp_path: Path) -> N
     summary = entries["history/bot_001/private/2000112.jsonl"]["summary"]
     assert summary["nomid_count"] == 201
     assert summary["rows_with_mid"] == 1500
+
+
+def test_cas_conflict_refreshes_and_flushes_latest_snapshot(tmp_path: Path) -> None:
+    """N11: CAS 拒绝不能静默丢 dirty; 旧 writer 按最新 history 刷新基线后可落盘。"""
+    root = tmp_path / "data"
+    sk = "bot_001/private/2000114"
+    rel = "history/bot_001/private/2000114.jsonl"
+    hist = root / rel
+    _append(hist, [_user("m1", "3000001", "first", BASE + 1)])
+    cache = tmp_path / "loader_cache.db"
+    seed = MohobotData(root, cache_path=cache)
+    try:
+        seed.filtered_rows(sk)
+        seed.flush_cache()
+    finally:
+        seed.close()
+    a = MohobotData(root, cache_path=cache)
+    b = MohobotData(root, cache_path=cache)
+    try:
+        assert [row["mid"] for row in a.filtered_rows(sk)] == ["m1"]
+        assert [row["mid"] for row in b.filtered_rows(sk)] == ["m1"]
+        _append(hist, [_user("m2", "3000001", "second", BASE + 2)])
+        assert [row["mid"] for row in a.filtered_rows(sk)] == ["m1", "m2"]
+        a.flush_cache()
+        with closing(sqlite3.connect(str(cache))) as conn:
+            rev_a, size_a = conn.execute(
+                "SELECT revision, size FROM files WHERE path = ?", (rel,)
+            ).fetchone()
+        assert size_a == hist.stat().st_size
+        assert b._file_cache[str(hist)].cache_base_revision < rev_a
+        _append(hist, [_user("m3", "3000001", "third", BASE + 3)])
+        assert [row["mid"] for row in b.filtered_rows(sk)] == ["m1", "m2", "m3"]
+        b.flush_cache()
+        assert b._dirty == set()
+        with closing(sqlite3.connect(str(cache))) as conn:
+            rev_b, size_b = conn.execute(
+                "SELECT revision, size FROM files WHERE path = ?", (rel,)
+            ).fetchone()
+        assert rev_b > rev_a
+        assert size_b == hist.stat().st_size
+        cached = cache_entry(cache, rel)
+        assert [row[1] for row in cached["rows"]] == ["m1", "m2", "m3"]
+        _append(hist, [_user("m4", "3000001", "fourth", BASE + 4)])
+        assert [row["mid"] for row in b.filtered_rows(sk)] == ["m1", "m2", "m3", "m4"]
+        b.flush_cache()
+        with closing(sqlite3.connect(str(cache))) as conn:
+            assert conn.execute(
+                "SELECT size FROM files WHERE path = ?", (rel,)
+            ).fetchone()[0] == hist.stat().st_size
+    finally:
+        a.close()
+        b.close()
+    cold = MohobotData(root, cache_path=cache)
+    try:
+        assert [row["mid"] for row in cold.filtered_rows(sk)] == ["m1", "m2", "m3", "m4"]
+        assert [hit["message_id"] for hit in cold.search_content("fourth")] == ["m4"]
+    finally:
+        cold.close()
+
+
+def test_stale_writer_flush_refreshes_instead_of_overwriting_fresh(tmp_path: Path) -> None:
+    """CAS 冲突重试必须写回当前 history; 不能把旧 writer 的陈旧行覆盖新快照。"""
+    root = tmp_path / "data"
+    sk = "bot_001/private/2000115"
+    rel = "history/bot_001/private/2000115.jsonl"
+    hist = root / rel
+    _append(hist, [_user("m1", "3000001", "stale-query", BASE + 1)])
+    cache = tmp_path / "loader_cache.db"
+    a = MohobotData(root, cache_path=cache)
+    b = MohobotData(root, cache_path=cache)
+    try:
+        assert [row["mid"] for row in a.filtered_rows(sk)] == ["m1"]
+        assert [row["mid"] for row in b.filtered_rows(sk)] == ["m1"]
+        _append(hist, [_user("m2", "3000001", "fresh-query", BASE + 2)])
+        assert [row["mid"] for row in a.filtered_rows(sk)] == ["m1", "m2"]
+        a.flush_cache()
+        # B 仍持有陈旧快照, flush 冲突后应先按当前 history 刷新再写。
+        b.flush_cache()
+        assert b._dirty == set()
+        assert [row["mid"] for row in b.filtered_rows(sk)] == ["m1", "m2"]
+        assert [hit["message_id"] for hit in a.search_content("fresh-query")] == ["m2"]
+    finally:
+        a.close()
+        b.close()
+    cold = MohobotData(root, cache_path=cache)
+    try:
+        assert [row["mid"] for row in cold.filtered_rows(sk)] == ["m1", "m2"]
+        assert [hit["message_id"] for hit in cold.search_content("fresh-query")] == ["m2"]
+        assert [hit["message_id"] for hit in cold.search_content("stale-query")] == ["m1"]
+    finally:
+        cold.close()

@@ -10,8 +10,9 @@
   SQLite ``identities`` 表回答分类与免检身份查询, 不需要把身份集合装入内存;
 - ``write_entries`` 在 BEGIN IMMEDIATE 事务中按持久化数据库 revision 与
   writer UUID/本地单调版本做 compare-and-set, 旧背景快照不能覆盖更新的
-  写入; 删除写墓碑(包括数据库中尚不存在的 path), 新 writer 以墓碑 revision
-  作为 CAS 基线; 一次事务只涉及有增量的文件。
+  写入, 返回被拒 path 的当前 revision 供 loader 刷新后有限重试; 删除写墓碑
+  (包括数据库中尚不存在的 path), 新 writer 以墓碑 revision 作为 CAS 基线;
+  一次事务只涉及有增量的文件。
 
 文件损坏或版本不符时由 ``open`` 清空重建。旧的单文件 JSON sidecar 不是
 SQLite 库, 同样按损坏处理。所有异常都抛 ``CacheStoreError``, 调用方按
@@ -702,10 +703,10 @@ class LoaderCacheStore:
             identities.add((identity, uid if is_user else "", is_user))
         return sorted(identities)
 
-    def write_entries(self, entries: list[dict[str, Any]]) -> None:
-        """整体替换给定条目; 事务内按数据库 revision 与 writer 本地版本做 CAS。"""
+    def write_entries(self, entries: list[dict[str, Any]]) -> dict[str, int]:
+        """整体替换给定条目; 返回被 CAS 拒绝的 {path: 数据库当前 revision}。"""
         if not entries:
-            return
+            return {}
         file_sql = (
             "INSERT INTO files (" + ", ".join(_FILE_COLUMNS) + ") VALUES ("
             + ", ".join("?" * len(_FILE_COLUMNS)) + ") "
@@ -720,6 +721,7 @@ class LoaderCacheStore:
             "INSERT OR IGNORE INTO identities (file, identity, uid, is_user) "
             "VALUES (?, ?, ?, ?)"
         )
+        rejected: dict[str, int] = {}
         with self._lock:
             if self._conn is None:
                 raise CacheStoreError("缓存库未打开")
@@ -745,6 +747,7 @@ class LoaderCacheStore:
                             else:
                                 accept = base_revision == ex_rev
                             if not accept:
+                                rejected[path] = ex_rev
                                 continue  # stale snapshot from this or another writer
                         file_id = int(existing[0]) if existing is not None else None
                         revision = self._allocate_revision(conn)
@@ -797,6 +800,7 @@ class LoaderCacheStore:
                 raise
             except (sqlite3.Error, ValueError, TypeError, KeyError) as exc:
                 raise CacheStoreError(f"缓存条目写入失败: {exc}") from exc
+        return rejected
 
     @staticmethod
     def _file_db_fields(
