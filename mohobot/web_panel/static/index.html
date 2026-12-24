@@ -145,6 +145,16 @@ tbody tr:hover { background: rgba(255,255,255,.025); }
 }
 .form-row textarea { min-height: 90px; resize: vertical; line-height: 1.6; }
 .form-row .hint { color: var(--text-dim); font-size: 11px; margin-top: 4px; }
+.provider-fallback { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border); }
+.provider-fallback-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 12px 0; }
+.provider-fallback-tab { text-align: left; min-height: 54px; }
+.provider-fallback-tab[aria-selected="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.provider-fallback-tab small { display: block; margin-top: 3px; color: var(--text-dim); font-weight: 400; }
+.provider-fallback-target { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(150px, 1.2fr) auto; gap: 8px; align-items: center; margin: 8px 0; }
+.provider-fallback-target select { min-width: 0; width: 100%; padding: 8px 10px; background: var(--bg-input); border: 1px solid var(--border); border-radius: 7px; color: var(--text); }
+.provider-fallback-note { color: var(--text-dim); font-size: 12px; margin: 8px 0; }
+.provider-fallback-send-notice { color: var(--warning, #d97706); border-left: 3px solid currentColor; padding: 6px 10px; margin: 8px 0; font-size: 12px; }
+@media (max-width: 760px) { .provider-fallback-tabs { grid-template-columns: 1fr; } .provider-fallback-target { grid-template-columns: 1fr; } }
 .btn {
   padding: 9px 18px; background: linear-gradient(180deg, #6b9aff, #4d7ef2); color: #fff; border: none;
   border-radius: 8px; cursor: pointer; font-size: 13px;
@@ -578,9 +588,9 @@ tbody tr:hover { background: rgba(255,255,255,.025); }
       </div>
       <div class="grid cols-3" style="margin-top:12px">
         <div><label class="field-label">Fallback 降级</label>
-          <label class="switch"><input type="checkbox" id="cfg-fallback-enabled"><span class="slider"></span></label>
+          <label class="switch"><input type="checkbox" id="cfg-fallback-enabled" onchange="updateProviderFallbackVisibility()"><span class="slider"></span></label>
           <span class="small">遇到超时/429/5xx 时切换备用节点</span></div>
-        <div><label class="field-label">故障冷却（秒）</label>
+        <div id="provider-fallback-cooldown-row"><label class="field-label">故障冷却（秒）</label>
           <input id="cfg-fallback-cooldown" class="field-input" type="number" min="0" max="86400" step="1">
           <span class="small">0 = 不冷却，仅本次切换</span></div>
         <div><label class="field-label">默认 Chat 提供商</label>
@@ -590,6 +600,11 @@ tbody tr:hover { background: rgba(255,255,255,.025); }
         <div><label class="field-label">默认 Emotion 提供商</label>
           <select id="cfg-emotion_provider" class="field-input"></select></div>
       </div>
+      <section id="provider-fallback-settings" class="provider-fallback" aria-labelledby="provider-fallback-title">
+        <h3 id="provider-fallback-title">按用途设置备用顺序</h3>
+        <p class="provider-fallback-note">Chat 包含普通回复、上下文总结和插件文本补全。Vision 仅用于图片转述，不控制直接图片 Chat；图片不会因 Vision 备用而发送给文本模型。</p>
+        <div id="provider-fallback-editor"></div>
+      </section>
       <div class="form-row" style="justify-content:flex-end;margin-top:10px">
         <button class="btn" onclick="saveProviders()">保存提供商配置</button>
       </div>
@@ -1767,6 +1782,7 @@ function readBotConfigFields() {
     touch_replies: value('touch_replies').split('\n').map(s => s.trim()).filter(Boolean),
     chat_model_override: value('chat_model_override'), vision_model_override: value('vision_model_override'),
     chat_provider_override: value('chat_provider_override'), vision_provider_override: value('vision_provider_override'),
+    llm_primary_only: document.getElementById('cfg-llm_primary_only')?.checked ?? false,
     command_prefix: value('command_prefix'), enabled: document.getElementById('cfg-enabled')?.checked ?? false,
     tts_enabled: document.getElementById('cfg-tts_enabled')?.checked ?? false,
     tts_voice_id: value('tts_voice_id').trim(),
@@ -2146,6 +2162,7 @@ async function loadBotConfig() {
       `<div class="form-row"><label for="cfg-vision_provider_override">Vision 提供商</label>
         <select id="cfg-vision_provider_override">${_botProviderOptions(b.vision_provider_override)}</select></div>` +
       '<div class="hint">多提供商（SnowLuma / DeepSeek 等）在「模型配置」页维护；这里选该 bot 用哪一套，留空跟随全局。</div>' +
+      checkField('llm_primary_only', '仅使用首选提供商', b.llm_primary_only, '仅限此 Bot 上下文的 Chat / Vision；Emotion 不受影响。') +
       formField('command_prefix', '指令前缀', b.command_prefix) +
       `<div class="form-row"><label>启用</label>
         <label class="switch"><input type="checkbox" id="cfg-enabled" ${b.enabled ? 'checked' : ''}><span class="slider"></span></label></div>` +
@@ -2702,27 +2719,203 @@ async function loadModels() {
 }
 
 // ── 多提供商编辑(SnowLuma / DeepSeek 等多套 Key 并存) ──
+const providerFallbackRoles = ['chat', 'vision', 'emotion'];
+const providerFallbackRoleLabels = {chat: 'Chat', vision: 'Vision', emotion: 'Emotion'};
+const providerFallbackModeLabels = {inherit: '继承默认顺序', custom: '自定义备用顺序', primary_only: '仅首选'};
+let providerFallbackDraft = {activeRole: 'chat', scenarios: {}};
 let providerCache = {
   providers: [], chat_provider: '', vision_provider: '', emotion_provider: '',
   fallback: { enabled: true, cooldown_seconds: 90 },
 };
 
+function _providerFallbackPolicy(role) {
+  const policy = providerFallbackDraft.scenarios[role];
+  return policy && typeof policy === 'object'
+    ? {mode: policy.mode || 'inherit', targets: Array.isArray(policy.targets) ? policy.targets : []}
+    : {mode: 'inherit', targets: []};
+}
+function _providerEditedList() {
+  const box = document.getElementById('provider-list');
+  if (!box || typeof document.querySelectorAll !== 'function') return providerCache.providers || [];
+  return Array.from(document.querySelectorAll('#provider-list .provider-row')).map(row => ({
+    id: row.querySelector('.p-id').value.trim(),
+    name: row.querySelector('.p-name').value.trim(),
+    default_model: row.querySelector('.p-model').value.trim(),
+    models: (row.querySelector('.p-models')?.value || '').split(',').map(model => model.trim()).filter(Boolean),
+  })).filter(provider => provider.id);
+}
+function _providerForFallback(id) {
+  return _providerEditedList().find(provider => String(provider.id) === String(id)) || null;
+}
+function _providerModelsForFallback(id) {
+  const edited = _providerForFallback(id);
+  const saved = (providerCache.providers || []).find(provider => String(provider.id) === String(id));
+  const models = edited ? [...(edited.models || [])] : [...(saved?.models || [])];
+  const defaultModel = edited?.default_model || saved?.default_model;
+  if (defaultModel) models.unshift(defaultModel);
+  return [...new Set(models.filter(model => typeof model === 'string' && model.trim()).map(model => model.trim()))];
+}
+function _providerFallbackSelectOptions(items, selected, emptyLabel) {
+  const known = items.some(item => String(item.value) === String(selected));
+  const stale = selected && !known
+    ? `<option value="${esc(selected)}" selected>${esc(selected)}（当前未登记，保留原值）</option>` : '';
+  return stale + (emptyLabel ? `<option value=""${selected ? '' : ' selected'}>${esc(emptyLabel)}</option>` : '') +
+    items.map(item => `<option value="${esc(item.value)}"${String(item.value) === String(selected) ? ' selected' : ''}>${esc(item.label)}</option>`).join('');
+}
+function _providerFallbackSummary(role) {
+  const policy = _providerFallbackPolicy(role);
+  const description = providerFallbackModeLabels[policy.mode] || providerFallbackModeLabels.inherit;
+  return description + (policy.mode === 'custom' ? ` · ${policy.targets.length} 个备用` : '');
+}
+function updateProviderFallbackVisibility() {
+  const enabled = document.getElementById('cfg-fallback-enabled')?.checked !== false;
+  const settings = document.getElementById('provider-fallback-settings');
+  const cooldown = document.getElementById('provider-fallback-cooldown-row');
+  if (settings) settings.hidden = !enabled;
+  if (cooldown) cooldown.hidden = !enabled;
+}
+function renderProviderFallback() {
+  const box = document.getElementById('provider-fallback-editor');
+  if (!box) return;
+  if (!providerFallbackRoles.includes(providerFallbackDraft.activeRole)) providerFallbackDraft.activeRole = 'chat';
+  const role = providerFallbackDraft.activeRole;
+  const policy = _providerFallbackPolicy(role);
+  const providerOptions = _providerEditedList().map(provider => ({
+    value: provider.id, label: provider.name ? `${provider.name} (${provider.id})` : provider.id,
+  }));
+  const tabs = providerFallbackRoles.map(item => `<button type="button" class="btn secondary provider-fallback-tab" role="tab" aria-selected="${item === role}" onclick="providerFallbackSelectRole('${item}')">${providerFallbackRoleLabels[item]}<small>${esc(_providerFallbackSummary(item))}</small></button>`).join('');
+  let html = `<div class="provider-fallback-tabs" role="tablist" aria-label="备用策略用途">${tabs}</div>` +
+    `<div class="form-row"><label for="provider-fallback-mode">${providerFallbackRoleLabels[role]} 策略</label>` +
+    `<select id="provider-fallback-mode" class="field-input" onchange="providerFallbackSetMode(this.value)">` +
+    Object.entries(providerFallbackModeLabels).map(([value, label]) => `<option value="${value}"${policy.mode === value ? ' selected' : ''}>${label}</option>`).join('') +
+    '</select></div>';
+  if (role === 'chat') html += `<p class="provider-fallback-note">Chat 包含普通回复、上下文总结和插件文本补全。继承表示沿用当前 Chat 提供商池；留空备用模型表示使用该提供商当前默认模型。</p>`;
+  if (role === 'vision') html += '<p class="provider-fallback-note">Vision 仅用于把图片转成文字描述，不控制直接图片 Chat。继承表示只用首选提供商；图片不会因 Vision 备用而发送给文本模型；每个备用项都必须选模型。</p>';
+  if (role === 'emotion') html += '<p class="provider-fallback-note">Emotion 独立于 Chat 备用顺序；继承表示只用首选提供商；每个备用项都必须选模型。</p>';
+  if (role !== 'chat' && policy.mode === 'custom' && policy.targets.length) html += '<p class="provider-fallback-send-notice" role="note">此用途请求可能发送到选中的其他提供商；请确认该提供商适合接收这些数据。</p>';
+  if (policy.mode === 'custom') {
+    html += '<div class="provider-fallback-note">备用项按从上到下顺序尝试；首选仍由上方默认用途提供商及 Bot 覆盖决定。</div>';
+    if (!policy.targets.length) html += '<p class="provider-fallback-note">当前没有备用项；此自定义列表不会继承默认候选。</p>';
+    html += policy.targets.map((target, index) => {
+      const providerId = String(target?.provider || '');
+      const selectedProviderOptions = _providerFallbackSelectOptions(providerOptions, providerId, '选择提供商');
+      const models = _providerModelsForFallback(providerId).map(model => ({value: model, label: model}));
+      const modelOptions = _providerFallbackSelectOptions(models, String(target?.model || ''), role === 'chat' ? '提供商默认模型' : '选择明确模型');
+      return `<div class="provider-fallback-target" data-index="${index}">` +
+        `<label><span class="provider-fallback-note">备用 ${index + 1} · 提供商</span><select aria-label="${providerFallbackRoleLabels[role]} 备用 ${index + 1} 提供商" onchange="providerFallbackSetProvider(${index}, this.value)">${selectedProviderOptions}</select></label>` +
+        `<label><span class="provider-fallback-note">模型</span><select aria-label="${providerFallbackRoleLabels[role]} 备用 ${index + 1} 模型" onchange="providerFallbackSetModel(${index}, this.value)"${providerId ? '' : ' disabled'}>${modelOptions}</select></label>` +
+        `<div><button type="button" class="btn btn-sm secondary" aria-label="上移备用 ${index + 1}" onclick="providerFallbackMoveTarget(${index}, -1)"${index === 0 ? ' disabled' : ''}>↑</button> ` +
+        `<button type="button" class="btn btn-sm secondary" aria-label="下移备用 ${index + 1}" onclick="providerFallbackMoveTarget(${index}, 1)"${index === policy.targets.length - 1 ? ' disabled' : ''}>↓</button> ` +
+        `<button type="button" class="btn btn-sm danger" aria-label="移除备用 ${index + 1}" onclick="providerFallbackRemoveTarget(${index})">移除</button></div></div>`;
+    }).join('');
+    html += '<button type="button" class="btn btn-sm secondary" onclick="providerFallbackAddTarget()">＋ 添加备用</button>';
+  }
+  box.innerHTML = html;
+}
+function providerFallbackSelectRole(role) {
+  if (!providerFallbackRoles.includes(role)) return;
+  providerFallbackDraft.activeRole = role;
+  renderProviderFallback();
+}
+function providerFallbackSetMode(mode) {
+  if (!Object.hasOwn(providerFallbackModeLabels, mode)) return;
+  const role = providerFallbackDraft.activeRole;
+  const current = _providerFallbackPolicy(role);
+  providerFallbackDraft.scenarios[role] = {mode, targets: current.targets};
+  renderProviderFallback();
+}
+function providerFallbackAddTarget() {
+  const role = providerFallbackDraft.activeRole;
+  const current = _providerFallbackPolicy(role);
+  if (current.mode !== 'custom') return;
+  providerFallbackDraft.scenarios[role] = {mode: 'custom', targets: [...current.targets, {provider: '', model: ''}]};
+  renderProviderFallback();
+}
+function providerFallbackRemoveTarget(index) {
+  const role = providerFallbackDraft.activeRole;
+  const current = _providerFallbackPolicy(role);
+  if (current.mode !== 'custom' || !current.targets[index]) return;
+  const targets = current.targets.slice();
+  targets.splice(index, 1);
+  providerFallbackDraft.scenarios[role] = {mode: 'custom', targets};
+  renderProviderFallback();
+}
+function providerFallbackMoveTarget(index, direction) {
+  const role = providerFallbackDraft.activeRole;
+  const current = _providerFallbackPolicy(role);
+  const next = index + direction;
+  if (current.mode !== 'custom' || !current.targets[index] || !current.targets[next] || ![-1, 1].includes(direction)) return;
+  const targets = current.targets.slice();
+  [targets[index], targets[next]] = [targets[next], targets[index]];
+  providerFallbackDraft.scenarios[role] = {mode: 'custom', targets};
+  renderProviderFallback();
+}
+function providerFallbackSetProvider(index, provider) {
+  const role = providerFallbackDraft.activeRole;
+  const current = _providerFallbackPolicy(role);
+  if (current.mode !== 'custom' || !current.targets[index]) return;
+  const targets = current.targets.slice();
+  targets[index] = {...targets[index], provider};
+  providerFallbackDraft.scenarios[role] = {mode: 'custom', targets};
+  renderProviderFallback();
+}
+function providerFallbackSetModel(index, model) {
+  const role = providerFallbackDraft.activeRole;
+  const current = _providerFallbackPolicy(role);
+  if (current.mode !== 'custom' || !current.targets[index]) return;
+  const targets = current.targets.slice();
+  targets[index] = {...targets[index], model};
+  providerFallbackDraft.scenarios[role] = {mode: 'custom', targets};
+  renderProviderFallback();
+}
+function providerFallbackValidationError(scenarios, providers) {
+  const byId = new Map(providers.map(provider => [provider.id, provider]));
+  for (const role of providerFallbackRoles) {
+    const policy = scenarios[role];
+    if (!policy || !Array.isArray(policy.targets)) continue;
+    const seen = new Set();
+    for (let index = 0; index < policy.targets.length; index++) {
+      const target = policy.targets[index];
+      const label = `${providerFallbackRoleLabels[role]} 备用 ${index + 1}`;
+      const provider = byId.get(target?.provider);
+      if (!provider) return `${label}：请选择当前存在的提供商（被引用的提供商不能删除）`;
+      const explicitModel = String(target?.model || '').trim();
+      const resolvedModel = explicitModel || (role === 'chat' ? String(provider.default_model || '').trim() : '');
+      if (!resolvedModel) return `${label}：Vision / Emotion 必须选择明确模型；Chat 提供商必须有默认模型`;
+      if (explicitModel && !_providerModelsForFallback(provider.id).includes(explicitModel)) return `${label}：模型不在该提供商当前可用模型中`;
+      const key = `${provider.id}\u0000${resolvedModel}`;
+      if (seen.has(key)) return `${label}：同一提供商与模型不能重复`;
+      seen.add(key);
+    }
+  }
+  return '';
+}
+
+function providerFallbackProviderRowsChanged() {
+  if (document.getElementById('provider-fallback-editor')) renderProviderFallback();
+}
+function removeProviderRow(button) {
+  button.parentElement.remove();
+  providerFallbackProviderRowsChanged();
+}
 function _providerRow(p = {}) {
   const div = document.createElement('div');
   div.className = 'provider-row';
-  div.style.cssText = 'display:grid;grid-template-columns:120px 140px 1fr 1fr 130px 32px;gap:6px;margin-bottom:6px;align-items:center';
+  div.style.cssText = 'display:grid;grid-template-columns:100px 130px minmax(160px,1fr) minmax(130px,1fr) 130px minmax(180px,1fr) 32px;gap:6px;margin-bottom:6px;align-items:center';
   div.innerHTML = `
-    <input class="p-id field-input" placeholder="id(唯一)" value="${esc(p.id || '')}">
-    <input class="p-name field-input" placeholder="显示名" value="${esc(p.name || '')}">
+    <input class="p-id field-input" placeholder="id(唯一)" value="${esc(p.id || '')}" onchange="providerFallbackProviderRowsChanged()">
+    <input class="p-name field-input" placeholder="显示名" value="${esc(p.name || '')}" onchange="providerFallbackProviderRowsChanged()">
     <input class="p-base field-input" placeholder="base_url" value="${esc(p.base_url || '')}">
     <input class="p-key field-input" type="password" placeholder="api_key(留空=不改)" value="">
-    <input class="p-model field-input" placeholder="默认模型" value="${esc(p.default_model || '')}">
-    <button class="btn btn-sm" title="删除" onclick="this.parentElement.remove()">✕</button>`;
+    <input class="p-model field-input" placeholder="默认模型" value="${esc(p.default_model || '')}" onchange="providerFallbackProviderRowsChanged()">
+    <input class="p-models field-input" placeholder="可用模型(逗号分隔)" value="${esc((p.models || []).join(', '))}" onchange="providerFallbackProviderRowsChanged()">
+    <button class="btn btn-sm" title="删除" onclick="removeProviderRow(this)">✕</button>`;
   return div;
 }
 
 function addProviderRow(p) {
   document.getElementById('provider-list').appendChild(_providerRow(p || {}));
+  if (document.getElementById('provider-fallback-editor')) renderProviderFallback();
 }
 
 function _fillProviderSelect(id, value, allowEmptyLabel) {
@@ -2747,6 +2940,11 @@ async function loadProviders() {
     document.getElementById('cfg-fallback-enabled').checked = fallback.enabled !== false;
     document.getElementById('cfg-fallback-cooldown').value = Number.isInteger(fallback.cooldown_seconds)
       ? fallback.cooldown_seconds : 90;
+    updateProviderFallbackVisibility();
+    providerFallbackDraft.scenarios = fallback.scenarios && typeof fallback.scenarios === 'object'
+      ? JSON.parse(JSON.stringify(fallback.scenarios)) : {};
+    providerFallbackDraft.activeRole = 'chat';
+    renderProviderFallback();
   } catch (e) {
     // 失败时保留旧缓存, 避免 Bot 配置页下拉与已保存的 override 被静默清空
     showToast('加载提供商失败: ' + e.message, false);
@@ -2761,7 +2959,20 @@ async function saveProviders() {
     base_url: r.querySelector('.p-base').value.trim(),
     api_key: r.querySelector('.p-key').value,
     default_model: r.querySelector('.p-model').value.trim(),
+    models: (r.querySelector('.p-models')?.value || '').split(',').map(model => model.trim()).filter(Boolean),
   })).filter(p => p.id);
+  const fallbackScenarios = {};
+  for (const role of providerFallbackRoles) {
+    const policy = _providerFallbackPolicy(role);
+    fallbackScenarios[role] = {mode: policy.mode, targets: policy.targets.map(target => ({
+      provider: String(target?.provider || '').trim(), model: String(target?.model || '').trim(),
+    }))};
+  }
+  const fallbackError = providerFallbackValidationError(fallbackScenarios, providers);
+  if (fallbackError) {
+    showToast(fallbackError, false);
+    return;
+  }
   const data = {
     providers,
     chat_provider: document.getElementById('cfg-chat_provider').value,
@@ -2771,6 +2982,7 @@ async function saveProviders() {
       enabled: document.getElementById('cfg-fallback-enabled').checked,
       cooldown_seconds: Math.max(0, Math.min(86400, parseInt(
         document.getElementById('cfg-fallback-cooldown').value, 10) || 0)),
+      scenarios: fallbackScenarios,
     },
   };
   try {

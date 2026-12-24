@@ -807,6 +807,8 @@ class WebPanel:
             from mohobot.models.config import BotConfig
             from mohobot.persona_service import BotConfigNotFoundError
             bot_id = self._safe_id(bot_id, "bot_id")
+            if "llm_primary_only" in body.data and type(body.data["llm_primary_only"]) is not bool:
+                raise HTTPException(status_code=400, detail="llm_primary_only 必须是布尔值")
             sent_fields = body.model_fields_set
             keyword_editor_requested = bool(
                 sent_fields & {"keyword_reply_entries", "keyword_reply_baseline"}
@@ -1142,27 +1144,34 @@ class WebPanel:
                 "chat_provider": cfg.llm.chat_provider,
                 "vision_provider": cfg.llm.vision_provider,
                 "emotion_provider": cfg.llm.emotion_provider,
-                "fallback": {
-                    "enabled": cfg.llm.fallback.enabled,
-                    "cooldown_seconds": cfg.llm.fallback.cooldown_seconds,
-                },
+                "fallback": cfg.llm.fallback.to_dict(),
             }
 
         @app.put("/api/providers")
         async def update_providers(request: Request, body: ConfigUpdateRequest):
             await _require_auth(request)
-            from mohobot.models.config import GlobalConfig, _normalize_providers, _normalize_llm_fallback
+            from mohobot.models.config import (
+                GlobalConfig, _normalize_providers, _normalize_llm_fallback,
+                _normalize_llm_fallback_scenarios, validate_llm_fallback_references,
+            )
             cfg = GlobalConfig.load(self._config_path)
             data = body.data or {}
+            check_references = "providers" in data
             if "fallback" in data:
-                if not isinstance(data["fallback"], dict):
-                    raise HTTPException(status_code=400, detail="fallback 必须是对象")
-                current = cfg.llm.fallback
                 incoming = data["fallback"]
-                cfg.llm.fallback = _normalize_llm_fallback({
-                    "enabled": incoming.get("enabled", current.enabled),
-                    "cooldown_seconds": incoming.get("cooldown_seconds", current.cooldown_seconds),
-                })
+                if not isinstance(incoming, dict):
+                    raise HTTPException(status_code=400, detail="fallback 必须是对象")
+                current = cfg.llm.fallback.to_dict()
+                if "scenarios" in incoming:
+                    try:
+                        current["scenarios"] = _normalize_llm_fallback_scenarios(incoming["scenarios"], strict=True)
+                    except ValueError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                    check_references = True
+                for key in ("enabled", "cooldown_seconds"):
+                    if key in incoming:
+                        current[key] = incoming[key]
+                cfg.llm.fallback = _normalize_llm_fallback(current)
             if "providers" in data:
                 incoming = data.get("providers")
                 if not isinstance(incoming, list):
@@ -1180,10 +1189,15 @@ class WebPanel:
                         item["api_key"] = str(old.get("api_key") or "")
                     # 前端行编辑器不维护 models; 未提交时保留原值,
                     # 否则每次保存都会把 models 清空。
-                    if not item.get("models") and old.get("models"):
-                        item["models"] = list(old.get("models") or [])
+                    if "models" not in item and old.get("models"):
+                        item["models"] = list(old["models"])
                     merged.append(item)
                 cfg.llm.providers = _normalize_providers(merged)
+            if check_references:
+                try:
+                    validate_llm_fallback_references(cfg.llm.fallback.scenarios, cfg.llm.providers)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
             for role in ("chat", "vision", "emotion"):
                 field = f"{role}_provider"
                 if field in data:

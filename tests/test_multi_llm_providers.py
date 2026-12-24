@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import tempfile
 from pathlib import Path
@@ -38,6 +39,7 @@ def _llm_with_providers() -> LLMConfig:
             "id": "deepseek", "name": "DeepSeek",
             "base_url": "https://api.deepseek.com",
             "api_key": "sk-deep", "default_model": "deepseek-chat",
+            "models": ["deepseek-chat", "vision-x", "emotion-y"],
         },
     ])
     llm.chat_provider = "snowluma"
@@ -75,6 +77,10 @@ def test_fallback_config_normalization_preserves_false_and_zero():
 def test_provider_config_roundtrip():
     cfg = GlobalConfig()
     cfg.llm = _llm_with_providers()
+    cfg.llm.fallback.scenarios = {
+        "chat": {"mode": "custom", "targets": [{"provider": "deepseek", "model": ""}]},
+        "vision": {"mode": "primary_only", "targets": []},
+    }
     cfg.llm.vision_provider = "deepseek"
     cfg.llm.fallback.enabled = False
     cfg.llm.fallback.cooldown_seconds = 0
@@ -89,10 +95,18 @@ def test_provider_config_roundtrip():
         assert loaded.llm.providers[0]["api_key"] == "sk-snow"
         assert loaded.llm.fallback.enabled is False
         assert loaded.llm.fallback.cooldown_seconds == 0
+        assert loaded.llm.fallback.scenarios["chat"]["targets"][0]["provider"] == "deepseek"
         # to_dict 也要带上(WebUI 依赖)
         d = cfg.to_dict()["llm"]
         assert len(d["providers"]) == 2 and d["chat_provider"] == "snowluma"
-        assert d["fallback"] == {"enabled": False, "cooldown_seconds": 0}
+        assert d["fallback"] == {
+            "enabled": False,
+            "cooldown_seconds": 0,
+            "scenarios": {
+                "chat": {"mode": "custom", "targets": [{"provider": "deepseek", "model": ""}]},
+                "vision": {"mode": "primary_only", "targets": []},
+            },
+        }
 
 
 def test_bot_provider_override_roundtrip():
@@ -205,6 +219,27 @@ def test_chat_target_unknown_provider_falls_back():
     client, model, pid = svc._resolve_chat_target(None)
     assert pid == "" and client.name == "legacy-chat"
     assert model == "global-model"
+
+
+def test_custom_vision_targets_require_registered_explicit_models():
+    from mohobot.llm_service import LLMService, _ChatTarget
+
+    llm = _llm_with_providers()
+    llm.fallback.scenarios = {
+        "vision": {"mode": "custom", "targets": [
+            {"provider": "deepseek", "model": "vision-x"},
+            {"provider": "snowluma", "model": ""},
+            {"provider": "deepseek", "model": "not-registered"},
+        ]},
+    }
+    svc = _service(llm)
+    primary = _ChatTarget(svc._provider_clients["snowluma"], "vision-primary", "snowluma", ("sk-snow", "https://api.snowluma.example/v1"))
+    targets = svc._fallback_targets(
+        primary, "vision", llm, svc._provider_clients, True,
+    )
+    assert [(target.provider_id, target.model) for target in targets] == [
+        ("snowluma", "vision-primary"), ("deepseek", "vision-x"),
+    ]
 
 
 def test_vision_target_uses_provider_default_model():
@@ -351,6 +386,33 @@ async def test_transient_failure_falls_back_and_cools_primary():
     assert "k1" not in repr(svc._fallback_cooldowns)
 
 
+async def test_custom_fallback_budget_bounds_attempts():
+    from mohobot.llm_service import LLMService, _ChatTarget
+
+    svc = object.__new__(LLMService)
+    svc._fallback_cooldowns = {}
+    targets = [
+        _ChatTarget(SimpleNamespace(), f"m{index}", f"p{index}", (f"k{index}", f"u{index}"))
+        for index in range(3)
+    ]
+    calls = []
+
+    async def operation(target):
+        calls.append(target.provider_id)
+        await asyncio.sleep(1)
+        return "ok"
+
+    started = asyncio.get_running_loop().time()
+    result, target, error = await svc._request_with_fallback(
+        targets, operation, True, 0, budget_seconds=0.03,
+    )
+    elapsed = asyncio.get_running_loop().time() - started
+    assert result is None and error is not None
+    assert target.provider_id == "p2"
+    assert calls == ["p0", "p1", "p2"]
+    assert elapsed < 0.3
+
+
 async def test_hot_sync_stale_failure_does_not_cool_replaced_provider():
     from mohobot.llm_service import LLMService, _ChatTarget
 
@@ -429,6 +491,49 @@ class _StreamCompletions:
         if isinstance(stream, BaseException):
             raise stream
         return stream
+
+
+async def test_vision_custom_route_retries_with_explicit_model():
+    from mohobot.llm_service import LLMService
+
+    class VisionCompletions:
+        def __init__(self, fail):
+            self.fail = fail
+            self.calls = []
+
+        async def create(self, **kwargs):
+            self.calls.append(kwargs)
+            if self.fail:
+                raise _status_error(503)
+            message = SimpleNamespace(content="图片描述")
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
+
+    llm = _llm_with_providers()
+    llm.vision_provider = "snowluma"
+    llm.fallback.scenarios = {
+        "vision": {"mode": "custom", "targets": [{"provider": "deepseek", "model": "vision-x"}]},
+    }
+    svc = object.__new__(LLMService)
+    primary = VisionCompletions(fail=True)
+    backup = VisionCompletions(fail=False)
+    svc._cfg = SimpleNamespace(llm=llm)
+    svc._provider_clients = {
+        "snowluma": SimpleNamespace(chat=SimpleNamespace(completions=primary)),
+        "deepseek": SimpleNamespace(chat=SimpleNamespace(completions=backup)),
+    }
+    svc._client_identities = {}
+    svc._vision_client = None
+    svc._vision_available = True
+    svc._fallback_cooldowns = {}
+
+    async def record_usage(*args, **kwargs):
+        return None
+
+    svc._record_usage = record_usage
+    result = await svc.describe_image("https://image.example/image.png")
+    assert result == "图片描述"
+    assert [call["model"] for call in primary.calls] == ["gpt-4o"]
+    assert [call["model"] for call in backup.calls] == ["vision-x"]
 
 
 async def test_stream_iterator_failure_retries_before_visible_output():

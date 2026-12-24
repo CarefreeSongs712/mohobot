@@ -47,6 +47,43 @@ _IMAGE_DESCRIBE_TIMEOUT = 75.0
 # 描述超时后只读探测缓存的额外小预算, 不无限等待文件锁/I/O。
 _IMAGE_CACHE_PEEK_TIMEOUT = 0.1
 
+# Shared per-request budgets for explicit multi-target lists. Vision must fit
+# within the existing 30-second image-cache callback timeout.
+_CUSTOM_FALLBACK_BUDGET = {"chat": 60.0, "vision": 25.0, "emotion": 30.0}
+
+
+async def _within_attempt(operation: Callable[[], Awaitable[Any]], deadline: float | None):
+    if deadline is None:
+        return await operation()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("LLM fallback attempt timed out")
+    async with asyncio.timeout(remaining):
+        return await operation()
+
+
+def _attempt_timeout(deadline: float | None, remaining_targets: int) -> float | None:
+    if deadline is None:
+        return None
+    return max(0.0, deadline - time.monotonic()) / max(1, remaining_targets)
+
+
+async def _iter_with_deadline(stream: Any, deadline: float | None):
+    iterator = stream.__aiter__()
+    while True:
+        try:
+            if deadline is None:
+                chunk = await iterator.__anext__()
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("LLM fallback attempt timed out")
+                async with asyncio.timeout(remaining):
+                    chunk = await iterator.__anext__()
+        except StopAsyncIteration:
+            return
+        yield chunk
+
 # 用量明细内存窗口(#137): 只常驻最近 7 天(且不超过 5 万条)的记录。更早的记录
 # 仍完整落在 llm_usage.jsonl, 长范围聚合时流式回读文件, 避免全历史常驻内存。
 _USAGE_RECORD_WINDOW_SECONDS = 7 * 86400
@@ -227,8 +264,8 @@ class LLMService:
                                    if t["function"]["name"] != "anysearch_search"]
 
     @staticmethod
-    def _provider_specs(llm: LLMConfig) -> dict[str, dict[str, str]]:
-        """归一化 providers 列表 → {id: {base_url, api_key, default_model}}。
+    def _provider_specs(llm: LLMConfig) -> dict[str, dict[str, Any]]:
+        """归一化 providers 列表 → {id: endpoint, model, and catalog fields}。
 
         规则(与 WebUI 行为一致):
         - api_key 未填时回退 chat key;
@@ -267,10 +304,18 @@ class LLMService:
                     continue
             if not base_url or not api_key:
                 continue
+            models = item.get("models")
+            if isinstance(models, str):
+                models = [model.strip() for model in models.replace("，", ",").split(",") if model.strip()]
+            elif isinstance(models, (list, tuple)):
+                models = [str(model).strip() for model in models if str(model).strip()]
+            else:
+                models = []
             specs[pid] = {
                 "base_url": base_url,
                 "api_key": api_key,
                 "default_model": str(item.get("default_model") or "").strip(),
+                "models": models,
             }
         return specs
 
@@ -450,11 +495,24 @@ class LLMService:
         governed by the role and bot provider fields, so a model name can never
         accidentally be interpreted as a provider id.
         """
-        client, provider_id = self._resolve_role(
-            role, bot_config, llm=llm, provider_clients=provider_clients,
+        providers = provider_clients if provider_clients is not None else (
+            getattr(self, "_provider_clients", {}) or {}
         )
+        bot_override = str(getattr(bot_config, f"{role}_provider_override", "") or "").strip() if bot_config else ""
         explicit_model = model_override or (
             getattr(bot_config, f"{role}_model_override", "") if bot_config else ""
+        )
+        if (
+            role in {"chat", "vision"}
+            and bot_config is not None
+            and getattr(bot_config, "llm_primary_only", False) is True
+            and bot_override
+            and bot_override not in providers
+        ):
+            logger.warning("Bot primary-only %s provider is unavailable; refusing global fallback", role)
+            return _ChatTarget(None, explicit_model or getattr(llm, f"{role}_model", ""), bot_override, None)
+        client, provider_id = self._resolve_role(
+            role, bot_config, llm=llm, provider_clients=provider_clients,
         )
         model = explicit_model or getattr(llm, f"{role}_model", "")
         if role == "chat":
@@ -514,19 +572,8 @@ class LLMService:
         return bool(self._available and self._resolve_chat_target(bot_config)[0] is not None)
 
     def _resolve_vision_target(self, bot_config=None) -> tuple[Any, str, str]:
-        client, provider_id = self._resolve_role("vision", bot_config)
-        llm = getattr(getattr(self, "_cfg", None), "llm", None)
-        model = (
-            (getattr(bot_config, "vision_model_override", "") if bot_config else "")
-            or getattr(llm, "vision_model", "")
-        )
-        if provider_id and llm is not None:
-            spec = self._provider_specs(llm).get(provider_id) or {}
-            if spec.get("default_model") and not (
-                bot_config and getattr(bot_config, "vision_model_override", "")
-            ):
-                model = spec["default_model"]
-        return client, model, provider_id
+        target = self._resolve_role_target("vision", getattr(getattr(self, "_cfg", None), "llm", None), bot_config)
+        return target.client, target.model, target.provider_id
 
     def _fallback_policy(self, llm: LLMConfig | None = None) -> tuple[bool, int]:
         fallback = getattr(llm or getattr(self._cfg, "llm", None), "fallback", None)
@@ -539,22 +586,77 @@ class LLMService:
             getattr(self, "_fallback_cooldowns", {}).clear()
         return enabled, cooldown
 
+    @staticmethod
+    def _fallback_budget(llm: LLMConfig, role: str, targets: list[_ChatTarget]) -> float | None:
+        fallback_enabled = getattr(getattr(llm, "fallback", None), "enabled", True) is True
+        policy = LLMService._fallback_scenario(llm, role)
+        if not fallback_enabled or policy.get("mode") != "custom" or len(targets) <= 1:
+            return None
+        budget = _CUSTOM_FALLBACK_BUDGET.get(role)
+        return float(budget) if budget and budget > 0 else None
+
+    @staticmethod
+    def _fallback_scenario(llm: LLMConfig, role: str) -> dict[str, Any]:
+        scenarios = getattr(getattr(llm, "fallback", None), "scenarios", {}) or {}
+        policy = scenarios.get(role)
+        if isinstance(policy, dict) and policy.get("mode") in {"inherit", "custom", "primary_only"}:
+            if policy.get("mode") == "custom" and not isinstance(policy.get("targets"), list):
+                logger.warning("LLM custom fallback disabled role={} reason=invalid_targets", role)
+                return {"mode": "primary_only", "targets": []}
+            return policy
+        return {"mode": "inherit" if role == "chat" else "primary_only", "targets": []}
+
     def _fallback_targets(
         self, primary: _ChatTarget, role: str, llm: LLMConfig,
-        provider_clients: dict[str, Any], enabled: bool,
+        provider_clients: dict[str, Any], enabled: bool, bot_config=None,
     ) -> list[_ChatTarget]:
-        """Snapshot candidates from the selected role's allowed provider pool.
-
-        The existing config has no capability declaration per provider.  A
-        generic ``providers`` entry is therefore a chat candidate only.  An
-        emotion call may retry the explicitly selected emotion provider, but
-        must not borrow an arbitrary chat provider; vision is never included in
-        this cross-provider helper because image capability is not declared.
-        """
+        """Resolve an explicit allowlist or preserve the original role defaults."""
         targets = [primary]
-        if not enabled:
+        if not enabled or (
+            role in {"chat", "vision"}
+            and getattr(bot_config, "llm_primary_only", False) is True
+        ):
+            return targets
+        policy = self._fallback_scenario(llm, role)
+        mode = policy.get("mode", "inherit")
+        if mode == "primary_only" or (mode == "inherit" and role != "chat"):
             return targets
         specs = self._provider_specs(llm)
+        if mode == "custom":
+            seen_targets = {(primary.provider_id, primary.identity, primary.model)}
+            for entry in policy["targets"]:
+                if not isinstance(entry, dict):
+                    logger.warning("LLM custom fallback skipped role={} reason=invalid_target", role)
+                    continue
+                provider_id = str(entry.get("provider") or "").strip()
+                explicit_model = str(entry.get("model") or "").strip()
+                if not provider_id:
+                    logger.warning("LLM custom fallback skipped role={} reason=missing_provider", role)
+                    continue
+                client, spec = provider_clients.get(provider_id), specs.get(provider_id)
+                if client is None or not spec:
+                    logger.warning("LLM custom fallback skipped provider={} reason=unavailable", provider_id)
+                    continue
+                model = explicit_model or spec["default_model"]
+                known_models = {spec["default_model"], *spec.get("models", [])}
+                if (
+                    not model
+                    or (role != "chat" and not explicit_model)
+                    or (explicit_model and explicit_model not in known_models)
+                ):
+                    logger.warning(
+                        "LLM custom fallback skipped provider={} reason=invalid_model role={}",
+                        provider_id, role,
+                    )
+                    continue
+                identity = (spec["api_key"], spec["base_url"])
+                target_key = (provider_id, identity, model)
+                if target_key not in seen_targets:
+                    seen_targets.add(target_key)
+                    targets.append(_ChatTarget(client, model, provider_id, identity))
+            return targets
+        if mode != "inherit":
+            return targets
         allowed_ids: list[str]
         if role == "chat":
             allowed_ids = [
@@ -562,11 +664,6 @@ class LLMService:
                 for item in (getattr(llm, "providers", None) or [])
                 if isinstance(item, dict)
             ]
-        elif role == "emotion":
-            # The selected emotion provider is already the primary.  No generic
-            # provider is assumed to support the emotion model when capability
-            # metadata is absent.
-            allowed_ids = [str(primary.provider_id or "").strip()]
         else:
             allowed_ids = []
         seen = {primary.identity} if primary.identity else set()
@@ -588,7 +685,7 @@ class LLMService:
 
     @staticmethod
     def _fallback_error(error: Exception) -> tuple[str, int | None, bool]:
-        if isinstance(error, APITimeoutError):
+        if isinstance(error, (APITimeoutError, asyncio.TimeoutError, TimeoutError)):
             return "timeout", None, True
         if isinstance(error, APIConnectionError):
             return "connection_error", None, True
@@ -656,6 +753,10 @@ class LLMService:
             return targets[:1]
         cooldowns = getattr(self, "_fallback_cooldowns", {})
         now = time.monotonic()
+        if cooldowns:
+            expired = [key for key, until in cooldowns.items() if until <= now]
+            for key in expired:
+                cooldowns.pop(key, None)
         return sorted(
             targets,
             key=lambda target: cooldowns.get(self._fallback_cooldown_key(target), 0) > now,
@@ -678,17 +779,23 @@ class LLMService:
 
     async def _request_with_fallback(
         self, targets: list[_ChatTarget], operation: Callable[[_ChatTarget], Awaitable[Any]],
-        enabled: bool, cooldown_seconds: int,
+        enabled: bool, cooldown_seconds: int, budget_seconds: float | None = None,
     ) -> tuple[Any | None, _ChatTarget, Exception | None]:
         ordered = self._ordered_fallback_targets(targets, enabled)
+        deadline = time.monotonic() + budget_seconds if budget_seconds is not None else None
         last_error: Exception | None = None
         last_target = ordered[0]
         transient_failure_seen = False
-        for target in ordered:
+        manage_sdk_retries = enabled and len(ordered) > 1
+        for index, target in enumerate(ordered):
             last_target = target
-            request_target = self._fallback_request_target(target, enabled)
+            request_target = self._fallback_request_target(target, manage_sdk_retries)
+            attempt_timeout = _attempt_timeout(deadline, len(ordered) - index)
             try:
-                result = await operation(request_target)
+                result = await _within_attempt(
+                    lambda: operation(request_target),
+                    time.monotonic() + attempt_timeout if attempt_timeout is not None else None,
+                )
                 if target != targets[0]:
                     logger.info(
                         "LLM fallback succeeded provider={} model={}",
@@ -700,10 +807,12 @@ class LLMService:
                     target, error, enabled, cooldown_seconds,
                 )
                 last_error = error
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
                 if not retryable and not transient_failure_seen:
                     # A primary 400/401/403/404 is not a failover signal. Once an
-                    # earlier provider had a transient failure, later configuration
-                    # errors are logged but do not prevent trying remaining candidates.
+                    # earlier target had a transient failure, skip a later
+                    # misconfigured target and keep trying the approved list.
                     break
                 transient_failure_seen = transient_failure_seen or retryable
         return None, last_target, last_error
@@ -766,7 +875,7 @@ class LLMService:
             return LLMDiagnostic("LLM 服务未配置（缺少 API Key），请在 config/global.yaml 中设置。"), None
         targets = self._fallback_targets(
             primary, "chat", llm_snapshot, provider_clients_snapshot,
-            fallback_enabled,
+            fallback_enabled, bot_config,
         )
         temperature = llm_snapshot.chat_temperature
         max_tokens = llm_snapshot.chat_max_tokens
@@ -799,6 +908,7 @@ class LLMService:
 
         response, active_target, request_error = await self._request_with_fallback(
             request_targets, _create_chat, fallback_enabled, cooldown_seconds,
+            self._fallback_budget(llm_snapshot, "chat", request_targets),
         )
         if request_error is not None:
             # Direct image downgrade stays on the original client/model; never send image
@@ -955,7 +1065,7 @@ class LLMService:
             return
         targets = self._fallback_targets(
             primary, "chat", llm_snapshot,
-            provider_clients_snapshot, fallback_enabled,
+            provider_clients_snapshot, fallback_enabled, bot_config,
         )
         temperature = llm_snapshot.chat_temperature
         max_tokens = min(llm_snapshot.chat_max_tokens, 131072)
@@ -966,6 +1076,12 @@ class LLMService:
         direct_image = _uses_direct_image(messages)
         request_targets = [primary] if direct_image else targets
         stream_targets = self._ordered_fallback_targets(request_targets, fallback_enabled)
+        stream_deadline = (
+            time.monotonic() + budget
+            if (budget := self._fallback_budget(llm_snapshot, "chat", request_targets)) is not None
+            else None
+        )
+        manage_sdk_retries = fallback_enabled and len(request_targets) > 1
         target_index = 0
         last_target = stream_targets[0]
         last_error: Exception | None = None
@@ -1023,16 +1139,25 @@ class LLMService:
             target = stream_targets[target_index]
             last_target = target
             stream = None
+            attempt_budget = _attempt_timeout(
+                stream_deadline, len(stream_targets) - target_index,
+            )
+            attempt_deadline = (
+                time.monotonic() + attempt_budget if attempt_budget is not None else None
+            )
             try:
-                request_target = self._fallback_request_target(target, fallback_enabled)
-                stream = await request_target.client.chat.completions.create(
-                    **_stream_params(request_target, messages)
+                request_target = self._fallback_request_target(target, manage_sdk_retries)
+                stream = await _within_attempt(
+                    lambda: request_target.client.chat.completions.create(
+                        **_stream_params(request_target, messages)
+                    ),
+                    attempt_deadline,
                 )
                 full_content = ""
                 tool_calls_buffer = {}
                 stream_usage = None
                 got_any_data = False
-                async for chunk in stream:
+                async for chunk in _iter_with_deadline(stream, attempt_deadline):
                     usage = getattr(chunk, "usage", None)
                     if usage is not None:
                         stream_usage = usage
@@ -1079,6 +1204,7 @@ class LLMService:
                     )
                     direct_image = False
                     stream_targets = [primary]
+                    stream_deadline = None
                     target_index = 0
                     logger.warning(
                         "direct 识图流式请求失败, 回退 describe 重试 provider={} kind={} status={}",
@@ -1088,6 +1214,7 @@ class LLMService:
                 if (
                     not got_any_data and fallback_enabled and retryable
                     and target_index + 1 < len(stream_targets)
+                    and (stream_deadline is None or time.monotonic() < stream_deadline)
                 ):
                     target_index += 1
                     # Never leak a partial tool-call buffer to the next provider.
@@ -1662,6 +1789,7 @@ class LLMService:
                 model=candidate.model, **params,
             ),
             fallback_enabled, cooldown_seconds,
+            self._fallback_budget(llm_snapshot, "chat", targets),
         )
         if error is not None or resp is None:
             kind, status, _ = self._fallback_error(error or RuntimeError("summary failed"))
@@ -1720,6 +1848,7 @@ class LLMService:
                 max_tokens=max_tokens,
             ),
             fallback_enabled, cooldown_seconds,
+            self._fallback_budget(llm_snapshot, "chat", targets),
         )
         if error is not None or resp is None:
             kind, status, _ = self._fallback_error(error or RuntimeError("completion failed"))
@@ -1777,7 +1906,8 @@ class LLMService:
             lambda candidate: candidate.client.chat.completions.create(
                 model=candidate.model, **params,
             ),
-            False, 0,
+            fallback_enabled and len(targets) > 1, cooldown_seconds,
+            self._fallback_budget(llm_snapshot, "emotion", targets),
         )
         if error is not None or resp is None:
             kind, status, _ = self._fallback_error(error or RuntimeError("emotion failed"))
@@ -2317,47 +2447,68 @@ class LLMService:
         提示词取全局配置 llm.vision_prompt(默认含中V人物特征参照);
         视觉不可用或调用失败时返回空串(调用方降级为占位符)。
         """
-        vision_client, vision_model, vision_provider_id = self._resolve_vision_target(bot_config)
-        if not self._vision_available or vision_client is None:
+        llm_snapshot = deepcopy(self._cfg.llm)
+        provider_clients_snapshot = dict(getattr(self, "_provider_clients", {}) or {})
+        role_identities_snapshot = dict(getattr(self, "_client_identities", {}) or {})
+        fallback_enabled, cooldown_seconds = self._fallback_policy(llm_snapshot)
+        primary = self._resolve_role_target(
+            "vision", llm_snapshot, bot_config,
+            provider_clients=provider_clients_snapshot,
+            role_identities=role_identities_snapshot,
+        )
+        if not self._vision_available or primary.client is None:
             # loguru 用 {} 插值, 不支持 logging 的 %s/%r(会原样输出并丢字段)
-            _llm_cfg = getattr(getattr(self, "_cfg", None), "llm", None)
             logger.warning(
                 "识图不可用: 未配置可用的视觉提供商"
-                f"(clients={bool(getattr(self, '_provider_clients', None))}, "
-                f"vision_provider={getattr(_llm_cfg, 'vision_provider', '')!r}, "
-                f"bot_override={getattr(bot_config, 'vision_provider_override', '') if bot_config else ''!r})"
+                "(clients={}, vision_provider={}, bot_override={})",
+                bool(provider_clients_snapshot), llm_snapshot.vision_provider,
+                getattr(bot_config, "vision_provider_override", "") if bot_config else "",
             )
             return ""
+        targets = self._fallback_targets(
+            primary, "vision", llm_snapshot, provider_clients_snapshot,
+            fallback_enabled, bot_config,
+        )
         # 参数可在 WebUI 配置(llm.vision_max_tokens / vision_temperature);
         # 推理型视觉模型思考会烧 token, 预算太小会导致正文为空。
         if max_tokens is None:
-            max_tokens = int(getattr(self._cfg.llm, "vision_max_tokens", 2048))
-        vision_temperature = float(getattr(self._cfg.llm, "vision_temperature", 0.3))
-        try:
-            prompt = (self._cfg.llm.vision_prompt or "").strip() or "请用一句简短、客观的话描述这张图片的内容。"
-            response = await vision_client.chat.completions.create(
-                model=vision_model,
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": url}},
-                    ],
-                }],
-                max_tokens=max_tokens,
-                temperature=vision_temperature,
+            max_tokens = int(getattr(llm_snapshot, "vision_max_tokens", 2048))
+        vision_temperature = float(getattr(llm_snapshot, "vision_temperature", 0.3))
+        prompt = (llm_snapshot.vision_prompt or "").strip() or "请用一句简短、客观的话描述这张图片的内容。"
+        params = {
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": url}},
+                ],
+            }],
+            "max_tokens": max_tokens,
+            "temperature": vision_temperature,
+        }
+        response, active_target, error = await self._request_with_fallback(
+            targets,
+            lambda target: target.client.chat.completions.create(
+                model=target.model, **params,
+            ),
+            fallback_enabled, cooldown_seconds,
+            self._fallback_budget(llm_snapshot, "vision", targets),
+        )
+        if error is not None or response is None:
+            kind, status, _ = self._fallback_error(error or RuntimeError("vision failed"))
+            logger.warning(
+                "Vision describe failed provider={} kind={} status={}",
+                active_target.provider_id or "default", kind, status,
             )
-            await self._record_usage(
-                vision_model, getattr(response, "usage", None),
-                "", None, module="vision", kind="vision",
-            )
-            text = (response.choices[0].message.content or "").strip()
-            if not text:
-                logger.debug("Vision describe returned empty")
-            return text
-        except Exception as e:
-            logger.warning(f"Vision describe failed: {e}")
             return ""
+        await self._record_usage(
+            active_target.model, getattr(response, "usage", None),
+            "", None, module="vision", kind="vision",
+        )
+        text = (response.choices[0].message.content or "").strip()
+        if not text:
+            logger.debug("Vision describe returned empty")
+        return text
 
     async def describe_image_file(self, local_path: str, max_tokens: int | None = None, bot_config=None) -> str:
         """用视觉模型描述本地图片文件。

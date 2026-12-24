@@ -64,11 +64,25 @@ llm:
   # 单个 bot 还可在 bot 配置里用 chat_provider_override 单独指定。
   # 未配置 providers 时, 回退下面的 chat_base_url / chat_api_key 等旧字段。
   providers: []
-  # 对 429 / 超时 / 连接错误 / 上游 5xx 按 providers 顺序切换备用节点。
-  # 冷却时间内优先绕过已故障节点；设为 0 可关闭冷却但仍保留单次请求降级。
+  # 对 429 / 超时 / 连接错误 / 上游 5xx 按用途策略切换备用节点。
+  # Chat 未设置场景时继承 Chat providers 池；Vision / Emotion 默认仅用首选。
+  # 自定义名单只尝试明确登记的 provider/model；不要把图片/敏感文本发给未授权端点。
+  # 冷却时间内优先绕过已故障节点；设为 0 仍保留本次请求降级。
   fallback:
     enabled: true
     cooldown_seconds: 90
+    # scenarios:
+    #   chat:
+    #     mode: custom  # inherit / custom / primary_only
+    #     targets:
+    #       - provider: snowluma
+    #         model: ""  # Chat 留空时跟随提供商 default_model
+    #   vision:
+    #     mode: primary_only
+    #     targets: []
+    #   emotion:
+    #     mode: primary_only
+    #     targets: []
   # 示例:
   # providers:
   #   - id: snowluma
