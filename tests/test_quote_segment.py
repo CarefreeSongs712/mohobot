@@ -81,11 +81,109 @@ def test_quote_glued_with_prefix():
     print("[4] 引号前无边界黏合 OK")
 
 
+def _one_shot_segments(h: MessageHandler, text: str) -> list[str]:
+    flushed = h._flush_ready_segments(text)
+    return flushed["segments"] + ([flushed["rest"]] if flushed["rest"].strip() else [])
+
+
+def _streamed_segments(h: MessageHandler, text: str, chunk_size: int) -> list[str]:
+    """Mirror the streaming caller's incremental flush/final-buffer behavior."""
+    emitted: list[str] = []
+    buffer = ""
+    for start in range(0, len(text), chunk_size):
+        buffer += text[start:start + chunk_size]
+        flushed = h._flush_ready_segments(buffer)
+        emitted.extend(flushed["segments"])
+        buffer = flushed["rest"]
+    if buffer.strip():
+        emitted.append(buffer)
+    return emitted
+
+
+def _non_whitespace(text: str) -> str:
+    return "".join(ch for ch in text if not ch.isspace())
+
+
+def test_long_quote_prefixes_obey_segment_max():
+    h = _handler(max_len=60)
+    quote = "“" + "引文内容" * 20 + "”"
+    cases = [
+        "前缀内容，" * 20 + quote + "尾声。",  # boundaries within the max window
+        "前缀内容" * 20 + quote + "尾声。",    # no boundary: force-cut prefix only
+    ]
+    for text in cases:
+        parts = _one_shot_segments(h, text)
+        joined = "".join(parts)
+        assert _non_whitespace(joined) == _non_whitespace(text), (parts, text)
+        quote_parts = [part for part in parts if quote in part]
+        assert len(quote_parts) == 1 and quote_parts[0].count("“") == quote_parts[0].count("”"), parts
+        assert all(len(part) <= h._seg_max_len for part in parts if quote not in part), parts
+        quote_prefix = quote_parts[0].split(quote, 1)[0]
+        assert len(quote_prefix) <= h._seg_max_len, parts
+    print("[5] 长引文前缀在上限内分段且引文完整 OK")
+
+
+def test_short_body_and_long_quote_prefix_without_boundary():
+    h = _handler(max_len=60)
+    short_text = "简短正文。"
+    assert _one_shot_segments(h, short_text) == [short_text]
+
+    quote = "“" + "完整引文内容" * 3 + "”"
+    text = "短前缀" + quote
+    parts = _one_shot_segments(h, text)
+    assert any(part.startswith("短前缀") and quote in part for part in parts), parts
+    assert _non_whitespace("".join(parts)) == _non_whitespace(text), parts
+    print("[6] 短正文及短无边界前缀保持原行为 OK")
+
+
+def test_multiple_blank_lines_do_not_make_segments():
+    h = _handler(max_len=60)
+    text = "第一段正文足够长。" + "\n" * 8 + "第二段正文足够长。"
+    parts = _one_shot_segments(h, text)
+    assert parts == ["第一段正文足够长。\n\n", "第二段正文足够长。"], parts
+    assert all(part.strip() for part in parts), parts
+    assert "\n\n\n" not in "".join(parts), parts  # extra blank lines are normalized
+    assert _non_whitespace("".join(parts)) == _non_whitespace(text), parts
+    print("[7] 连续四个以上换行不产生空白段且正文完整 OK")
+
+
+def test_trailing_whitespace_is_not_a_segment():
+    h = _handler(max_len=60)
+    text = "正文内容。" + "\n" * 6
+    flushed = h._flush_ready_segments(text)
+    assert all(part.strip() for part in flushed["segments"]), flushed
+    assert not flushed["rest"].strip(), flushed
+    assert _non_whitespace("".join(flushed["segments"]) + flushed["rest"]) == _non_whitespace(text)
+    print("[8] 流末纯空白不形成段 OK")
+
+
+def test_stream_and_one_shot_non_whitespace_match():
+    h = _handler(max_len=60)
+    quote = "“" + "长引文，内容" * 8 + "”"
+    cases = [
+        "前缀无边界" * 12 + quote + "尾声。",
+        "前缀内容，" * 18 + quote + "\n\n\n\n短正文。",
+        "短正文。",
+        "普通正文" * 18 + "\n\n\n\n后续内容。",
+    ]
+    for text in cases:
+        expected = _non_whitespace("".join(_one_shot_segments(h, text)))
+        for chunk_size in (1, 7, 19):
+            actual = _non_whitespace("".join(_streamed_segments(h, text, chunk_size)))
+            assert actual == expected, (text, chunk_size, expected, actual)
+    print("[8] 一次性/流式非空白字符序列一致 OK")
+
+
 async def main() -> None:
     test_full_reply_quote_isolation()
     test_streaming_unclosed_quote_hold()
     test_short_quote_not_triggered()
     test_quote_glued_with_prefix()
+    test_long_quote_prefixes_obey_segment_max()
+    test_short_body_and_long_quote_prefix_without_boundary()
+    test_multiple_blank_lines_do_not_make_segments()
+    test_trailing_whitespace_is_not_a_segment()
+    test_stream_and_one_shot_non_whitespace_match()
     print("\nALL QUOTE SEGMENT TESTS PASSED")
 
 

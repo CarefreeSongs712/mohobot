@@ -134,8 +134,6 @@ def _ref_flush(buffer):
 
 def test_segmentation_matches_reference_on_random_inputs() -> None:
     """随机+边界输入下, 新实现与旧实现逐段一致。"""
-    from mohobot.message_handler import MessageHandler
-
     h = _make_handler(tempfile.mkdtemp(prefix="fa_fix_"))
     rng = random.Random(20261031)
     alphabet = ["好", "，", "a", " ", "“", "”", "\n\n", "词" * 20, "！"]
@@ -147,22 +145,54 @@ def test_segmentation_matches_reference_on_random_inputs() -> None:
     for i, text in enumerate(texts):
         got = h._flush_ready_segments(text)
         want = _ref_flush(text)
-        assert got["segments"] == want["segments"], (
-            f"case {i} 段列表不一致: {text[:60]!r}\ngot={got['segments'][:5]}\nwant={want['segments'][:5]}")
-        assert got["rest"] == want["rest"], f"case {i} rest 不一致"
-        # 不变量: 拼接还原原文 —— 例外: 旧算法有意丢弃长引号前的纯空白前缀
-        # (before.strip() 为空时不发), 因此仅当两端都还原时才断言。
+        # Exact differential remains useful where the old algorithm obeys the
+        # new contract; changed whitespace-only or over-cap output uses invariants.
+        old_blank = any(not segment.strip() for segment in want["segments"])
+        old_overlong_segment = False
+        for segment in want["segments"]:
+            open_at = segment.find(_QUOTE_OPEN)
+            close_at = segment.find(_QUOTE_CLOSE, open_at + 1) if open_at >= 0 else -1
+            protected_quote = close_at - open_at - 1 >= _QUOTE_MIN_LEN
+            if protected_quote:
+                old_overlong_segment |= open_at > _SEG_MAX
+            else:
+                old_overlong_segment |= len(segment) > _SEG_MAX
+        old_unclosed_quote = (
+            (quote := h._find_long_quote(text)) is not None
+            and quote[0] == "unclosed"
+        )
+        old_long_prefix_over_cap = any(
+            (open_at := segment.find(_QUOTE_OPEN)) > _SEG_MAX
+            and segment.find(_QUOTE_CLOSE, open_at + 1) - open_at - 1 >= _QUOTE_MIN_LEN
+            for segment in want["segments"]
+        )
+        if not old_blank and not old_overlong_segment and not old_unclosed_quote and not old_long_prefix_over_cap:
+            assert got["segments"] == want["segments"], (
+                f"case {i} 段列表不一致: {text[:60]!r}\\ngot={got['segments'][:5]}\\nwant={want['segments'][:5]}")
+            assert got["rest"] == want["rest"], f"case {i} rest 不一致"
+        if old_blank:
+            assert not any(not segment.strip() for segment in got["segments"]), (
+                f"case {i} 新实现仍返回纯空白段: {got['segments'][:5]}")
+        if old_unclosed_quote:
+            assert _QUOTE_OPEN in got["rest"], (
+                f"case {i} 未闭合引文不应在闭合前发出: {got['segments'][:5]}")
         joined = "".join(got["segments"]) + got["rest"]
-        want_joined = "".join(want["segments"]) + want["rest"]
-        assert joined == text or joined == want_joined == text.lstrip() or \
-            joined == want_joined, f"case {i} 拼接异常: {joined[:60]!r}"
+        assert (
+            "".join(ch for ch in joined if not ch.isspace())
+            == "".join(ch for ch in text if not ch.isspace())
+        ), f"case {i} 非空白正文丢失/重复: {joined[:60]!r}"
+        assert all(segment.strip() for segment in got["segments"]), f"case {i} 出现纯空白段"
+        for segment in got["segments"]:
+            spans, _ = h._scan_long_quotes(segment)
+            if spans:
+                assert spans[0][0] <= _SEG_MAX, f"case {i} 引文前缀超过上限: {segment[:80]!r}"
+            elif "\n\n" not in segment:
+                assert len(segment) <= _SEG_MAX, f"case {i} 非引文段超过上限: {segment[:80]!r}"
     print(f"[X1a] 差分一致: {len(texts)} 组随机+边界输入 OK")
 
 
 def test_segmentation_large_input_fast() -> None:
     """400KB 引号密集文本应在秒级完成(修复前 65s)。"""
-    from mohobot.message_handler import MessageHandler
-
     h = _make_handler(tempfile.mkdtemp(prefix="fa_fix_"))
     text = ("“歌词片段”好啊，" * (400 * 1000 // 9))
     t0 = time.perf_counter()
@@ -281,7 +311,6 @@ async def test_persist_legacy_turn_off_event_loop() -> None:
     import sqlite3
 
     from mohobot.db.database_manager import DatabaseManager
-    from mohobot.models.onebot import PrivateMessageEvent
 
     with tempfile.TemporaryDirectory() as td:
         db = DatabaseManager(db_folder=td, db_file="t.db")

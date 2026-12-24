@@ -867,6 +867,7 @@ class MessageHandler:
         text = ""
         markers: list[str] = []
         first_photo: dict | None = None  # 需要识别概要的第一张照片(其余照片只留占位)
+        first_photo_marker_index: int | None = None
         for seg in segs:
             if not isinstance(seg, dict):
                 continue
@@ -887,6 +888,7 @@ class MessageHandler:
                     markers.append("[图片]")
                     if first_photo is None:
                         first_photo = seg
+                        first_photo_marker_index = len(markers) - 1
                 continue
             markers.append(self._SEG_PLACEHOLDERS.get(stype, "[消息]"))
 
@@ -895,11 +897,9 @@ class MessageHandler:
                 bot_id, first_photo, describe_missing=describe_missing,
             )
             if desc:
-                # 替换第一张照片的 "[图片]" 占位为 带概要 形式
-                for i in range(len(markers) - 1, -1, -1):
-                    if markers[i] == "[图片]":
-                        markers[i] = f"[图片]（概要：{desc}）"
-                        break
+                # 只替换被描述的第一张照片对应的 marker。
+                if first_photo_marker_index is not None:
+                    markers[first_photo_marker_index] = f"[图片]（概要：{desc}）"
 
         body = " ".join(m for m in markers if m)
         if text or body:
@@ -1593,7 +1593,7 @@ class MessageHandler:
                     delivery, bot_id, event, seg, first_sent,
                     collected=display_parts, sent_counter=sent_counter)
 
-            if is_final and buffer:
+            if is_final and buffer.strip():
                 # Stream ended with text left in the buffer — 正常情况必须冲刷,
                 # 但仍受单回合分段熔断约束(不能绕过 attempted 上限)。
                 if attempted >= self._MAX_SEGMENTS_PER_TURN:
@@ -2192,13 +2192,22 @@ class MessageHandler:
 
         Rules (标点符号+长度分隔法):
           0. 长引文保护: 引号(“”)内长度 ≥ _QUOTE_MIN_LEN 的引文(歌词/台词)
-             整体单独成段, 引文未闭合(流式中途)时绝不在引文中间切分
-          1. Double newline (\n\n) — paragraph break, ALWAYS splits (no min length)
+             整体单独成段, 引文未闭合(流式中途)时绝不在引文中间切分;
+             引文前缀仍按 _SEG_MAX_LEN 分段
+          1. Double newline (\n\n) — paragraph break, splits without min length;
+             empty/whitespace-only pieces are normalized away, not returned as segments
           2. Hard cap: force-flush at _SEG_MAX_LEN, cutting at last punctuation
           3. Segment ≥ _SEG_MIN_LEN may flush at last strong/soft punctuation
         """
         segments: list[str] = []
         n = len(buffer)
+
+        def append_nonblank(segment: str) -> None:
+            # Sending strips segment edges; don't make a blank line its own attempted
+            # delivery (or consume the per-turn segment cap). Newlines within content
+            # and the first paragraph separator stay verbatim; excess blank lines normalize away.
+            if segment.strip():
+                segments.append(segment)
 
         # 一次线性扫描收集全部"长引号对"(绝对索引)与首个未闭合引号位;
         # 循环用游标 pos 在原字符串上推进, 不再每轮重扫剩余文本。
@@ -2221,37 +2230,44 @@ class MessageHandler:
             elif unclosed_at is not None and unclosed_at >= pos:
                 kind, open_idx = "unclosed", unclosed_at - pos
             if kind is not None and open_idx is not None and open_idx >= 0:
-                before = buffer[pos : pos + open_idx]
+                before = buffer[pos : pos + min(open_idx, self._seg_max_len)]
                 cut = self._quote_prefix_cut(before) if before else None
-                if kind == "unclosed":
-                    # 引文未闭合(流式中途): 引号前的文字按边界先发,
-                    # 引文部分留在缓冲等待闭合, 绝不在引文中间切分
-                    if cut:
-                        segments.append(buffer[pos : pos + cut])
-                        pos += cut
-                    break
-                # 引文已闭合且足够长 → 引文整体单独成段
-                if cut is not None and 0 < cut <= open_idx:
-                    segments.append(buffer[pos : pos + cut])
+                # Only inspect the bounded prefix, never the protected quote.
+                if cut is None and open_idx >= self._seg_max_len:
+                    cut = self._find_cut(before) or self._seg_max_len
+                if cut:
+                    append_nonblank(buffer[pos : pos + cut])
                     pos += cut
+                    # For an incomplete quote, keep a short remaining prefix with
+                    # the quote until its closing delimiter arrives. Long prefixes
+                    # continue flushing so no unprotected segment exceeds the cap.
+                    if kind == "unclosed" and open_idx - cut < self._seg_max_len:
+                        break
                     continue
+                if kind == "unclosed":
+                    # Keep the remaining short prefix and incomplete quote until
+                    # another boundary or the closing quote arrives.
+                    break
                 if not before.strip():
-                    segments.append(buffer[pos + open_idx : pos + close_idx + 1])
-                    pos += close_idx + 1
-                    si += 1
-                    continue
-                # 引号前有文字但无边界 → 与引文黏在一起成段(不在句中硬切)
-                segments.append(buffer[pos : pos + close_idx + 1])
+                    append_nonblank(buffer[pos + open_idx : pos + close_idx + 1])
+                else:
+                    # Preserve the existing attachment of a short, boundary-free
+                    # prefix to its complete quote.
+                    append_nonblank(buffer[pos : pos + close_idx + 1])
                 pos += close_idx + 1
                 si += 1
                 continue
 
-            # 1. Double newline paragraph break — split regardless of length
+            # 1. Double newline paragraph break — split regardless of length.
             idx = buffer.find("\n\n", pos)
             if idx != -1:
-                cut = (idx - pos) + 2
-                segments.append(buffer[pos : pos + cut])
-                pos += cut
+                paragraph_cut = (idx - pos) + 2
+                # Keep the first paragraph separator verbatim, but normalize
+                # further consecutive newlines instead of returning blank segments.
+                append_nonblank(buffer[pos : pos + paragraph_cut])
+                pos += paragraph_cut
+                while pos < n and buffer[pos] == "\n":
+                    pos += 1
                 continue
 
             # 2. Hard cap reached — cut at last punctuation within cap, else force
@@ -2259,7 +2275,7 @@ class MessageHandler:
                 cut = self._find_cut(buffer[pos : pos + self._seg_max_len])
                 if cut is None:
                     cut = self._seg_max_len
-                segments.append(buffer[pos : pos + cut])
+                append_nonblank(buffer[pos : pos + cut])
                 pos += cut
                 continue
 
@@ -2267,7 +2283,7 @@ class MessageHandler:
             if n - pos >= self._seg_min_len:
                 cut = self._find_cut(buffer[pos:])
                 if cut is not None and cut >= self._seg_min_len:
-                    segments.append(buffer[pos : pos + cut])
+                    append_nonblank(buffer[pos : pos + cut])
                     pos += cut
                     continue
 
