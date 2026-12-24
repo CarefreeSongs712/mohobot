@@ -222,7 +222,7 @@ def test_chat_target_unknown_provider_falls_back():
 
 
 def test_custom_vision_targets_require_registered_explicit_models():
-    from mohobot.llm_service import LLMService, _ChatTarget
+    from mohobot.llm_service import _ChatTarget
 
     llm = _llm_with_providers()
     llm.fallback.scenarios = {

@@ -1189,8 +1189,8 @@ class WebPanel:
                         item["api_key"] = str(old.get("api_key") or "")
                     # 前端行编辑器不维护 models; 未提交时保留原值,
                     # 否则每次保存都会把 models 清空。
-                    if "models" not in item and old.get("models"):
-                        item["models"] = list(old["models"])
+                    if not item.get("models") and old.get("models"):
+                        item["models"] = list(old.get("models") or [])
                     merged.append(item)
                 cfg.llm.providers = _normalize_providers(merged)
             if check_references:

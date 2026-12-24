@@ -340,7 +340,7 @@ process.stdin.on('end', async () => {
       api: async (path, options = {}) => { calls.push({ path, options }); if (!queue.length) throw new Error('unexpected request ' + path); const data = await queue.shift()(path, options); return data?.mockResponse ? data.response : { ok: true, status: 200, json: async () => data }; },
       apiJSON: async (path, options = {}) => { calls.push({ path, options }); if (!queue.length) throw new Error('unexpected request ' + path); return await queue.shift()(path, options); },
       showToast: (...args) => toasts.push(args), esc: v => String(v).replace(/[<>&"']/g, '_'),
-      formField: () => '', textareaField: () => '', confirm: () => true,
+      formField: () => '', textareaField: () => '', checkField: () => '', confirm: () => true,
     });
     vm.runInContext('let pageRequestGeneration = 0; let botConfigCache = null;', context);
     vm.runInContext(botLoader + botSaver + section, context);
