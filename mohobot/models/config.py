@@ -44,6 +44,13 @@ class ServerConfig:
 
 
 @dataclass
+class LLMFallbackConfig:
+    """Cross-provider fallback policy for transient LLM failures."""
+    enabled: bool = True
+    cooldown_seconds: int = 90
+
+
+@dataclass
 class LLMConfig:
     """LLM provider configuration.
 
@@ -82,6 +89,7 @@ class LLMConfig:
     # 每项: {"id": 唯一标识, "name": 显示名, "base_url": ..., "api_key": ...,
     #        "default_model": ..., "models": [...]}
     providers: list[dict] = field(default_factory=list)
+    fallback: LLMFallbackConfig = field(default_factory=LLMFallbackConfig)
     chat_provider: str = ""       # 默认 chat 提供商 id; 空 = 用 chat_base_url/chat_api_key
     vision_provider: str = ""     # 默认 vision 提供商 id; 空 = 用 vision_base_url/...
     emotion_provider: str = ""    # 默认 emotion 提供商 id; 空 = 用 emotion_base_url/...
@@ -344,6 +352,19 @@ def _normalize_vision_mode(value) -> str:
     return mode if mode in ("describe", "direct") else "describe"
 
 
+def _normalize_llm_fallback(value) -> LLMFallbackConfig:
+    """Parse fallback settings while retaining explicit false and zero values."""
+    if not isinstance(value, dict):
+        value = {}
+    enabled = value.get("enabled", True)
+    cooldown = value.get("cooldown_seconds", 90)
+    if type(enabled) is not bool:
+        enabled = True
+    if type(cooldown) is not int or not 0 <= cooldown <= 86400:
+        cooldown = 90
+    return LLMFallbackConfig(enabled=enabled, cooldown_seconds=cooldown)
+
+
 def _normalize_providers(value) -> list[dict]:
     """归一化 llm.providers: 只保留有 id 的项, 字段转字符串并去重。
 
@@ -569,6 +590,7 @@ class GlobalConfig:
                 chat_api_key=llm_raw.get("chat_api_key", ""),
                 chat_max_tokens=llm_raw.get("chat_max_tokens", 4096),
                 providers=_normalize_providers(llm_raw.get("providers")),
+                fallback=_normalize_llm_fallback(llm_raw.get("fallback")),
                 chat_provider=str(llm_raw.get("chat_provider", "") or "").strip(),
                 vision_provider=str(llm_raw.get("vision_provider", "") or "").strip(),
                 emotion_provider=str(llm_raw.get("emotion_provider", "") or "").strip(),
@@ -760,6 +782,10 @@ class GlobalConfig:
                 "chat_api_key": self.llm.chat_api_key,
                 "chat_max_tokens": self.llm.chat_max_tokens,
                 "providers": [dict(p) for p in (self.llm.providers or [])],
+                "fallback": {
+                    "enabled": self.llm.fallback.enabled,
+                    "cooldown_seconds": self.llm.fallback.cooldown_seconds,
+                },
                 "chat_provider": self.llm.chat_provider,
                 "vision_provider": self.llm.vision_provider,
                 "emotion_provider": self.llm.emotion_provider,
@@ -930,6 +956,10 @@ class GlobalConfig:
                 "chat_api_key": self.llm.chat_api_key,
                 "chat_max_tokens": self.llm.chat_max_tokens,
                 "providers": [dict(p) for p in (self.llm.providers or [])],
+                "fallback": {
+                    "enabled": self.llm.fallback.enabled,
+                    "cooldown_seconds": self.llm.fallback.cooldown_seconds,
+                },
                 "chat_provider": self.llm.chat_provider,
                 "vision_provider": self.llm.vision_provider,
                 "emotion_provider": self.llm.emotion_provider,

@@ -11,12 +11,16 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
+from openai import APIStatusError
+import httpx
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mohobot.models.config import (  # noqa: E402
     BotConfig,
     GlobalConfig,
     LLMConfig,
+    _normalize_llm_fallback,
     _normalize_providers,
 )
 
@@ -59,10 +63,21 @@ def test_normalize_providers_filters_invalid():
     assert _normalize_providers("bad") == []
 
 
+def test_fallback_config_normalization_preserves_false_and_zero():
+    disabled = _normalize_llm_fallback({"enabled": False, "cooldown_seconds": 0})
+    assert disabled.enabled is False and disabled.cooldown_seconds == 0
+    malformed = _normalize_llm_fallback({"enabled": "false", "cooldown_seconds": -1})
+    assert malformed.enabled is True and malformed.cooldown_seconds == 90
+    assert _normalize_llm_fallback({"enabled": True, "cooldown_seconds": 86401}).cooldown_seconds == 90
+    assert _normalize_llm_fallback(None).cooldown_seconds == 90
+
+
 def test_provider_config_roundtrip():
     cfg = GlobalConfig()
     cfg.llm = _llm_with_providers()
     cfg.llm.vision_provider = "deepseek"
+    cfg.llm.fallback.enabled = False
+    cfg.llm.fallback.cooldown_seconds = 0
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "config.yaml"
         cfg.save(path)
@@ -72,9 +87,12 @@ def test_provider_config_roundtrip():
         assert loaded.llm.chat_provider == "snowluma"
         assert loaded.llm.vision_provider == "deepseek"
         assert loaded.llm.providers[0]["api_key"] == "sk-snow"
+        assert loaded.llm.fallback.enabled is False
+        assert loaded.llm.fallback.cooldown_seconds == 0
         # to_dict 也要带上(WebUI 依赖)
         d = cfg.to_dict()["llm"]
         assert len(d["providers"]) == 2 and d["chat_provider"] == "snowluma"
+        assert d["fallback"] == {"enabled": False, "cooldown_seconds": 0}
 
 
 def test_bot_provider_override_roundtrip():
@@ -297,3 +315,153 @@ def test_providers_api_masks_keys_and_keeps_original():
         assert by_id["snowluma"]["name"] == "SnowLuma-改"
         assert by_id["snowluma"]["api_key"] == "sk-snow", "留空应保留原 Key"
         assert reloaded.llm.chat_provider == "deepseek"
+
+
+# ── 5. fallback policy and stream boundaries ─────────────────
+
+
+def _status_error(status: int) -> APIStatusError:
+    response = httpx.Response(
+        status, request=httpx.Request("POST", "https://provider.example/v1/chat/completions")
+    )
+    return APIStatusError(f"upstream {status}", response=response, body=None)
+
+
+async def test_transient_failure_falls_back_and_cools_primary():
+    from mohobot.llm_service import LLMService, _ChatTarget
+
+    svc = object.__new__(LLMService)
+    svc._fallback_cooldowns = {}
+    primary = _ChatTarget(SimpleNamespace(), "m1", "p1", ("k1", "u1"))
+    backup = _ChatTarget(SimpleNamespace(), "m2", "p2", ("k2", "u2"))
+    calls = []
+
+    async def operation(target):
+        calls.append(target.provider_id)
+        if target.provider_id == "p1":
+            raise _status_error(503)
+        return "ok"
+
+    result, target, error = await svc._request_with_fallback(
+        [primary, backup], operation, True, 90,
+    )
+    assert (result, target.provider_id, error) == ("ok", "p2", None)
+    assert calls == ["p1", "p2"]
+    assert svc._fallback_cooldown_key(primary) in svc._fallback_cooldowns
+    assert "k1" not in repr(svc._fallback_cooldowns)
+
+
+async def test_hot_sync_stale_failure_does_not_cool_replaced_provider():
+    from mohobot.llm_service import LLMService, _ChatTarget
+
+    svc = object.__new__(LLMService)
+    svc._fallback_cooldowns = {}
+    old_target = _ChatTarget(SimpleNamespace(name="old"), "m1", "p1", ("k-old", "u-old"))
+    new_target = _ChatTarget(SimpleNamespace(name="new"), "m1", "p1", ("k-new", "u-new"))
+    backup = _ChatTarget(SimpleNamespace(name="backup"), "m2", "p2", ("k2", "u2"))
+
+    # A request captured before sync_config can fail after the provider is replaced.
+    svc._note_fallback_failure(old_target, _status_error(503), True, 90)
+
+    assert svc._ordered_fallback_targets([new_target, backup], True) == [new_target, backup]
+    assert svc._ordered_fallback_targets([old_target, backup], True) == [backup, old_target]
+
+
+async def test_non_retryable_failure_does_not_cross_provider():
+    from mohobot.llm_service import LLMService, _ChatTarget
+
+    svc = object.__new__(LLMService)
+    svc._fallback_cooldowns = {}
+    primary = _ChatTarget(SimpleNamespace(), "m1", "p1", ("k1", "u1"))
+    backup = _ChatTarget(SimpleNamespace(), "m2", "p2", ("k2", "u2"))
+    calls = []
+
+    async def operation(target):
+        calls.append(target.provider_id)
+        raise _status_error(401)
+
+    result, target, error = await svc._request_with_fallback(
+        [primary, backup], operation, True, 90,
+    )
+    assert result is None and target.provider_id == "p1" and error is not None
+    assert calls == ["p1"]
+    assert svc._fallback_cooldowns == {}
+
+
+class _BrokenStream:
+    def __init__(self, error):
+        self.error = error
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise self.error
+
+    async def aclose(self):
+        self.closed = True
+
+
+class _TextStream:
+    def __init__(self, text):
+        self._text = text
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._text is None:
+            raise StopAsyncIteration
+        text, self._text = self._text, None
+        delta = SimpleNamespace(content=text, tool_calls=None)
+        return SimpleNamespace(usage=None, choices=[SimpleNamespace(delta=delta)])
+
+
+class _StreamCompletions:
+    def __init__(self, streams):
+        self.streams = list(streams)
+        self.calls = []
+
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        stream = self.streams.pop(0)
+        if isinstance(stream, BaseException):
+            raise stream
+        return stream
+
+
+async def test_stream_iterator_failure_retries_before_visible_output():
+    from mohobot.llm_service import LLMService
+
+    broken = _BrokenStream(_status_error(503))
+    p1 = SimpleNamespace(chat=SimpleNamespace(completions=_StreamCompletions([broken])))
+    p2 = SimpleNamespace(chat=SimpleNamespace(
+        completions=_StreamCompletions([_TextStream("备用成功")])
+    ))
+    llm = _llm_with_providers()
+    llm.chat_provider = "snowluma"
+    llm.fallback.enabled = True
+    svc = object.__new__(LLMService)
+    svc._cfg = SimpleNamespace(llm=llm)
+    svc._provider_clients = {"snowluma": p1, "deepseek": p2}
+    svc._client_identities = {}
+    svc._available = True
+    svc._fallback_cooldowns = {}
+    svc._tools_schemas = []
+    svc._current_tools_schemas = lambda: []
+
+    async def build_messages(*args, **kwargs):
+        return [{"role": "user", "content": "hello"}]
+
+    async def record_usage(*args, **kwargs):
+        return None
+
+    svc._build_messages = build_messages
+    svc._record_usage = record_usage
+    chunks = [chunk async for chunk in svc.chat_stream("bot", None, [], {})]
+
+    assert chunks == [("备用成功", False), ("", True)]
+    assert broken.closed is True
+    assert len(p1.chat.completions.calls) == 1
+    assert len(p2.chat.completions.calls) == 1

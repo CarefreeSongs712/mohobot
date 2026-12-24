@@ -577,6 +577,12 @@ tbody tr:hover { background: rgba(255,255,255,.025); }
         <button class="btn btn-sm" onclick="addProviderRow()">➕ 新增提供商</button>
       </div>
       <div class="grid cols-3" style="margin-top:12px">
+        <div><label class="field-label">Fallback 降级</label>
+          <label class="switch"><input type="checkbox" id="cfg-fallback-enabled"><span class="slider"></span></label>
+          <span class="small">遇到超时/429/5xx 时切换备用节点</span></div>
+        <div><label class="field-label">故障冷却（秒）</label>
+          <input id="cfg-fallback-cooldown" class="field-input" type="number" min="0" max="86400" step="1">
+          <span class="small">0 = 不冷却，仅本次切换</span></div>
         <div><label class="field-label">默认 Chat 提供商</label>
           <select id="cfg-chat_provider" class="field-input"></select></div>
         <div><label class="field-label">默认 Vision 提供商</label>
@@ -2696,7 +2702,10 @@ async function loadModels() {
 }
 
 // ── 多提供商编辑(SnowLuma / DeepSeek 等多套 Key 并存) ──
-let providerCache = { providers: [], chat_provider: '', vision_provider: '', emotion_provider: '' };
+let providerCache = {
+  providers: [], chat_provider: '', vision_provider: '', emotion_provider: '',
+  fallback: { enabled: true, cooldown_seconds: 90 },
+};
 
 function _providerRow(p = {}) {
   const div = document.createElement('div');
@@ -2734,6 +2743,10 @@ async function loadProviders() {
     _fillProviderSelect('cfg-chat_provider', providerCache.chat_provider);
     _fillProviderSelect('cfg-vision_provider', providerCache.vision_provider);
     _fillProviderSelect('cfg-emotion_provider', providerCache.emotion_provider);
+    const fallback = providerCache.fallback || {};
+    document.getElementById('cfg-fallback-enabled').checked = fallback.enabled !== false;
+    document.getElementById('cfg-fallback-cooldown').value = Number.isInteger(fallback.cooldown_seconds)
+      ? fallback.cooldown_seconds : 90;
   } catch (e) {
     // 失败时保留旧缓存, 避免 Bot 配置页下拉与已保存的 override 被静默清空
     showToast('加载提供商失败: ' + e.message, false);
@@ -2754,6 +2767,11 @@ async function saveProviders() {
     chat_provider: document.getElementById('cfg-chat_provider').value,
     vision_provider: document.getElementById('cfg-vision_provider').value,
     emotion_provider: document.getElementById('cfg-emotion_provider').value,
+    fallback: {
+      enabled: document.getElementById('cfg-fallback-enabled').checked,
+      cooldown_seconds: Math.max(0, Math.min(86400, parseInt(
+        document.getElementById('cfg-fallback-cooldown').value, 10) || 0)),
+    },
   };
   try {
     await apiJSON('/api/providers', { method: 'PUT', body: { data } });

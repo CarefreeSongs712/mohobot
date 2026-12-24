@@ -29,6 +29,12 @@
 - 监听端口/`access_token`、面板端口、TTS/情感实例容量等构造期参数需要**重启进程**；面板里的“重启”只是进程内重新装配，不能加载新代码。
 - 判断依据：[DEVELOPMENT §5](DEVELOPMENT.md) 与各组件 `sync_config`。
 
+### LLM 提供商故障降级
+
+在“模型配置”的多提供商区域可启用或停用全局降级，并设置 `llm.fallback.cooldown_seconds`（0–86400 秒，默认 90 秒）。打开时，Chat、总结和通用文本补全会按配置顺序尝试可用的 Chat providers；超时、连接失败、HTTP 429 或 5xx 才触发切换。401、其他 4xx 和普通请求错误不会把错误配置伪装成节点故障。失败节点按 provider ID、model 和当前 API key/base URL identity 组合进入冷却，冷却期内排到候选末尾；这样已在途的旧配置请求失败不会给热更新后的新客户端施加冷却。冷却为 0 时仍会在本次请求尝试备用节点。
+
+候选 provider 必须有可用客户端和 `default_model`。由于现有 provider 配置没有能力声明，通用 Chat providers 不会被假定支持 Vision；直接图片请求失败只在原 provider 上降级为文字识图，工具调用后的续轮固定使用已成功的 provider/model。Emotion 不会借用任意 Chat provider，也不会跨 provider 切换，因为当前配置没有声明候选节点支持情感分析。流式请求仅在任何可见文本发出前切换；一旦发出内容，失败会结束本轮而不重放部分回复。停用降级会保留 SDK 原有重试行为。
+
 ### 在面板逐条编辑 Bot 关键词
 
 本地 #210 交付单元增加了关键词表格，以及每个 Bot 独立的“启用关键词自动回复”开关。**开关默认关闭**；只有先在面板保存为启用，该 Bot 后续符合原有群聊触发条件的消息才会命中关键词回复。出现“Bot 配置已保存”不代表一定已启用，以开关状态与保存结果为准。部署状态以所用分支为准，规格与验收见 [关键词编辑规格](superpowers/specs/2026-12-07-issue210-keyword-editor-design.md) 与 [关键词运行时规格](superpowers/specs/2026-12-09-issue210-keyword-runtime-design.md)。

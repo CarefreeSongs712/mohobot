@@ -6,17 +6,25 @@ Handles prompt assembly, tool calling, vision integration, and response generati
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import tempfile
 import time
 import json
+import inspect
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, Awaitable, Callable
 
 import aiofiles
 from loguru import logger
-from openai import AsyncOpenAI
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+)
 
 from mohobot.models.config import GlobalConfig, BotConfig, LLMConfig
 from mohobot.models.onebot import (
@@ -85,6 +93,14 @@ def _optional_penalties(llm: Any) -> dict[str, float]:
     if presence:
         kwargs["presence_penalty"] = presence
     return kwargs
+
+
+@dataclass(frozen=True)
+class _ChatTarget:
+    client: Any
+    model: str
+    provider_id: str
+    identity: tuple[str, str] | None
 
 
 def _uses_direct_image(messages: list[dict[str, Any]]) -> bool:
@@ -162,6 +178,7 @@ class LLMService:
         # 与歌曲注解同理, 只作本次请求的服务端参考资料, 不写入 context。
         self._news_annotator = None
         self._retired_clients: list[AsyncOpenAI] = []
+        self._fallback_cooldowns: dict[tuple[str, str], float] = {}
         identities, clients, provider_clients = self._prepare_clients(self._cfg.llm, [])
         self._install_clients(self._cfg.llm, identities, clients, provider_clients)
         if not self._available:
@@ -218,7 +235,7 @@ class LLMService:
         - base_url 未填时回退 **chat_base_url**(因此可以只换 key/模型, 复用同一端点);
         - 两者回退后仍为空(没有任何可用 key 或地址)的项会被排除。
         """
-        chat_key = llm.chat_api_key or os.environ.get("MOHOBOT_LLM_API_KEY", "")
+        chat_key = getattr(llm, "chat_api_key", "") or os.environ.get("MOHOBOT_LLM_API_KEY", "")
         chat_base = str(getattr(llm, "chat_base_url", "") or "").strip()
         specs: dict[str, dict[str, str]] = {}
         for item in (getattr(llm, "providers", None) or []):
@@ -279,7 +296,7 @@ class LLMService:
     @staticmethod
     def _provider_identities(llm: LLMConfig) -> dict[str, tuple[str, str] | None]:
         """Resolve keys/URLs, including env and chat fallbacks, for each role."""
-        chat_key = llm.chat_api_key or os.environ.get("MOHOBOT_LLM_API_KEY", "")
+        chat_key = getattr(llm, "chat_api_key", "") or os.environ.get("MOHOBOT_LLM_API_KEY", "")
         vision_key = llm.vision_api_key or os.environ.get("MOHOBOT_VISION_API_KEY", "") or chat_key
         emotion_key = llm.emotion_api_key or os.environ.get("MOHOBOT_EMOTION_API_KEY", "") or chat_key
         return {
@@ -290,7 +307,11 @@ class LLMService:
 
     def _prepare_clients(
         self, llm: LLMConfig, created: list[AsyncOpenAI],
-    ) -> tuple[dict[str, tuple[str, str] | None], dict[str, AsyncOpenAI | None]]:
+    ) -> tuple[
+        dict[str, tuple[str, str] | None],
+        dict[str, AsyncOpenAI | None],
+        dict[str, AsyncOpenAI],
+    ]:
         """Build all new clients before publishing; reuse only matching key/URL pairs."""
         identities = self._provider_identities(llm)
         reusable = {}
@@ -387,28 +408,26 @@ class LLMService:
         self._install_clients(llm, identities, clients, provider_clients)
 
     def _resolve_role(
-        self, role: str, bot_config=None, *, model_override: str = "",
+        self, role: str, bot_config=None, *, provider_override: str = "",
+        llm: LLMConfig | None = None, provider_clients: dict[str, Any] | None = None,
     ) -> tuple[Any, str]:
         """解析某角色本轮应使用的 (client, provider_id)。
 
-        - bot 级 provider_override 优先(每 bot 可走不同提供商);
-        - 否则用全局 llm.<role>_provider;
-        - 未配置提供商时回退旧的 role client(可能为 None)。
-        返回的 provider_id 为空表示沿用旧字段。
+        ``llm`` and ``provider_clients`` may be supplied as an immutable request
+        snapshot.  This keeps an in-flight request coherent across config hot-sync.
         """
-        cfg = getattr(self, "_cfg", None)
-        llm = getattr(cfg, "llm", None)
-        providers = getattr(self, "_provider_clients", {}) or {}
         if llm is None:
-            # 测试替身/半初始化对象: 直接回退旧 role client
+            cfg = getattr(self, "_cfg", None)
+            llm = getattr(cfg, "llm", None)
+        providers = provider_clients if provider_clients is not None else (
+            getattr(self, "_provider_clients", {}) or {}
+        )
+        if llm is None:
             return getattr(self, f"_{role}_client", None), ""
         override = str(
-            getattr(bot_config, f"{role}_provider_override", "") or ""
-        ).strip() if bot_config is not None else ""
+            provider_override or getattr(bot_config, f"{role}_provider_override", "") or ""
+        ).strip() if bot_config is not None else str(provider_override or "").strip()
         global_id = str(getattr(llm, f"{role}_provider", "") or "").strip()
-        # 回退顺序: bot override → 全局 <role>_provider → 旧字段。
-        # 之前 override 无效时直接跳到旧字段, 会跳过本可用的全局 provider,
-        # 导致"只配 providers"的部署 bot 聊天直接报未配置。
         candidates = [override] if override else []
         if global_id and global_id != override:
             candidates.append(global_id)
@@ -416,25 +435,79 @@ class LLMService:
             if candidate in providers:
                 return providers[candidate], candidate
         if candidates:
-            logger.warning(
-                f"{role} 提供商 {candidates} 均不存在, 回退默认配置"
-            )
+            logger.warning("%s 提供商 %s 均不存在, 回退默认配置", role, candidates)
         return getattr(self, f"_{role}_client", None), ""
+
+    def _resolve_role_target(
+        self, role: str, llm: LLMConfig, bot_config=None,
+        *, provider_clients: dict[str, Any] | None = None,
+        role_identities: dict[str, tuple[str, str] | None] | None = None,
+        model_override: str = "",
+    ) -> _ChatTarget:
+        """Resolve a role target from one config/client snapshot.
+
+        ``model_override`` changes only the model.  Provider selection remains
+        governed by the role and bot provider fields, so a model name can never
+        accidentally be interpreted as a provider id.
+        """
+        client, provider_id = self._resolve_role(
+            role, bot_config, llm=llm, provider_clients=provider_clients,
+        )
+        explicit_model = model_override or (
+            getattr(bot_config, f"{role}_model_override", "") if bot_config else ""
+        )
+        model = explicit_model or getattr(llm, f"{role}_model", "")
+        if role == "chat":
+            model = explicit_model or getattr(llm, "chat_model", "")
+        elif role == "vision":
+            model = explicit_model or getattr(llm, "vision_model", "")
+        elif role == "emotion":
+            model = explicit_model or getattr(llm, "emotion_model", "")
+        if provider_id:
+            spec = self._provider_specs(llm).get(provider_id) or {}
+            if spec.get("default_model") and not explicit_model:
+                model = spec["default_model"]
+        if provider_id:
+            spec = self._provider_specs(llm).get(provider_id) or {}
+            identity = (
+                str(spec.get("api_key") or ""),
+                str(spec.get("base_url") or ""),
+            ) if spec else None
+        elif role_identities is not None:
+            identity = role_identities.get(role)
+        else:
+            identity = getattr(self, "_client_identities", {}).get(role)
+        return _ChatTarget(client, model, provider_id, identity)
 
     def _resolve_chat_target(self, bot_config=None) -> tuple[Any, str, str]:
         """(client, model, provider_id): 提供商默认模型 < bot 模型覆盖。"""
-        client, provider_id = self._resolve_role("chat", bot_config)
-        llm = getattr(getattr(self, "_cfg", None), "llm", None)
-        model = (
-            (getattr(bot_config, "chat_model_override", "") if bot_config else "")
-            or getattr(llm, "chat_model", "")
+        target = self._resolve_role_target("chat", getattr(self._cfg, "llm", None), bot_config)
+        return target.client, target.model, target.provider_id
+
+    def _snapshot_chat_target(
+        self, llm: LLMConfig, bot_config,
+        provider_clients: dict[str, Any],
+        role_identities: dict[str, tuple[str, str] | None],
+    ) -> _ChatTarget:
+        """Resolve one request target; retain explicitly injected legacy resolvers.
+
+        A few embedders/tests replace ``_resolve_chat_target`` on the instance.
+        Honor that public-ish seam while production uses the immutable config
+        and client snapshots, so hot updates cannot mutate an in-flight request.
+        """
+        if "_resolve_chat_target" in getattr(self, "__dict__", {}):
+            client, model, provider_id = self._resolve_chat_target(bot_config)
+            spec = self._provider_specs(llm).get(provider_id or "") or {}
+            identity = (
+                (str(spec.get("api_key") or ""), str(spec.get("base_url") or ""))
+                if spec else role_identities.get("chat")
+            )
+            return _ChatTarget(client, model, provider_id, identity)
+        return self._resolve_role_target(
+            "chat", llm, bot_config,
+            provider_clients=provider_clients,
+            role_identities=role_identities,
         )
-        if provider_id and llm is not None:
-            spec = self._provider_specs(llm).get(provider_id) or {}
-            default_model = spec.get("default_model") or ""
-            if default_model and not (bot_config and getattr(bot_config, "chat_model_override", "")):
-                model = default_model
-        return client, model, provider_id
 
     def is_chat_available(self, bot_config=None) -> bool:
         """Check chat readiness using the same per-bot target resolver as chat()."""
@@ -454,6 +527,186 @@ class LLMService:
             ):
                 model = spec["default_model"]
         return client, model, provider_id
+
+    def _fallback_policy(self, llm: LLMConfig | None = None) -> tuple[bool, int]:
+        fallback = getattr(llm or getattr(self._cfg, "llm", None), "fallback", None)
+        enabled = getattr(fallback, "enabled", True) is True
+        cooldown = getattr(fallback, "cooldown_seconds", 90)
+        if type(cooldown) is not int or cooldown < 0:
+            cooldown = 90
+        cooldown = min(cooldown, 86400)
+        if not enabled:
+            getattr(self, "_fallback_cooldowns", {}).clear()
+        return enabled, cooldown
+
+    def _fallback_targets(
+        self, primary: _ChatTarget, role: str, llm: LLMConfig,
+        provider_clients: dict[str, Any], enabled: bool,
+    ) -> list[_ChatTarget]:
+        """Snapshot candidates from the selected role's allowed provider pool.
+
+        The existing config has no capability declaration per provider.  A
+        generic ``providers`` entry is therefore a chat candidate only.  An
+        emotion call may retry the explicitly selected emotion provider, but
+        must not borrow an arbitrary chat provider; vision is never included in
+        this cross-provider helper because image capability is not declared.
+        """
+        targets = [primary]
+        if not enabled:
+            return targets
+        specs = self._provider_specs(llm)
+        allowed_ids: list[str]
+        if role == "chat":
+            allowed_ids = [
+                str(item.get("id") or "").strip()
+                for item in (getattr(llm, "providers", None) or [])
+                if isinstance(item, dict)
+            ]
+        elif role == "emotion":
+            # The selected emotion provider is already the primary.  No generic
+            # provider is assumed to support the emotion model when capability
+            # metadata is absent.
+            allowed_ids = [str(primary.provider_id or "").strip()]
+        else:
+            allowed_ids = []
+        seen = {primary.identity} if primary.identity else set()
+        for provider_id in allowed_ids:
+            if not provider_id or provider_id == primary.provider_id:
+                continue
+            client = provider_clients.get(provider_id)
+            spec = specs.get(provider_id) or {}
+            model = str(spec.get("default_model") or "").strip()
+            if client is None or not model:
+                logger.debug("LLM fallback skipped provider={} reason=missing_client_or_default_model", provider_id)
+                continue
+            identity = (spec["api_key"], spec["base_url"])
+            if identity in seen:
+                continue
+            seen.add(identity)
+            targets.append(_ChatTarget(client, model, provider_id, identity))
+        return targets
+
+    @staticmethod
+    def _fallback_error(error: Exception) -> tuple[str, int | None, bool]:
+        if isinstance(error, APITimeoutError):
+            return "timeout", None, True
+        if isinstance(error, APIConnectionError):
+            return "connection_error", None, True
+        if isinstance(error, APIStatusError):
+            status = getattr(error, "status_code", None)
+            if type(status) is not int or not 100 <= status <= 599:
+                status = None
+            if status == 429:
+                return "rate_limit", status, True
+            if status is not None and status >= 500:
+                return "server_error", status, True
+            return "provider_error", status, False
+        return "request_error", None, False
+
+    @staticmethod
+    def _fallback_cooldown_key(target: _ChatTarget) -> tuple[str, str, str]:
+        """Bind cooldowns to the snapshotted endpoint, without storing credentials.
+
+        An in-flight request may fail after a hot config sync replaces the key or
+        base URL for the same provider id/model. Hashing the identity prevents that
+        stale failure from demoting the newly published client without retaining raw
+        API keys in the cooldown map.
+        """
+        identity = json.dumps(target.identity, ensure_ascii=False, separators=(",", ":"))
+        fingerprint = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        return target.provider_id or "__legacy__", target.model, fingerprint
+
+    def _note_fallback_failure(
+        self, target: _ChatTarget, error: Exception, enabled: bool, cooldown_seconds: int,
+    ) -> tuple[str, int | None, bool]:
+        kind, status, retryable = self._fallback_error(error)
+        if enabled and retryable and cooldown_seconds:
+            cooldowns = getattr(self, "_fallback_cooldowns", None)
+            if cooldowns is None:
+                cooldowns = self._fallback_cooldowns = {}
+            cooldowns[self._fallback_cooldown_key(target)] = (
+                time.monotonic() + cooldown_seconds
+            )
+        logger.warning(
+            "LLM provider failed provider={} model={} kind={} status={} cooldown={}s",
+            target.provider_id or "default", target.model, kind, status,
+            cooldown_seconds if enabled and retryable else 0,
+        )
+        return kind, status, retryable
+
+    @staticmethod
+    def _fallback_request_target(target: _ChatTarget, enabled: bool) -> _ChatTarget:
+        """Let the service own retries only while cross-provider fallback is enabled.
+
+        OpenAI SDK defaults include retries for statuses outside this policy. Keep
+        legacy SDK behavior when users disable fallback; otherwise use exactly one
+        application-level attempt per candidate so status classification/cooldown
+        and provider switching are deterministic.
+        """
+        client = target.client
+        with_options = getattr(client, "with_options", None)
+        if enabled and callable(with_options):
+            client = with_options(max_retries=0)
+        return _ChatTarget(client, target.model, target.provider_id, target.identity)
+
+    def _ordered_fallback_targets(
+        self, targets: list[_ChatTarget], enabled: bool,
+    ) -> list[_ChatTarget]:
+        if not enabled:
+            return targets[:1]
+        cooldowns = getattr(self, "_fallback_cooldowns", {})
+        now = time.monotonic()
+        return sorted(
+            targets,
+            key=lambda target: cooldowns.get(self._fallback_cooldown_key(target), 0) > now,
+        )
+
+    @staticmethod
+    def _fallback_diagnostic(target: _ChatTarget, error: Exception) -> LLMDiagnostic:
+        kind, status, retryable = LLMService._fallback_error(error)
+        payload = {
+            "provider": target.provider_id or "default",
+            "kind": kind,
+            "status": status,
+            "retryable": retryable,
+        }
+        return LLMDiagnostic(
+            "[LLM 调用失败: "
+            + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            + "]"
+        )
+
+    async def _request_with_fallback(
+        self, targets: list[_ChatTarget], operation: Callable[[_ChatTarget], Awaitable[Any]],
+        enabled: bool, cooldown_seconds: int,
+    ) -> tuple[Any | None, _ChatTarget, Exception | None]:
+        ordered = self._ordered_fallback_targets(targets, enabled)
+        last_error: Exception | None = None
+        last_target = ordered[0]
+        transient_failure_seen = False
+        for target in ordered:
+            last_target = target
+            request_target = self._fallback_request_target(target, enabled)
+            try:
+                result = await operation(request_target)
+                if target != targets[0]:
+                    logger.info(
+                        "LLM fallback succeeded provider={} model={}",
+                        target.provider_id or "default", target.model,
+                    )
+                return result, target, None
+            except Exception as error:
+                _kind, _status, retryable = self._note_fallback_failure(
+                    target, error, enabled, cooldown_seconds,
+                )
+                last_error = error
+                if not retryable and not transient_failure_seen:
+                    # A primary 400/401/403/404 is not a failover signal. Once an
+                    # earlier provider had a transient failure, later configuration
+                    # errors are logged but do not prevent trying remaining candidates.
+                    break
+                transient_failure_seen = transient_failure_seen or retryable
+        return None, last_target, last_error
 
     def _current_tools_schemas(self) -> list[dict]:
         """Advertise executable tools; reserved built-in names always win conflicts."""
@@ -498,29 +751,44 @@ class LLMService:
             logger.warning("LLM not configured — cannot process message")
             return LLMDiagnostic("LLM 服务未配置（缺少 API Key），请在 config/global.yaml 中设置。"), None
 
-        # 解析本轮使用哪个提供商/模型(多提供商 + bot 级覆盖)
-        client, model, provider_id = self._resolve_chat_target(bot_config)
-        temperature = self._cfg.llm.chat_temperature
-        max_tokens = self._cfg.llm.chat_max_tokens
+        # Capture the policy/client snapshot before prompt-building awaits. A hot config
+        # update then affects new requests only, not this in-flight turn.
+        llm_snapshot = deepcopy(self._cfg.llm)
+        provider_clients_snapshot = dict(getattr(self, "_provider_clients", {}) or {})
+        role_identities_snapshot = dict(getattr(self, "_client_identities", {}) or {})
+        fallback_enabled, cooldown_seconds = self._fallback_policy(llm_snapshot)
+        primary = self._snapshot_chat_target(
+            llm_snapshot, bot_config, provider_clients_snapshot, role_identities_snapshot,
+        )
+        client, model = primary.client, primary.model
         if client is None:
             logger.warning("LLM 未配置可用的 chat 提供商/密钥")
             return LLMDiagnostic("LLM 服务未配置（缺少 API Key），请在 config/global.yaml 中设置。"), None
+        targets = self._fallback_targets(
+            primary, "chat", llm_snapshot, provider_clients_snapshot,
+            fallback_enabled,
+        )
+        temperature = llm_snapshot.chat_temperature
+        max_tokens = llm_snapshot.chat_max_tokens
 
         # 识图有两种模式(见 _prepare_messages):
         #   describe(默认) → 图片已由视觉模型转述成文本, 主模型只收文本;
         #   direct        → 图片以 image_url 多模态直发主模型(要求 chat 模型支持视觉)。
         # Build messages array
         messages = await self._build_messages(bot_id, event, context, bot_config, persona_content)
-        penalty_kwargs = _optional_penalties(self._cfg.llm)
+        penalty_kwargs = _optional_penalties(llm_snapshot)
 
         logger.debug(
             f"LLM call: model={model}, messages={len(messages)}, "
             f"context_len={len(context)}, penalties={penalty_kwargs or None}"
         )
 
-        try:
-            response = await client.chat.completions.create(
-                model=model,
+        direct_image = _uses_direct_image(messages)
+        request_targets = [primary] if direct_image else targets
+
+        async def _create_chat(target: _ChatTarget):
+            return await target.client.chat.completions.create(
+                model=target.model,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -528,30 +796,34 @@ class LLMService:
                 tool_choice="auto",
                 **penalty_kwargs,
             )
-        except Exception as e:
-            # direct 识图模式下, 主模型不支持视觉会在这里失败: 回退 describe 再试一次。
-            if _uses_direct_image(messages):
-                logger.warning(f"direct 识图请求失败, 回退 describe 重试: {e}")
+
+        response, active_target, request_error = await self._request_with_fallback(
+            request_targets, _create_chat, fallback_enabled, cooldown_seconds,
+        )
+        if request_error is not None:
+            # Direct image downgrade stays on the original client/model; never send image
+            # content to an alternate provider or retry it under a different capability set.
+            if direct_image:
+                kind, status, _ = self._note_fallback_failure(
+                    primary, request_error, False, 0,
+                )
+                logger.warning(
+                    "Direct-image chat failed; retrying describe with same provider={} kind={} status={}",
+                    primary.provider_id or "default", kind, status,
+                )
                 messages = await self._build_messages(
                     bot_id, event, context, bot_config, persona_content, force_describe=True,
                 )
                 try:
-                    response = await client.chat.completions.create(
-                        model=model,
-                        messages=messages,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                        tools=self._current_tools_schemas(),
-                        tool_choice="auto",
-                        **penalty_kwargs,
-                    )
+                    response = await _create_chat(primary)
+                    active_target = primary
                 except Exception as retry_error:
-                    logger.error(f"LLM API call failed (describe fallback): {retry_error}")
-                    return LLMDiagnostic(f"[LLM 调用失败: {retry_error}]"), None
+                    self._note_fallback_failure(primary, retry_error, False, 0)
+                    return self._fallback_diagnostic(primary, retry_error), None
             else:
-                logger.error(f"LLM API call failed: {e}")
-                return LLMDiagnostic(f"[LLM 调用失败: {e}]"), None
+                return self._fallback_diagnostic(active_target, request_error), None
 
+        model = active_target.model
         await self._record_usage(
             model, getattr(response, "usage", None), bot_id, event, module="chat"
         )
@@ -613,13 +885,19 @@ class LLMService:
             if not final_round:
                 follow_params["tools"] = self._current_tools_schemas()
                 follow_params["tool_choice"] = "auto"
-            try:
-                response2 = await client.chat.completions.create(**follow_params)
-            except Exception as e:
-                logger.error(f"LLM API call failed (after tools): {e}")
-                # 合并解析: 保留 #19 的"立即返回并带上已执行工具结果"控制流,
-                # 同时按 #18 把诊断包成 LLMDiagnostic(否则 issue #4 的 P1 会在链式路径复活)。
-                return LLMDiagnostic(f"[LLM 调用失败: {e}]"), tool_results
+            # Tool results are bound to the successful model's tool-call schema and
+            # context. Never replay them on another provider/model in this round.
+            response2, follow_target, follow_error = await self._request_with_fallback(
+                [active_target],
+                lambda target: target.client.chat.completions.create(
+                    **{**follow_params, "model": target.model}
+                ),
+                False, 0,
+            )
+            if follow_error is not None:
+                return self._fallback_diagnostic(follow_target, follow_error), tool_results
+            active_target = follow_target
+            model = active_target.model
             await self._record_usage(
                 model, getattr(response2, "usage", None), bot_id, event,
                 module="chat", kind="tool_follow_up",
@@ -653,142 +931,184 @@ class LLMService:
         bot_config: BotConfig | None = None,
         persona_content: str | None = None,
     ) -> AsyncGenerator[tuple[str, bool], None]:
-        """Streaming LLM chat. Yields (text_chunk, is_final) tuples.
+        """Streaming chat with pre-output provider failover.
 
-        When is_final=True, that chunk may include tool call results.
-        The caller should send individual chunks as they arrive.
+        Provider changes are snapshotted before prompt assembly.  A stream may
+        move to another eligible provider only before any visible text is
+        yielded; replaying a partial answer would duplicate user-visible text.
+        Tool buffers are discarded when an abandoned stream fails.
         """
         if not self._available:
             yield (LLMDiagnostic("LLM 服务未配置（缺少 API Key），请在 config/global.yaml 中设置。"), True)
             return
 
-        client, model, provider_id = self._resolve_chat_target(bot_config)
-        temperature = self._cfg.llm.chat_temperature
-        max_tokens = self._cfg.llm.chat_max_tokens
+        llm_snapshot = deepcopy(self._cfg.llm)
+        provider_clients_snapshot = dict(getattr(self, "_provider_clients", {}) or {})
+        role_identities_snapshot = dict(getattr(self, "_client_identities", {}) or {})
+        fallback_enabled, cooldown_seconds = self._fallback_policy(llm_snapshot)
+        primary = self._snapshot_chat_target(
+            llm_snapshot, bot_config, provider_clients_snapshot, role_identities_snapshot,
+        )
+        client, model = primary.client, primary.model
         if client is None:
             yield (LLMDiagnostic("LLM 服务未配置（缺少 API Key），请在 config/global.yaml 中设置。"), True)
             return
-
-        # 识图有两种模式(见 _prepare_messages):
-        #   describe(默认) → 图片已由视觉模型转述成文本, 主模型只收文本;
-        #   direct        → 图片以 image_url 多模态直发主模型(要求 chat 模型支持视觉)。
-
-        messages = await self._build_messages(bot_id, event, context, bot_config, persona_content)
-
-        # Cap max_tokens — some gateways return an EMPTY stream for huge values
-        # (verified: 409600 → 0 chunks, 4096~131072 all work)
-        max_tokens = min(self._cfg.llm.chat_max_tokens, 131072)
-        penalty_kwargs = _optional_penalties(self._cfg.llm)
-
-        # 工具 schema 只取一次: 请求与 [llm] 日志共用同一快照, 避免热路径重复
-        # 扫描 registry(_current_tools_schemas 每次都会重读插件状态)。
+        targets = self._fallback_targets(
+            primary, "chat", llm_snapshot,
+            provider_clients_snapshot, fallback_enabled,
+        )
+        temperature = llm_snapshot.chat_temperature
+        max_tokens = min(llm_snapshot.chat_max_tokens, 131072)
+        penalty_kwargs = _optional_penalties(llm_snapshot)
         tools_schemas = self._current_tools_schemas() or []
 
-        # [llm] 可观测性日志: 现有 debug 行不带 bot/会话标识, 追溯只能靠时间戳
-        # 反推; 这条 info 版补齐(格式与 [tool]/[inject]/[reply] 对齐, 可直接 grep)。
+        messages = await self._build_messages(bot_id, event, context, bot_config, persona_content)
+        direct_image = _uses_direct_image(messages)
+        request_targets = [primary] if direct_image else targets
+        stream_targets = self._ordered_fallback_targets(request_targets, fallback_enabled)
+        target_index = 0
+        last_target = stream_targets[0]
+        last_error: Exception | None = None
+        transient_failure_seen = False
+        describe_retry = False
+
+        def _stream_params(target: _ChatTarget, request_messages: list[dict[str, Any]]) -> dict[str, Any]:
+            return {
+                "model": target.model,
+                "messages": request_messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "tools": tools_schemas,
+                "tool_choice": "auto",
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                **penalty_kwargs,
+            }
+
+        async def _close_abandoned(stream: Any) -> None:
+            close = getattr(stream, "aclose", None) or getattr(stream, "close", None)
+            if close is None:
+                return
+            try:
+                result = close()
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                # Closing is best effort; never replace the original provider error.
+                pass
+
         logger.info(
             f"[llm] bot={bot_id} chat={self._describe_chat(event)} model={model} "
-            f"msgs={len(messages)} stream=true temp={temperature} "
-            f"tools={len(tools_schemas)}"
+            f"msgs={len(messages)} stream=true temp={temperature} tools={len(tools_schemas)}"
         )
-
         logger.debug(
             f"LLM stream call: model={model}, messages={len(messages)}, "
             f"context_len={len(context)}, max_tokens={max_tokens}, "
             f"penalties={penalty_kwargs or None}"
         )
 
-        try:
-            stream = await client.chat.completions.create(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                tools=tools_schemas,
-                tool_choice="auto",
-                stream=True,
-                stream_options={"include_usage": True},
-                **penalty_kwargs,
-            )
-        except Exception as e:
-            # direct 识图模式下, 主模型不支持视觉会在这里失败: 回退 describe 再试一次。
-            if not _uses_direct_image(messages):
-                logger.error(f"LLM stream call failed: {e}")
-                yield (LLMDiagnostic(f"[LLM 调用失败: {e}]"), True)
-                return
-            logger.warning(f"direct 识图流式请求失败, 回退 describe 重试: {e}")
-            messages = await self._build_messages(
-                bot_id, event, context, bot_config, persona_content, force_describe=True,
-            )
-            try:
-                stream = await client.chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    tools=tools_schemas,
-                    tool_choice="auto",
-                    stream=True,
-                    stream_options={"include_usage": True},
-                    **penalty_kwargs,
-                )
-            except Exception as retry_error:
-                logger.error(f"LLM stream call failed (describe fallback): {retry_error}")
-                yield (LLMDiagnostic(f"[LLM 调用失败: {retry_error}]"), True)
-                return
-
         full_content = ""
         tool_calls_buffer: dict[int, dict] = {}
         got_any_data = False
-        stream_usage = None  # Usage arrives in the final stream chunk
+        stream_usage = None
+        active_target = primary
 
-        async for chunk in stream:
-            # Capture usage from the final chunk (choices may be empty)
-            usage = getattr(chunk, "usage", None)
-            if usage is not None:
-                stream_usage = usage
-            delta = chunk.choices[0].delta if chunk.choices else None
-            if delta is None:
-                continue
-
-            # Accumulate text content
-            if delta.content:
-                got_any_data = True
-                full_content += delta.content
-                yield (delta.content, False)
-
-            # Accumulate tool calls
-            if delta.tool_calls:
-                for tc in delta.tool_calls:
-                    idx = tc.index
-                    if idx not in tool_calls_buffer:
-                        tool_calls_buffer[idx] = {
-                            "id": tc.id or "",
-                            "function_name": tc.function.name or "",
-                            "arguments": tc.function.arguments or "",
-                        }
-                    else:
-                        if tc.id:
-                            tool_calls_buffer[idx]["id"] = tc.id
-                        if tc.function and tc.function.name:
-                            tool_calls_buffer[idx]["function_name"] = tc.function.name
-                        if tc.function and tc.function.arguments:
-                            tool_calls_buffer[idx]["arguments"] += tc.function.arguments
+        # Open and consume the initial stream.  Iterator failures are handled
+        # exactly like create failures, but only while no visible delta escaped.
+        while True:
+            if target_index >= len(stream_targets):
+                error = last_error or RuntimeError("provider stream failed")
+                yield (self._fallback_diagnostic(last_target, error), True)
+                return
+            target = stream_targets[target_index]
+            last_target = target
+            stream = None
+            try:
+                request_target = self._fallback_request_target(target, fallback_enabled)
+                stream = await request_target.client.chat.completions.create(
+                    **_stream_params(request_target, messages)
+                )
+                full_content = ""
+                tool_calls_buffer = {}
+                stream_usage = None
+                got_any_data = False
+                async for chunk in stream:
+                    usage = getattr(chunk, "usage", None)
+                    if usage is not None:
+                        stream_usage = usage
+                    delta = chunk.choices[0].delta if chunk.choices else None
+                    if delta is None:
+                        continue
+                    if delta.content:
+                        got_any_data = True
+                        full_content += delta.content
+                        yield (delta.content, False)
+                    if delta.tool_calls:
+                        for tc in delta.tool_calls:
+                            idx = tc.index
+                            if idx not in tool_calls_buffer:
+                                tool_calls_buffer[idx] = {
+                                    "id": tc.id or "",
+                                    "function_name": tc.function.name or "",
+                                    "arguments": tc.function.arguments or "",
+                                }
+                            else:
+                                if tc.id:
+                                    tool_calls_buffer[idx]["id"] = tc.id
+                                if tc.function and tc.function.name:
+                                    tool_calls_buffer[idx]["function_name"] = tc.function.name
+                                if tc.function and tc.function.arguments:
+                                    tool_calls_buffer[idx]["arguments"] += tc.function.arguments
+                active_target = target
+                break
+            except Exception as error:
+                if stream is not None:
+                    await _close_abandoned(stream)
+                kind, status, retryable = self._note_fallback_failure(
+                    target, error, fallback_enabled, cooldown_seconds,
+                )
+                last_error = error
+                transient_failure_seen = transient_failure_seen or retryable
+                # Direct image mode has one deliberately narrow fallback: rebuild
+                # a text-only request on the same provider/model.
+                if direct_image and not describe_retry and not got_any_data:
+                    describe_retry = True
+                    messages = await self._build_messages(
+                        bot_id, event, context, bot_config, persona_content,
+                        force_describe=True,
+                    )
+                    direct_image = False
+                    stream_targets = [primary]
+                    target_index = 0
+                    logger.warning(
+                        "direct 识图流式请求失败, 回退 describe 重试 provider={} kind={} status={}",
+                        target.provider_id or "default", kind, status,
+                    )
+                    continue
+                if (
+                    not got_any_data and fallback_enabled and retryable
+                    and target_index + 1 < len(stream_targets)
+                ):
+                    target_index += 1
+                    # Never leak a partial tool-call buffer to the next provider.
+                    full_content = ""
+                    tool_calls_buffer = {}
+                    stream_usage = None
+                    continue
+                yield (self._fallback_diagnostic(target, error), True)
+                return
 
         if stream_usage is not None:
             await self._record_usage(
-                model, stream_usage, bot_id, event,
+                active_target.model, stream_usage, bot_id, event,
                 module="chat", kind="stream",
             )
 
-        # After stream ends, execute tool calls if any:
-        # 工具结果作为 tool 消息回传 LLM 后进入多轮 follow-up:
-        # 模型可能在看工具结果后继续调用工具(如搜索为空时换关键词再搜),
-        # 因此循环处理 tool_calls 直到模型给出文本或达到轮次上限。
+        # After stream ends, execute tool calls if any. Follow-ups deliberately
+        # stay on the provider/model that produced the successful tool call.
         max_tool_rounds = 4
         tool_round = 0
         while tool_calls_buffer:
-            # 达到轮次上限后不再提供工具, 强制模型基于已有工具结果给出文本回答。
             final_round = tool_round >= max_tool_rounds
             if final_round:
                 logger.warning(
@@ -801,7 +1121,7 @@ class LLMService:
                 "tool_calls": [
                     {"id": tc_data.get("id") or f"call_{idx}", "type": "function",
                      "function": {"name": tc_data.get("function_name", ""),
-                                  "arguments": tc_data.get("arguments", "{}")}}
+                                  "arguments": tc_data.get("arguments", "{}")} }
                     for idx, tc_data in sorted(tool_calls_buffer.items())
                 ],
             })
@@ -816,22 +1136,24 @@ class LLMService:
                     "content": result,
                 })
             full_content = ""
+            tool_calls_buffer = {}
+            follow_params: dict[str, Any] = {
+                "model": active_target.model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            if not final_round:
+                follow_params["tools"] = tools_schemas
+                follow_params["tool_choice"] = "auto"
+            stream2 = None
+            got_final = False
+            stream2_usage = None
+            follow_error: Exception | None = None
             try:
-                follow_params: dict[str, Any] = {
-                    "model": model,
-                    "messages": messages,
-                    "temperature": temperature,
-                    "max_tokens": max_tokens,
-                    "stream": True,
-                    "stream_options": {"include_usage": True},
-                }
-                if not final_round:
-                    follow_params["tools"] = self._current_tools_schemas()
-                    follow_params["tool_choice"] = "auto"
-                stream2 = await client.chat.completions.create(**follow_params)
-                got_final = False
-                stream2_usage = None
-                tool_calls_buffer = {}
+                stream2 = await active_target.client.chat.completions.create(**follow_params)
                 async for chunk in stream2:
                     usage = getattr(chunk, "usage", None)
                     if usage is not None:
@@ -859,70 +1181,84 @@ class LLMService:
                                     tool_calls_buffer[idx]["function_name"] = tc.function.name
                                 if tc.function and tc.function.arguments:
                                     tool_calls_buffer[idx]["arguments"] += tc.function.arguments
-                if stream2_usage is not None:
-                    await self._record_usage(
-                        model, stream2_usage, bot_id, event,
-                        module="chat", kind="tool_follow_up",
-                    )
-                if got_final and not tool_calls_buffer:
+            except Exception as error:
+                follow_error = error
+                if stream2 is not None:
+                    await _close_abandoned(stream2)
+                kind, status, _ = self._note_fallback_failure(
+                    active_target, error, False, 0,
+                )
+                logger.error(
+                    "LLM tool-follow stream failed provider={} kind={} status={}",
+                    active_target.provider_id or "default", kind, status,
+                )
+            if follow_error is not None:
+                yield (self._fallback_diagnostic(active_target, follow_error), True)
+                return
+            if stream2_usage is not None:
+                await self._record_usage(
+                    active_target.model, stream2_usage, bot_id, event,
+                    module="chat", kind="tool_follow_up",
+                )
+            if got_final and not tool_calls_buffer:
+                yield ("", True)
+                return
+            if tool_calls_buffer:
+                continue
+
+            # Some gateways return an empty follow-up SSE stream. Retry once as
+            # non-stream on the same active target, preserving the old behavior.
+            logger.warning("LLM tool-follow stream returned NO content; retrying non-stream")
+            try:
+                retry_params: dict[str, Any] = {
+                    "model": active_target.model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                    "stream": False,
+                }
+                if not final_round:
+                    retry_params["tools"] = tools_schemas
+                    retry_params["tool_choice"] = "auto"
+                response3 = await active_target.client.chat.completions.create(**retry_params)
+                choice3 = response3.choices[0] if response3.choices else None
+                await self._record_usage(
+                    active_target.model, getattr(response3, "usage", None), bot_id, event,
+                    module="chat", kind="tool_follow_up_retry",
+                )
+                retry_tool_calls = getattr(choice3.message, "tool_calls", None) if choice3 else None
+                if retry_tool_calls and not final_round:
+                    tool_calls_buffer = {
+                        idx: {"id": tc.id or "", "function_name": tc.function.name,
+                              "arguments": tc.function.arguments or ""}
+                        for idx, tc in enumerate(retry_tool_calls)
+                    }
+                    continue
+                fallback_text = (choice3.message.content or "") if choice3 else ""
+                if fallback_text:
+                    yield (fallback_text, False)
                     yield ("", True)
                     return
-                if tool_calls_buffer:
-                    # 模型要求继续调用工具 → 进入下一轮
-                    continue
-                # 流为空(无文本无工具调用) → 非流式重试一次
-                logger.warning("LLM tool-follow stream returned NO content; retrying non-stream")
-                try:
-                    retry_params: dict[str, Any] = {
-                        "model": model,
-                        "messages": messages,
-                        "temperature": temperature,
-                        "max_tokens": max_tokens,
-                        "stream": False,
-                    }
-                    if not final_round:
-                        retry_params["tools"] = self._current_tools_schemas()
-                        retry_params["tool_choice"] = "auto"
-                    response3 = await client.chat.completions.create(**retry_params)
-                    choice3 = response3.choices[0] if response3.choices else None
-                    await self._record_usage(
-                        model, getattr(response3, "usage", None), bot_id, event,
-                        module="chat", kind="tool_follow_up_retry",
-                    )
-                    retry_tool_calls = getattr(choice3.message, "tool_calls", None) if choice3 else None
-                    if retry_tool_calls and not final_round:
-                        # 模型在非流式重试中仍要求调用工具 → 交给下一轮循环
-                        tool_calls_buffer = {
-                            idx: {"id": tc.id or "", "function_name": tc.function.name,
-                                  "arguments": tc.function.arguments or ""}
-                            for idx, tc in enumerate(retry_tool_calls)
-                        }
-                        continue
-                    fallback_text = (choice3.message.content or "") if choice3 else ""
-                    if fallback_text:
-                        yield (fallback_text, False)
-                        yield ("", True)
-                        return
-                except Exception as e:
-                    logger.warning(f"LLM tool-follow non-stream retry failed: {e}")
-                yield (LLMDiagnostic("[工具调用完成，但模型未返回文本]"), True)
+            except Exception as error:
+                kind, status, _ = self._note_fallback_failure(active_target, error, False, 0)
+                logger.warning(
+                    "LLM tool-follow non-stream retry failed provider={} kind={} status={}",
+                    active_target.provider_id or "default", kind, status,
+                )
+                yield (self._fallback_diagnostic(active_target, error), True)
                 return
-            except Exception as e:
-                logger.error(f"LLM stream call failed (after tools): {e}")
-                yield (LLMDiagnostic(f"[LLM 调用失败: {e}]"), True)
-                return
+            yield (LLMDiagnostic("[工具调用完成，但模型未返回文本]"), True)
+            return
 
-        # Empty stream guard: some gateways return 0 chunks for unsupported
-        # max_tokens / model combos — surface the problem instead of staying silent
         if not got_any_data:
             logger.warning(
-                f"LLM stream returned NO data (model={model}, max_tokens={max_tokens}) — "
+                f"LLM stream returned NO data (model={active_target.model}, max_tokens={max_tokens}) — "
                 "gateway may not support this combo"
             )
             yield (LLMDiagnostic("[模型未返回内容——请检查 max_tokens 或模型配置]"), True)
             return
 
-        yield ("", True)  # Signal completion with no extra text
+        yield ("", True)
 
     # ── Token usage tracking (web panel stats) ─────────────────
 
@@ -1274,10 +1610,22 @@ class LLMService:
         Prompt 要求 LLM 自行抉择: 先全局概要, 再对最重要的轮次(≤5)逐轮浓缩。
         失败返回 None(调用方降级为直接裁剪)。
         """
-        client, model, _ = self._resolve_chat_target(None)
-        if not self._available or client is None:
+        llm_snapshot = deepcopy(self._cfg.llm)
+        provider_clients_snapshot = dict(getattr(self, "_provider_clients", {}) or {})
+        role_identities_snapshot = dict(getattr(self, "_client_identities", {}) or {})
+        fallback_enabled, cooldown_seconds = self._fallback_policy(llm_snapshot)
+        primary = self._resolve_role_target(
+            "chat", llm_snapshot, None,
+            provider_clients=provider_clients_snapshot,
+            role_identities=role_identities_snapshot,
+        )
+        if not self._available or primary.client is None:
             logger.warning("LLM 未配置, 上下文总结不可用(直接裁剪)")
             return None
+        targets = self._fallback_targets(
+            primary, "chat", llm_snapshot, provider_clients_snapshot,
+            fallback_enabled,
+        )
         lines = []
         for e in entries:
             role = e.get("role", "user")
@@ -1300,25 +1648,35 @@ class LLMService:
             "3. 总长度不超过 800 字, 使用简洁中文, 不要使用 markdown 标题\n\n"
             "对话内容:\n" + "\n".join(lines)
         )
-        try:
-            resp = await client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": "你是对话压缩助手。"},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=float(getattr(self._cfg.llm, "summarize_temperature", 0.3)),
-                max_tokens=int(getattr(self._cfg.llm, "summarize_max_tokens", 4096)),
+        params = {
+            "messages": [
+                {"role": "system", "content": "你是对话压缩助手。"},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": float(getattr(llm_snapshot, "summarize_temperature", 0.3)),
+            "max_tokens": int(getattr(llm_snapshot, "summarize_max_tokens", 4096)),
+        }
+        resp, target, error = await self._request_with_fallback(
+            targets,
+            lambda candidate: candidate.client.chat.completions.create(
+                model=candidate.model, **params,
+            ),
+            fallback_enabled, cooldown_seconds,
+        )
+        if error is not None or resp is None:
+            kind, status, _ = self._fallback_error(error or RuntimeError("summary failed"))
+            logger.warning(
+                "上下文总结失败 provider={} kind={} status={}",
+                target.provider_id or "default", kind, status,
             )
-            await self._record_usage(
-                model, getattr(resp, "usage", None),
-                "", None, module="summary", kind="summary",
-            )
-            text = (resp.choices[0].message.content or "").strip()
-            return text or None
-        except Exception as e:
-            logger.warning(f"上下文总结失败: {e}")
             return None
+        await self._record_usage(
+            target.model, getattr(resp, "usage", None),
+            "", None, module="summary", kind="summary",
+        )
+        choices = getattr(resp, "choices", None) or []
+        text = (choices[0].message.content or "").strip() if choices else ""
+        return text or None
 
     async def complete_text(
         self,
@@ -1333,29 +1691,49 @@ class LLMService:
 
         复用 chat 模型; 失败返回空串(调用方自行降级), 不抛异常。
         """
-        client, model, _ = self._resolve_chat_target(None)
-        if not self._available or client is None:
+        llm_snapshot = deepcopy(self._cfg.llm)
+        provider_clients_snapshot = dict(getattr(self, "_provider_clients", {}) or {})
+        role_identities_snapshot = dict(getattr(self, "_client_identities", {}) or {})
+        fallback_enabled, cooldown_seconds = self._fallback_policy(llm_snapshot)
+        primary = self._resolve_role_target(
+            "chat", llm_snapshot, None,
+            provider_clients=provider_clients_snapshot,
+            role_identities=role_identities_snapshot,
+        )
+        if not self._available or primary.client is None:
             logger.warning("LLM 未配置, complete_text 不可用")
             return ""
+        targets = self._fallback_targets(
+            primary, "chat", llm_snapshot, provider_clients_snapshot,
+            fallback_enabled,
+        )
         messages: list[dict[str, str]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
-        try:
-            resp = await client.chat.completions.create(
-                model=model,
+        resp, target, error = await self._request_with_fallback(
+            targets,
+            lambda candidate: candidate.client.chat.completions.create(
+                model=candidate.model,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
+            ),
+            fallback_enabled, cooldown_seconds,
+        )
+        if error is not None or resp is None:
+            kind, status, _ = self._fallback_error(error or RuntimeError("completion failed"))
+            logger.warning(
+                "complete_text 调用失败(module={}) provider={} kind={} status={}",
+                module, target.provider_id or "default", kind, status,
             )
-            await self._record_usage(
-                model, getattr(resp, "usage", None),
-                "", None, module=module, kind="complete",
-            )
-            return (resp.choices[0].message.content or "").strip()
-        except Exception as e:
-            logger.warning(f"complete_text 调用失败(module={module}): {e}")
             return ""
+        await self._record_usage(
+            target.model, getattr(resp, "usage", None),
+            "", None, module=module, kind="complete",
+        )
+        choices = getattr(resp, "choices", None) or []
+        return (choices[0].message.content or "").strip() if choices else ""
 
     async def analyze_emotion(self, prompt: str, model: str | None = None) -> str | None:
         """情感专家分析(二次 LLM; 独立 emotion 模型可配, 缺省回退 chat 模型)。
@@ -1363,30 +1741,57 @@ class LLMService:
         model: 按次指定模型(队列积压时的快速模型 burst); 留空用配置的 emotion_model。
         失败/未配置返回 None, 调用方(EmotionExpert)自行降级。
         """
-        emotion_client, emotion_provider_id = self._resolve_role("emotion", None)
-        if emotion_client is None:
+        llm_snapshot = deepcopy(self._cfg.llm)
+        provider_clients_snapshot = dict(getattr(self, "_provider_clients", {}) or {})
+        role_identities_snapshot = dict(getattr(self, "_client_identities", {}) or {})
+        fallback_enabled, cooldown_seconds = self._fallback_policy(llm_snapshot)
+        target = self._resolve_role_target(
+            "emotion", llm_snapshot, None,
+            provider_clients=provider_clients_snapshot,
+            role_identities=role_identities_snapshot,
+            model_override=model or "",
+        )
+        # Preserve existing emotion model precedence: explicit per-call model,
+        # configured emotion model, provider default, then chat model.
+        chosen_model = (
+            model or llm_snapshot.emotion_model
+            or target.model or llm_snapshot.chat_model
+        )
+        target = _ChatTarget(target.client, chosen_model, target.provider_id, target.identity)
+        if target.client is None:
             return None
-        # 模型优先级: 调用方指定 > emotion_model > 提供商默认模型 > chat 模型
-        model = model or self._cfg.llm.emotion_model
-        if not model and emotion_provider_id:
-            spec = self._provider_specs(self._cfg.llm).get(emotion_provider_id) or {}
-            model = spec.get("default_model") or ""
-        model = model or self._cfg.llm.chat_model
-        try:
-            resp = await emotion_client.chat.completions.create(
-                model=model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=float(getattr(self._cfg.llm, "emotion_temperature", 0.3)),
-                max_tokens=int(getattr(self._cfg.llm, "emotion_max_tokens", 512)),
+        targets = self._fallback_targets(
+            target, "emotion", llm_snapshot, provider_clients_snapshot,
+            fallback_enabled,
+        )
+        params = {
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": float(getattr(llm_snapshot, "emotion_temperature", 0.3)),
+            "max_tokens": int(getattr(llm_snapshot, "emotion_max_tokens", 512)),
+        }
+        # No cross-provider capability declaration exists for emotion. Keep the
+        # SDK's existing in-provider retry behavior rather than disabling it with
+        # app-managed fallback when the candidate list contains only this provider.
+        resp, active_target, error = await self._request_with_fallback(
+            targets,
+            lambda candidate: candidate.client.chat.completions.create(
+                model=candidate.model, **params,
+            ),
+            False, 0,
+        )
+        if error is not None or resp is None:
+            kind, status, _ = self._fallback_error(error or RuntimeError("emotion failed"))
+            logger.warning(
+                "情感分析 LLM 调用失败 provider={} kind={} status={}",
+                active_target.provider_id or "default", kind, status,
             )
-            await self._record_usage(
-                model, getattr(resp, "usage", None),
-                "", None, module="emotion", kind="emotion",
-            )
-            return (resp.choices[0].message.content or "").strip() or None
-        except Exception as e:
-            logger.warning(f"情感分析 LLM 调用失败: {e}")
             return None
+        await self._record_usage(
+            active_target.model, getattr(resp, "usage", None),
+            "", None, module="emotion", kind="emotion",
+        )
+        choices = getattr(resp, "choices", None) or []
+        return (choices[0].message.content or "").strip() or None if choices else None
 
     def _usage_totals_fresh(self, offset: int = 0) -> dict[str, Any]:
         return {

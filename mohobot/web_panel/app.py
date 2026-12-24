@@ -1142,14 +1142,27 @@ class WebPanel:
                 "chat_provider": cfg.llm.chat_provider,
                 "vision_provider": cfg.llm.vision_provider,
                 "emotion_provider": cfg.llm.emotion_provider,
+                "fallback": {
+                    "enabled": cfg.llm.fallback.enabled,
+                    "cooldown_seconds": cfg.llm.fallback.cooldown_seconds,
+                },
             }
 
         @app.put("/api/providers")
         async def update_providers(request: Request, body: ConfigUpdateRequest):
             await _require_auth(request)
-            from mohobot.models.config import GlobalConfig, _normalize_providers
+            from mohobot.models.config import GlobalConfig, _normalize_providers, _normalize_llm_fallback
             cfg = GlobalConfig.load(self._config_path)
             data = body.data or {}
+            if "fallback" in data:
+                if not isinstance(data["fallback"], dict):
+                    raise HTTPException(status_code=400, detail="fallback 必须是对象")
+                current = cfg.llm.fallback
+                incoming = data["fallback"]
+                cfg.llm.fallback = _normalize_llm_fallback({
+                    "enabled": incoming.get("enabled", current.enabled),
+                    "cooldown_seconds": incoming.get("cooldown_seconds", current.cooldown_seconds),
+                })
             if "providers" in data:
                 incoming = data.get("providers")
                 if not isinstance(incoming, list):
