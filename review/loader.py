@@ -607,14 +607,17 @@ class MohobotData:
     方法均为同步纯函数; 内部线程锁保护, 允许调用方用线程池并发执行。
     cache_path 传入时启用按文件的 SQLite 持久化(重启免冷解析)。
 
-    内存模型(issue #236): 冷摘要只有标量元数据(不含搜索全文、身份集合或去重
-    键集合); 行与身份集合随热索引加载、受预算约束并在淘汰时释放, 超过 _HOT_ROW_BUDGET 行或 _HOT_FILE_BUDGET 个文件后淘汰最近最少
+    内存模型(issue #236): 冷摘要只有标量元数据(不含搜索全文、身份集合或
+    去重键集合); 行与身份集合随热索引加载、受预算约束并在淘汰时释放; 预算
+    约束入口返回后的常驻索引, 单次全量解析/返回整会话列表的瞬时峰值仍随该
+    文件或会话大小增长, 超过 _HOT_ROW_BUDGET 行或 _HOT_FILE_BUDGET 个文件后淘汰最近最少
     使用的一个, 单文件自身超过行预算时也在每次入口用完即卸载。淘汰前该
     文件的增量必然已落盘(没有缓存库时下次重新解析 history), 所以"行不在
     内存"不等于解析结果丢失。
     """
 
-    # 行(含待定引用行)与热文件数的上限: 超出后按最近最少使用淘汰
+    # 行(含待定引用行)与热文件数的常驻上限(入口返回后; 单次全量解析/返回整会话
+    # 列表的瞬时峰值随该文件或会话大小增长, 不在此预算内)
     _HOT_ROW_BUDGET = 120_000
     _HOT_FILE_BUDGET = 16
     # 缓存格式版本见 cache_store.SCHEMA_VERSION。v13 及以前的单文件 JSON
@@ -640,6 +643,8 @@ class MohobotData:
         self._writer_id = uuid.uuid4().hex
         self._next_local_version = 0
         self._tombstone_revisions: dict[str, int] = {}
+        self._init_lock = threading.Lock()
+        self._writing: Counter = Counter()  # 正在提交但尚未确认的缓存路径
         self._file_cache: dict[str, _FileIndex] = {}     # path -> _FileIndex
         self._meta_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
         self._imgmap_cache: tuple[float, dict] | None = None
@@ -670,56 +675,68 @@ class MohobotData:
     def _ensure_cache_loaded(self) -> None:
         """首次使用时打开缓存库, 只载入各文件的元数据与摘要(不含行)。
 
-        缓存库不可用或内容损坏时整库作废并从 history 冷解析重建(缓存可再生);
-        路径不合法的条目从库里删掉, 不让它参与后续解析。
+        单飞初始化: 其他请求等待缓存就绪后再解析/标脏, 避免初始化窗口内
+        漏记 dirty。缓存库不可用或内容损坏时整库作废并从 history 冷解析重建。
         """
         if self._cache_loaded:
             return
-        self._cache_loaded = True
-        if self._cache_path is None:
-            return
-        store = LoaderCacheStore(self._cache_path)
-        entries: dict[str, dict[str, Any]] | None = None
-        for attempt in range(2):
-            try:
-                store.open()
-                entries = store.load_files()
-                tombstones = store.load_tombstones()
-                break
-            except CacheStoreError:
-                # 头部/版本/表结构或行级摘要损坏: 关闭并删除整库后重建一次。
-                store.discard()
-                store = LoaderCacheStore(self._cache_path)
-        if entries is None:
-            store.close()
-            return
-        rejected: list[str] = []
-        for rel, entry in entries.items():
-            try:
-                path = self._restored_history_path(rel)
-            except (InvalidSessionKey, OSError):
-                rejected.append(rel)
-                continue
-            idx = _FileIndex()
-            if entry.get("config_digest") != self._config_digest:
-                # admins 变更: 旧免检摘要作废; 保留路径占位, 由首次读取/搜索
-                # 触发冷解析重建(包括不在列表扫描范围内的存量布局)。
-                rejected.append(rel)
+        with self._init_lock:
+            if self._cache_loaded:
+                return
+            if self._cache_path is None:
+                self._cache_loaded = True
+                return
+            store = LoaderCacheStore(self._cache_path)
+            entries: dict[str, dict[str, Any]] | None = None
+            tombstones: dict[str, int] = {}
+            for _attempt in range(2):
+                entries = None
+                tombstones = {}
+                try:
+                    store.open()
+                    with store.read_snapshot():
+                        loaded_entries = store.load_files()
+                        loaded_tombstones = store.load_tombstones()
+                        store.max_revision()  # 校验 meta 全局 revision 计数器
+                    entries = loaded_entries
+                    tombstones = loaded_tombstones
+                    break
+                except (CacheStoreError, ValueError, TypeError, KeyError):
+                    # 头部/版本/表结构、摘要或墓碑损坏: 关闭整库后重试一次。
+                    store.discard()
+                    store = LoaderCacheStore(self._cache_path)
+            if entries is None:
+                store.close()
+                self._cache_loaded = True
+                return
+            rejected: list[str] = []
+            for rel, entry in entries.items():
+                try:
+                    path = self._restored_history_path(rel)
+                except (InvalidSessionKey, OSError):
+                    rejected.append(rel)
+                    continue
+                idx = _FileIndex()
+                if entry.get("config_digest") != self._config_digest:
+                    # admins 变更: 旧免检摘要作废; 保留路径占位, 由首次读取/搜索
+                    # 触发冷解析重建(包括不在列表扫描范围内的存量布局)。
+                    rejected.append(rel)
+                    self._file_cache[str(path)] = idx
+                    continue
+                try:
+                    idx.apply_summary(entry)
+                except (InvalidSessionKey, OSError, TypeError, ValueError):
+                    rejected.append(rel)
+                    continue
                 self._file_cache[str(path)] = idx
-                continue
-            try:
-                idx.apply_summary(entry)
-            except (InvalidSessionKey, OSError, TypeError, ValueError):
-                rejected.append(rel)
-                continue
-            self._file_cache[str(path)] = idx
-        self._store = store
-        self._tombstone_revisions.update(tombstones)
-        if rejected:
-            try:
-                store.delete_entries(rejected)
-            except CacheStoreError:
-                pass
+            self._store = store
+            self._tombstone_revisions.update(tombstones)
+            if rejected:
+                try:
+                    store.delete_entries(rejected)
+                except CacheStoreError:
+                    pass
+            self._cache_loaded = True
 
     def _entry_for_cache(self, idx: _FileIndex, key: str) -> dict[str, Any]:
         entry = idx.to_cache(self._rel(key))
@@ -733,6 +750,11 @@ class MohobotData:
     def _rel(self, path: str | Path) -> str:
         """缓存库的条目键: 相对 data 目录的正斜杠路径。"""
         return Path(path).relative_to(self.data_dir).as_posix()
+
+    def _is_uncommitted(self, key: str) -> bool:
+        """内存有未提交修改，或正在写盘尚未提交: 读请求必须使用内存行。"""
+        path = str(key)
+        return path in self._dirty or self._writing.get(path, 0) > 0
 
     def _mark_dirty(self, key: str) -> None:
         if self._store is not None:
@@ -1054,9 +1076,9 @@ class MohobotData:
     def _save_cache(self, force: bool = False) -> None:
         """把有增量的文件写入缓存库: 锁内只做快照(行字段复制), 写盘在锁外。
 
-        快照期间又被标脏的文件留在 _dirty 里下次再写; 写失败保留重试; CAS
-        冲突时按当前 history 刷新被拒条目、更新基线 revision 并有限重试,
-        不会静默丢弃 dirty path。
+        写盘期间路径留在 _writing, 读/分类/搜索仍用内存行; 提交成功清分类缓存;
+        写失败保留重试; CAS 冲突按当前 history 刷新被拒条目、更新基线 revision
+        并有限重试, 不静默丢弃 dirty path。
         """
         store = self._store
         if store is None:
@@ -1068,28 +1090,40 @@ class MohobotData:
                 if attempt == 0 and not force and time.time() - self._last_save < self._SAVE_MIN_INTERVAL:
                     return
                 paths, self._dirty = self._dirty, set()
-                snapshot = []
+                snapshot: list[tuple[str, dict[str, Any]]] = []
                 for path in sorted(paths):
                     idx = self._file_cache.get(path)
                     if idx is None or not idx.loaded:
                         continue  # 已删除(库内同步删除)或尚未加载
                     try:
-                        snapshot.append(self._entry_for_cache(idx, path))
+                        entry = self._entry_for_cache(idx, path)
                     except ValueError:
                         continue
+                    snapshot.append((path, entry))
+                    self._writing[path] += 1
                 self._last_save = time.time()
             if not snapshot:
                 return
             try:
-                rejected = store.write_entries(snapshot)
+                rejected = store.write_entries([entry for _path, entry in snapshot])
             except CacheStoreError:
                 with self._lock:
+                    for path, _entry in snapshot:
+                        self._writing[path] -= 1
+                        if self._writing[path] <= 0:
+                            del self._writing[path]
                     self._dirty.update(paths)  # 写失败 → 留到下次重试
                 return
-            if not rejected:
-                return
             with self._lock:
-                self._refresh_rejected_locked(rejected)
+                self._pending_cache = None  # 提交后使阻塞期间的分类结果失效
+                if rejected:
+                    self._refresh_rejected_locked(rejected)
+                for path, _entry in snapshot:
+                    self._writing[path] -= 1
+                    if self._writing[path] <= 0:
+                        del self._writing[path]
+                if not rejected:
+                    return
 
     # ── 目录工具 ─────────────────────────────────────────────
 
@@ -1346,8 +1380,9 @@ class MohobotData:
                 return idx
             if not idx.loaded:
                 # 冷索引: 有缓存则恢复行(与已存元数据一致), 再走下面的身份校验;
-                # 没有可用缓存则回到"从未解析", 由全量重读重建。
-                if self._restore_rows(idx, key):
+                # 没有可用缓存则回到"从未解析", 由全量重读重建。未提交/正在
+                # 写盘的路径不能从旧 SQLite 快照恢复, 直接从当前 history 重建。
+                if not self._is_uncommitted(key) and self._restore_rows(idx, key):
                     if unchanged:
                         self._touch(idx)
                         self._evict_locked(keep=idx)
@@ -1955,15 +1990,15 @@ class MohobotData:
         """按盘上身份表或按需行计算 (normal, abnormal, unreviewed), 冷摘要不驻留身份集合。"""
         total = idx.distinct_total()
         store = self._store
-        if store is not None and path_str not in self._dirty:
+        if store is not None and not self._is_uncommitted(path_str):
             try:
                 rel = self._rel(path_str)
-                found = store.identity_presence(rel, list(states))
-                exempt_ids = store.exempt_identities(rel, self._exempt_uids)
+                result = store.identity_sets(rel, list(states), self._exempt_uids)
             except (CacheStoreError, ValueError):
                 self._invalidate_cache_store()
             else:
-                if found is not None and exempt_ids is not None:
+                if result is not None:
+                    found, exempt_ids = result
                     normal = abnormal = other = 0
                     for identity in found:
                         status = states[identity].get("status")
@@ -2023,7 +2058,7 @@ class MohobotData:
                              merged_group: bool, sk: str,
                              states: dict[str, dict[str, Any]]) -> int:
         store = self._store
-        if store is not None and path_str not in self._dirty:
+        if store is not None and not self._is_uncommitted(path_str):
             try:
                 rel = self._rel(path_str)
                 identities = store.exempt_identities(rel, self._exempt_uids)
@@ -2113,7 +2148,7 @@ class MohobotData:
                 if idx is None:
                     continue
                 rel = self._rel(path_str)
-                if path_str in self._dirty:
+                if self._is_uncommitted(path_str):
                     candidate = (not idx.loaded) or any(
                         ql in row["text"].lower() for row in idx.rows
                     )
@@ -2133,6 +2168,14 @@ class MohobotData:
                     continue
                 loaded_idx: _FileIndex | None = idx if idx.loaded else None
                 if idx.loaded:
+                    rows = idx.rows
+                elif self._is_uncommitted(path_str):
+                    # 未提交/写盘中的路径不能读旧 SQLite 快照:
+                    # 丢弃冷摘要后从当前 history 解析。
+                    idx = self._read_file_index(Path(path_str))
+                    if not idx or not idx.loaded:
+                        continue
+                    loaded_idx = idx
                     rows = idx.rows
                 else:
                     # 冷文件: 只把已发布的行读出来, 不恢复消息 ID/引用索引;

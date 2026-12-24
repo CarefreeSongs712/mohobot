@@ -8,6 +8,9 @@
 - ``load_entry`` 在文件需要增量解析时才读出该文件的完整索引, ``load_rows``
   只读已发布的行(搜索用), ``identity_presence``/``exempt_identities`` 按
   SQLite ``identities`` 表回答分类与免检身份查询, 不需要把身份集合装入内存;
+- 多语句读取固定在同一个 SQLite 只读事务快照中 (``read_snapshot`` 可跨
+  ``load_files``/``load_tombstones``), 身份表 ``identities`` 另带摘要随
+  files 摘要校验, 缺行或篡改会抛 ``CacheStoreError`` 触发作废冷恢复;
 - ``write_entries`` 在 BEGIN IMMEDIATE 事务中按持久化数据库 revision 与
   writer UUID/本地单调版本做 compare-and-set, 旧背景快照不能覆盖更新的
   写入, 返回被拒 path 的当前 revision 供 loader 刷新后有限重试; 删除写墓碑
@@ -27,10 +30,11 @@ import json
 import os
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _TABLES = ("files", "cache_rows", "bot_mids", "identities", "meta")
@@ -38,7 +42,7 @@ _FILE_COLUMNS = (
     "id", "path", "mtime", "mtime_ns", "ctime_ns", "change_ns", "size", "offset",
     "inode", "tail_anchor", "head_anchor", "prefix_digest", "bots",
     "bot_self_ids", "summary", "mid_ids", "search_text", "revision",
-    "writer_id", "local_version", "config_digest", "deleted",
+    "writer_id", "local_version", "config_digest", "identities_digest", "deleted",
     "files_digest", "published_digest", "rows_digest",
 )
 _DELETED_INDEX = _FILE_COLUMNS.index("deleted")
@@ -62,7 +66,8 @@ _SCHEMA = (
     "bots TEXT NOT NULL, bot_self_ids TEXT NOT NULL, summary TEXT NOT NULL, "
     "mid_ids BLOB NOT NULL, search_text TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, "
     "writer_id TEXT NOT NULL DEFAULT '', local_version INTEGER NOT NULL DEFAULT 0, "
-    "config_digest TEXT NOT NULL DEFAULT '', deleted INTEGER NOT NULL DEFAULT 0, "
+    "config_digest TEXT NOT NULL DEFAULT '', identities_digest TEXT NOT NULL DEFAULT '', "
+    "deleted INTEGER NOT NULL DEFAULT 0, "
     "files_digest TEXT NOT NULL DEFAULT '', published_digest TEXT NOT NULL DEFAULT '', "
     "rows_digest TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS cache_rows ("
@@ -130,7 +135,7 @@ class LoaderCacheStore:
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
 
     # ── 打开 / 版本 ──────────────────────────────────────────
@@ -340,7 +345,7 @@ class LoaderCacheStore:
                 raise CacheStoreError("缓存条目 config_digest 非法")
             if type(entry["deleted"]) is not int or entry["deleted"] not in (0, 1):
                 raise CacheStoreError("缓存条目 deleted 非法")
-            for key in ("files_digest", "published_digest", "rows_digest"):
+            for key in ("files_digest", "published_digest", "rows_digest", "identities_digest"):
                 value = entry[key]
                 if not isinstance(value, str):
                     raise CacheStoreError(f"缓存条目 {key} 非法")
@@ -385,14 +390,46 @@ class LoaderCacheStore:
         row = conn.execute("SELECT id FROM files WHERE path = ?", (path,)).fetchone()
         return int(row[0]) if row else None
 
+    @contextmanager
+    def _read_tx(self):
+        conn = self._conn
+        if conn is None:
+            raise CacheStoreError("缓存库未打开")
+        outer = conn.in_transaction
+        if not outer:
+            try:
+                conn.execute("BEGIN")
+            except sqlite3.Error as exc:
+                raise CacheStoreError(f"缓存库读事务失败: {exc}") from exc
+        try:
+            yield conn
+        except BaseException:
+            if not outer:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+            raise
+        else:
+            if not outer:
+                try:
+                    conn.commit()
+                except sqlite3.Error as exc:
+                    raise CacheStoreError(f"缓存库读事务提交失败: {exc}") from exc
+
+    @contextmanager
+    def read_snapshot(self):
+        """把多次缓存读取固定在同一个 SQLite 只读事务快照中。"""
+        with self._lock:
+            with self._read_tx():
+                yield
+
     def load_files(self) -> dict[str, dict[str, Any]]:
         """全部有效条目的元数据与摘要(不含行、搜索全文与身份集合)。"""
         columns = ", ".join(_FILE_COLUMNS)
-        with self._lock:
-            if self._conn is None:
-                raise CacheStoreError("缓存库未打开")
+        with self._lock, self._read_tx() as conn:
             try:
-                cursor = self._conn.execute(
+                cursor = conn.execute(
                     f"SELECT {columns} FROM files WHERE deleted = 0"
                 )
                 entries: dict[str, dict[str, Any]] = {}
@@ -410,18 +447,21 @@ class LoaderCacheStore:
 
     def load_tombstones(self) -> dict[str, int]:
         """{已删除路径: 墓碑 revision}, 供新 writer 以最新 revision 作为 CAS 基线。"""
-        with self._lock:
-            if self._conn is None:
-                raise CacheStoreError("缓存库未打开")
+        with self._lock, self._read_tx() as conn:
             try:
-                return {
-                    path: int(revision)
-                    for path, revision in self._conn.execute(
-                        "SELECT path, revision FROM files WHERE deleted = 1"
-                    )
-                    if isinstance(path, str)
-                }
-            except sqlite3.Error as exc:
+                tombstones: dict[str, int] = {}
+                for path, revision in conn.execute(
+                    "SELECT path, revision FROM files WHERE deleted = 1"
+                ):
+                    if not isinstance(path, str):
+                        raise CacheStoreError("缓存墓碑路径非法")
+                    if type(revision) is not int or revision < 0:
+                        raise CacheStoreError("缓存墓碑 revision 非法")
+                    tombstones[path] = revision
+                return tombstones
+            except CacheStoreError:
+                raise
+            except (sqlite3.Error, ValueError, TypeError) as exc:
                 raise CacheStoreError(f"缓存墓碑读取失败: {exc}") from exc
 
     def search_files(self, query_lower: str) -> tuple[set[str], set[str]]:
@@ -429,13 +469,11 @@ class LoaderCacheStore:
 
         搜索文本只在 SQLite 游标中逐条读取, 不把全部正文复制进常驻内存。
         """
-        with self._lock:
-            if self._conn is None:
-                raise CacheStoreError("缓存库未打开")
+        with self._lock, self._read_tx() as conn:
             matching: set[str] = set()
             persisted: set[str] = set()
             try:
-                cursor = self._conn.execute(
+                cursor = conn.execute(
                     "SELECT path, search_text FROM files WHERE deleted = 0"
                 )
                 for path, search_text in cursor:
@@ -451,77 +489,104 @@ class LoaderCacheStore:
                 raise CacheStoreError(f"缓存搜索读取失败: {exc}") from exc
 
     @staticmethod
-    def _raw_file_id(conn: sqlite3.Connection, path: str) -> tuple[int, int] | None:
+    def _raw_file_meta(conn: sqlite3.Connection, path: str) -> tuple[int, int, str] | None:
         row = conn.execute(
-            "SELECT id, deleted FROM files WHERE path = ?", (path,)
+            "SELECT id, deleted, identities_digest FROM files WHERE path = ?", (path,)
         ).fetchone()
         if row is None:
             return None
-        return int(row[0]), int(row[1] or 0)
+        if type(row[0]) is not int or type(row[1]) is not int or not isinstance(row[2], str):
+            raise CacheStoreError("缓存身份表头非法")
+        return row[0], row[1], row[2]
+
+    def _verify_identities(
+        self, conn: sqlite3.Connection, file_id: int, expected_digest: str,
+    ) -> list[list[Any]]:
+        rows: list[list[Any]] = []
+        for identity, uid, is_user in conn.execute(
+            "SELECT identity, uid, is_user FROM identities WHERE file = ? "
+            "ORDER BY identity, uid, is_user", (file_id,),
+        ):
+            if (not isinstance(identity, str) or not isinstance(uid, str)
+                    or type(is_user) is not int or is_user not in (0, 1)):
+                raise CacheStoreError("缓存身份索引条目非法")
+            rows.append([identity, uid, is_user])
+        if _digest_value(rows) != expected_digest:
+            raise CacheStoreError("缓存身份索引摘要校验失败")
+        return rows
 
     def identity_presence(self, path: str, identities: list[str] | set[str]) -> set[str] | None:
         """文件已发布行中存在的给定身份集合; 条目不存在/已删除返回 None。"""
-        unique = list(dict.fromkeys(str(identity) for identity in identities))
-        with self._lock:
-            if self._conn is None:
-                raise CacheStoreError("缓存库未打开")
+        unique = set(dict.fromkeys(str(identity) for identity in identities))
+        with self._lock, self._read_tx() as conn:
             try:
-                found = self._raw_file_id(self._conn, path)
-                if found is None or found[1]:
+                meta = self._raw_file_meta(conn, path)
+                if meta is None or meta[1]:
                     return None
-                file_id = found[0]
+                rows = self._verify_identities(conn, meta[0], meta[2])
                 if not unique:
                     return set()
-                result: set[str] = set()
-                for offset in range(0, len(unique), 900):
-                    chunk = unique[offset:offset + 900]
-                    marks = ", ".join("?" * len(chunk))
-                    rows = self._conn.execute(
-                        f"SELECT DISTINCT identity FROM identities WHERE file = ? "
-                        f"AND identity IN ({marks})",
-                        [file_id] + chunk,
-                    )
-                    result.update(str(row[0]) for row in rows)
-                return result
-            except sqlite3.Error as exc:
+                return {identity for identity, _uid, _is_user in rows if identity in unique}
+            except CacheStoreError:
+                raise
+            except (sqlite3.Error, ValueError, TypeError) as exc:
                 raise CacheStoreError(f"缓存身份查询失败: {exc}") from exc
 
     def exempt_identities(self, path: str, exempt_uids: set[str] | list[str]) -> set[str] | None:
         """文件内由免检管理员发出的唯一身份集合; 条目不存在/已删除返回 None。"""
-        uids = list(dict.fromkeys(str(uid) for uid in exempt_uids))
-        with self._lock:
-            if self._conn is None:
-                raise CacheStoreError("缓存库未打开")
+        uids = set(dict.fromkeys(str(uid) for uid in exempt_uids))
+        with self._lock, self._read_tx() as conn:
             try:
-                found = self._raw_file_id(self._conn, path)
-                if found is None or found[1]:
+                meta = self._raw_file_meta(conn, path)
+                if meta is None or meta[1]:
                     return None
-                file_id = found[0]
+                rows = self._verify_identities(conn, meta[0], meta[2])
                 if not uids:
                     return set()
-                result: set[str] = set()
-                for offset in range(0, len(uids), 900):
-                    chunk = uids[offset:offset + 900]
-                    marks = ", ".join("?" * len(chunk))
-                    rows = self._conn.execute(
-                        f"SELECT DISTINCT identity FROM identities WHERE file = ? "
-                        f"AND is_user = 1 AND uid IN ({marks})",
-                        [file_id] + chunk,
-                    )
-                    result.update(str(row[0]) for row in rows)
-                return result
-            except sqlite3.Error as exc:
+                return {
+                    identity for identity, uid, is_user in rows
+                    if is_user == 1 and uid in uids
+                }
+            except CacheStoreError:
+                raise
+            except (sqlite3.Error, ValueError, TypeError) as exc:
                 raise CacheStoreError(f"缓存免检查询失败: {exc}") from exc
+
+    def identity_sets(
+        self, path: str, identities: list[str] | set[str],
+        exempt_uids: set[str] | list[str],
+    ) -> tuple[set[str], set[str]] | None:
+        """在同一只读快照内返回 (给定身份中存在的集合, 管理员免检唯一身份集合)。"""
+        unique = set(dict.fromkeys(str(identity) for identity in identities))
+        uids = set(dict.fromkeys(str(uid) for uid in exempt_uids))
+        with self._lock, self._read_tx() as conn:
+            try:
+                meta = self._raw_file_meta(conn, path)
+                if meta is None or meta[1]:
+                    return None
+                rows = self._verify_identities(conn, meta[0], meta[2])
+                found = (
+                    {identity for identity, _uid, _is_user in rows if identity in unique}
+                    if unique else set()
+                )
+                exempt = (
+                    {identity for identity, uid, is_user in rows
+                     if is_user == 1 and uid in uids}
+                    if uids else set()
+                )
+                return found, exempt
+            except CacheStoreError:
+                raise
+            except (sqlite3.Error, ValueError, TypeError) as exc:
+                raise CacheStoreError(f"缓存身份集合查询失败: {exc}") from exc
 
     def load_rows(self, path: str) -> list[list] | None:
         """某个条目已发布的行(按会话顺序), 不构建索引; 条目不存在返回 None。"""
         columns = ", ".join(_FILE_COLUMNS)
         row_columns = ", ".join(_ROW_COLUMNS)
-        with self._lock:
-            if self._conn is None:
-                raise CacheStoreError("缓存库未打开")
+        with self._lock, self._read_tx() as conn:
             try:
-                file_row = self._conn.execute(
+                file_row = conn.execute(
                     f"SELECT {columns} FROM files WHERE path = ?", (path,)
                 ).fetchone()
                 if file_row is None or file_row[_DELETED_INDEX]:
@@ -529,7 +594,7 @@ class LoaderCacheStore:
                 entry = self._decode(file_row)
                 self._verify_files_digest(entry, file_row)
                 file_id = entry["id"]
-                cursor = self._conn.execute(
+                cursor = conn.execute(
                     f"SELECT {row_columns} FROM cache_rows WHERE file = ? "
                     "AND ord IS NOT NULL ORDER BY ord",
                     (file_id,),
@@ -567,11 +632,9 @@ class LoaderCacheStore:
         """单个条目的全部内容(含行、待定行、引用、消息 ID); 不存在返回 None。"""
         columns = ", ".join(_FILE_COLUMNS)
         row_columns = ", ".join(_ROW_COLUMNS)
-        with self._lock:
-            if self._conn is None:
-                raise CacheStoreError("缓存库未打开")
+        with self._lock, self._read_tx() as conn:
             try:
-                row = self._conn.execute(
+                row = conn.execute(
                     f"SELECT {columns} FROM files WHERE path = ?", (path,)
                 ).fetchone()
                 if row is None or row[_DELETED_INDEX]:
@@ -579,7 +642,7 @@ class LoaderCacheStore:
                 entry = self._decode(row)
                 self._verify_files_digest(entry, row)
                 file_id = entry["id"]
-                cursor = self._conn.execute(
+                cursor = conn.execute(
                     f"SELECT {row_columns} FROM cache_rows WHERE file = ? ORDER BY ord",
                     (file_id,),
                 )
@@ -605,7 +668,7 @@ class LoaderCacheStore:
                     raise CacheStoreError("缓存已发布行摘要校验失败")
                 by_bot: dict[str, list[str]] = {}
                 bot_pairs: list[list[str]] = []
-                for mid, bot in self._conn.execute(
+                for mid, bot in conn.execute(
                     "SELECT mid, bot FROM bot_mids WHERE file = ? ORDER BY mid, bot",
                     (file_id,),
                 ):
@@ -616,6 +679,7 @@ class LoaderCacheStore:
                 bots_digest = _digest_value([sorted_raw, bot_pairs])
                 if bots_digest != entry["rows_digest"]:
                     raise CacheStoreError("缓存全量行摘要校验失败")
+                self._verify_identities(conn, file_id, entry["identities_digest"])
                 summary = entry["summary"]
                 if summary["row_count"] != len(published):
                     raise CacheStoreError("缓存摘要与已发布行数不一致")
@@ -769,6 +833,10 @@ class LoaderCacheStore:
                             entry, revision=revision, writer_id=writer_id,
                             local_version=local_version,
                         )
+                        base_fields["identities_digest"] = _digest_value(
+                            [[identity, uid, is_user]
+                             for identity, uid, is_user in identities]
+                        )
                         files_digest = self._files_digest_from_fields(base_fields)
                         base_fields["deleted"] = 0
                         base_fields["files_digest"] = files_digest
@@ -830,6 +898,7 @@ class LoaderCacheStore:
             "writer_id": str(writer_id),
             "local_version": int(local_version),
             "config_digest": str(entry.get("config_digest") or ""),
+            "identities_digest": str(entry.get("identities_digest") or ""),
         }
 
     @staticmethod
@@ -917,7 +986,8 @@ class LoaderCacheStore:
                                 "mid_ids": b"", "search_text": "",
                                 "revision": revision, "writer_id": str(writer_id),
                                 "local_version": int(local_version),
-                                "config_digest": "", "deleted": 1,
+                                "config_digest": "", "identities_digest": "",
+                                "deleted": 1,
                                 "files_digest": "", "published_digest": "",
                                 "rows_digest": "",
                             }

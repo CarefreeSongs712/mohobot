@@ -1059,3 +1059,277 @@ def test_stale_writer_flush_refreshes_instead_of_overwriting_fresh(tmp_path: Pat
         assert [hit["message_id"] for hit in cold.search_content("stale-query")] == ["m1"]
     finally:
         cold.close()
+
+
+def test_save_in_flight_uses_memory_and_invalidates_classification_cache(tmp_path: Path) -> None:
+    """N13: 缓存写入阻塞期间读/搜索用内存最新行, 提交后同 revision 分类不命中旧缓存。"""
+    import threading
+    import time
+
+    from review.cache_store import LoaderCacheStore
+
+    root = tmp_path / "data"
+    sk = "bot_001/private/2000120"
+    rel = "history/bot_001/private/2000120.jsonl"
+    hist = root / rel
+    _append(hist, [_user("m1", "3000001", "first", BASE + 1)])
+    cache = tmp_path / "loader_cache.db"
+    seed = MohobotData(root, cache_path=cache)
+    try:
+        seed.filtered_rows(sk)
+        seed.flush_cache()
+    finally:
+        seed.close()
+    data = MohobotData(root, cache_path=cache)
+    data._last_save = time.time() + 1000
+    entered, release = threading.Event(), threading.Event()
+    orig_write = LoaderCacheStore.write_entries
+    state = {"first": True}
+
+    def slow_write(self, entries):
+        if state["first"]:
+            state["first"] = False
+            entered.set()
+            assert release.wait(10)
+        return orig_write(self, entries)
+
+    try:
+        assert [row["mid"] for row in data.filtered_rows(sk)] == ["m1"]
+        _append(hist, [_user("m2", "3000001", "second", BASE + 2)])
+        assert [row["mid"] for row in data.filtered_rows(sk)] == ["m1", "m2"]
+        data._last_save = time.time() + 1000
+        with patch.object(LoaderCacheStore, "write_entries", slow_write):
+            thread = threading.Thread(target=lambda: data.flush_cache())
+            thread.start()
+            assert entered.wait(5)
+            statuses = {sk: {"mid:m1": {"status": "normal"}}}
+            assert data.classification_counts(statuses, revision=7)[sk] == (1, 0, 1)
+            assert [hit["message_id"] for hit in data.search_content("second")] == ["m2"]
+            release.set()
+            thread.join(10)
+            assert not thread.is_alive()
+        assert data._dirty == set()
+        assert data.classification_counts(statuses, revision=7)[sk] == (1, 0, 1)
+        assert [hit["message_id"] for hit in data.search_content("second")] == ["m2"]
+    finally:
+        release.set()
+        data.close()
+    cold = MohobotData(root, cache_path=cache)
+    try:
+        assert [hit["message_id"] for hit in cold.search_content("second")] == ["m2"]
+        assert cold.classification_counts({sk: {"mid:m1": {"status": "normal"}}}, revision=7)[sk] == (1, 0, 1)
+    finally:
+        cold.close()
+
+
+def test_multi_statement_cache_reads_use_one_snapshot(tmp_path: Path) -> None:
+    """N14: 另一 writer 在读取元数据与行之间提交, 不应误判缓存损坏。"""
+    import threading
+    import time
+
+    from review.cache_store import LoaderCacheStore
+
+    for mode in ("rows", "entry"):
+        root = tmp_path / mode / "data"
+        sk = "bot_001/private/2000121"
+        rel = "history/bot_001/private/2000121.jsonl"
+        hist = root / rel
+        _append(hist, [_user("m1", "3000001", "first", BASE + 1)])
+        cache = tmp_path / mode / "loader_cache.db"
+        seed = MohobotData(root, cache_path=cache)
+        try:
+            seed.filtered_rows(sk)
+            seed.flush_cache()
+        finally:
+            seed.close()
+        _append(hist, [_user("m2", "3000001", "second", BASE + 2)])
+        writer_data = MohobotData(root, cache_path=cache)
+        writer_data._last_save = time.time() + 1000
+        assert [row["mid"] for row in writer_data.filtered_rows(sk)] == ["m1", "m2"]
+        reader = LoaderCacheStore(cache)
+        reader.open()
+        entered, release = threading.Event(), threading.Event()
+        orig_decode = LoaderCacheStore._decode
+        state = {"first": True}
+
+        def slow_decode(row):
+            entry = orig_decode(row)
+            if entry.get("path") == rel and state["first"]:
+                state["first"] = False
+                entered.set()
+                assert release.wait(10)
+            return entry
+
+        result: dict = {}
+
+        def run_reader():
+            try:
+                result["value"] = (
+                    reader.load_rows(rel) if mode == "rows" else reader.load_entry(rel)
+                )
+            except Exception as exc:  # 记录给主线程断言
+                result["error"] = exc
+
+        try:
+            with patch.object(LoaderCacheStore, "_decode", staticmethod(slow_decode)):
+                thread = threading.Thread(target=run_reader)
+                thread.start()
+                assert entered.wait(5)
+                writer_data.flush_cache()
+                release.set()
+                thread.join(10)
+                assert not thread.is_alive()
+            assert "error" not in result, result.get("error")
+            if mode == "rows":
+                assert [row[1] for row in result["value"]] == ["m1"]
+            else:
+                assert [row[1] for row in result["value"]["rows"]] == ["m1"]
+        finally:
+            release.set()
+            reader.close()
+            writer_data.close()
+
+
+def test_concurrent_first_initialization_records_dirty_files(tmp_path: Path) -> None:
+    """N15: 并发首次请求阻塞在 open 时, 初始化完成后解析结果必须可落盘。"""
+    import threading
+    import time
+
+    from review.cache_store import LoaderCacheStore
+
+    root = tmp_path / "data"
+    rel = "history/bot_001/private/2000122.jsonl"
+    _append(root / rel, [_user("m1", "3000001", "first", BASE + 1)])
+    cache = tmp_path / "loader_cache.db"
+    data = MohobotData(root, cache_path=cache)
+    entered, release, second_started = threading.Event(), threading.Event(), threading.Event()
+    orig_open = LoaderCacheStore.open
+    state = {"first": True}
+
+    def slow_open(self):
+        if state["first"]:
+            state["first"] = False
+            entered.set()
+            assert release.wait(10)
+        return orig_open(self)
+
+    errors: list[BaseException] = []
+
+    def run(flag: threading.Event | None = None):
+        try:
+            if flag is not None:
+                flag.set()
+            data.list_sessions(force=True)
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        with patch.object(LoaderCacheStore, "open", slow_open):
+            first = threading.Thread(target=run)
+            first.start()
+            assert entered.wait(5)
+            second = threading.Thread(target=run, args=(second_started,))
+            second.start()
+            assert second_started.wait(5)
+            time.sleep(0.05)
+            release.set()
+            first.join(10)
+            second.join(10)
+            assert not first.is_alive() and not second.is_alive()
+        assert not errors, errors
+        data.flush_cache()
+        files = cache_files(cache)
+        assert rel in files
+        entry = cache_entry(cache, rel)
+        assert [row[1] for row in entry["rows"]] == ["m1"]
+    finally:
+        release.set()
+        data.close()
+
+
+def test_invalid_tombstone_revision_recovers_cold(tmp_path: Path) -> None:
+    """N16: 非整数 tombstone revision 不能抛裸 ValueError, 应作废缓存冷恢复。"""
+    root = tmp_path / "data"
+    sk = "bot_001/private/2000123"
+    rel = "history/bot_001/private/2000123.jsonl"
+    hist = root / rel
+    _append(hist, [_user("m1", "3000001", "first", BASE + 1)])
+    cache = tmp_path / "loader_cache.db"
+    data = MohobotData(root, cache_path=cache)
+    try:
+        data.filtered_rows(sk)
+        hist.unlink()
+        assert data.list_sessions(force=True) == []
+    finally:
+        data.close()
+    with closing(sqlite3.connect(str(cache))) as conn, conn:
+        assert conn.execute("SELECT COUNT(*) FROM files WHERE deleted = 1").fetchone()[0] == 1
+        conn.execute("UPDATE files SET revision = 'not-an-int' WHERE deleted = 1")
+    cold = MohobotData(root, cache_path=cache)
+    try:
+        assert cold.list_sessions(force=True) == []
+        _append(hist, [_user("m2", "3000001", "recreated", BASE + 2)])
+        assert cold.list_sessions(force=True)[0]["total"] == 1
+        assert [row["mid"] for row in cold.filtered_rows(sk)] == ["m2"]
+    finally:
+        cold.close()
+    restarted = MohobotData(root, cache_path=cache)
+    try:
+        assert [row["mid"] for row in restarted.filtered_rows(sk)] == ["m2"]
+    finally:
+        restarted.close()
+
+
+def test_missing_identity_index_row_is_detected_and_rebuilt(tmp_path: Path) -> None:
+    """N18: 身份索引缺行/篡改被校验发现, 分类计数与明细保持一致。"""
+    for mode, sql in {
+        "deleted": "DELETE FROM identities WHERE identity = 'mid:m1'",
+        "tampered": "UPDATE identities SET identity = 'mid:wrong' WHERE identity = 'mid:m1'",
+    }.items():
+        root = tmp_path / mode / "data"
+        sk = "bot_001/private/2000124"
+        rel = "history/bot_001/private/2000124.jsonl"
+        _append(root / rel, [
+            _user("m1", "3000001", "first", BASE + 1),
+            _sent("b1", "bot_001", "reply", BASE + 2),
+        ])
+        cache = tmp_path / mode / "loader_cache.db"
+        data = MohobotData(root, cache_path=cache)
+        try:
+            assert [row["mid"] for row in data.filtered_rows(sk)] == ["m1", "b1"]
+            data.flush_cache()
+        finally:
+            data.close()
+        with closing(sqlite3.connect(str(cache))) as conn, conn:
+            conn.execute(sql)
+        statuses = {sk: {"mid:m1": {"status": "normal"}}}
+        cold = MohobotData(root, cache_path=cache)
+        try:
+            assert cold.classification_counts(statuses, revision=5)[sk] == (1, 0, 1), mode
+            assert [row["mid"] for row in cold.filtered_rows(sk)] == ["m1", "b1"], mode
+            page = cold.page_entries(sk, statuses[sk], {}, 1, 10)
+            assert [(row["message_id"], row["status"]) for row in page["entries"]] == [
+                ("m1", "normal"), ("b1", "unreviewed"),
+            ], mode
+        finally:
+            cold.close()
+
+
+def test_load_tombstones_failure_recovers_cold_without_unbound_error(tmp_path: Path) -> None:
+    """N19: 连续墓碑读取失败进入冷恢复, 不抛 UnboundLocalError。"""
+    from review.cache_store import CacheStoreError, LoaderCacheStore
+
+    root = tmp_path / "data"
+    sk = "bot_001/private/2000125"
+    rel = "history/bot_001/private/2000125.jsonl"
+    _append(root / rel, [_user("m1", "3000001", "first", BASE + 1)])
+    cache = tmp_path / "loader_cache.db"
+    data = MohobotData(root, cache_path=cache)
+    try:
+        with patch.object(
+            LoaderCacheStore, "load_tombstones", side_effect=CacheStoreError("injected"),
+        ):
+            assert data.list_sessions(force=True)[0]["total"] == 1
+            assert [row["mid"] for row in data.filtered_rows(sk)] == ["m1"]
+    finally:
+        data.close()
