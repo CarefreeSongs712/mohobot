@@ -155,11 +155,14 @@ def test_stale_char_offset_cache_is_discarded():
             fh.write(json.dumps(_user_msg(2, "重启后追加"), ensure_ascii=False) + "\n")
 
         data = MohobotData(tmp_path, cache_path=cache)
-        data.list_sessions(force=True)
-        sk = session_key("bot_001", "private", "10001")
-        texts = [r["text"] for r in data.load_entries(sk) if r["kind"] == "user"]
-        data.flush_cache()  # 等后台 sidecar 保存线程结束, 否则 tempdir 清理时目录非空
-        assert texts == ["缓存里的中文", "重启后追加"], texts
+        try:
+            data.list_sessions(force=True)
+            sk = session_key("bot_001", "private", "10001")
+            texts = [r["text"] for r in data.load_entries(sk) if r["kind"] == "user"]
+            data.flush_cache()  # 等后台 sidecar 保存线程结束, 否则 tempdir 清理时目录非空
+            assert texts == ["缓存里的中文", "重启后追加"], texts
+        finally:
+            data.close()
 
 
 def test_unreviewed_counts_uses_current_messages():

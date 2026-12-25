@@ -451,6 +451,7 @@ connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_conversations_new_col 
 | `data/plugins_state.json` | 插件启停状态 |
 | `data/plugins_data/{plugin}/…` | 插件私有数据 |
 | `review/data/review.db` | 审核面板自己的库 |
+| `review/data/loader_cache.db` | 审核面板的 history 解析缓存（SQLite，按文件存取，可再生；取代旧 `loader_cache.json`） |
 
 > `data/` 与 `logs/` **完全未纳入版本控制**（`git ls-files data` 为空）。
 
@@ -1052,6 +1053,8 @@ Anysearch MCP JSON-RPC over httpx。`safe_search()` 失败返回 `""`（不阻�
 - **群聊单文件会话**：群聊归档本身已合并存储（`history/group/{群号}.jsonl`，见 §4.6），session_key 仍固定 `"_merged/group/{群号}"`（兼容 review.db 既有结论）。bot 发言按行内 `bot_id` 归属（旧数据无该字段时按 self_id 反查 bots 配置）；用户消息命中 @/引用 时归属到对应 bot（同时命中多只取 bot_id 排序最前者）。按 bot 的 mid 集合（`bot_mids_by_bot`）与 self_id（文件内 message_sent 行自带 ∪ bots 配置）做过滤。用户消息无 id 时按 time+uid+text 兜底去重；bot 发言不做内容级去重。
 - `WSServer` 出站层把 bot 发送的消息以 `post_type: "message_sent"` 追加进同一个 history JSONL（`ws_server._write_archive_line`，echo 超时用 `local:` id 兜底；发送明确失败不归档；`base64://` 大字段净化为占位）。
 - 加载器对 history 文件做**增量解析**（记录 offset，只读新增字节）。增长时先流式校验已消费前缀的完整 SHA-256，摘要不符（截断/替换/就地改写）即全量重读，纯追加才继续增量；已观察到删除时主动撤销该文件及派生缓存。等长且落在同一时间戳粒度内的就地改写仍属已披露的检测边界。
+- **内存模型（#236）**：每个文件常驻的只有标量元数据与摘要（入审总数、带 mid 行数、无 mid 唯一身份计数、最后时间、显示名；搜索全文持久化只存 SQLite，身份集合不进入冷摘要），行（解析行、消息 ID、引用索引、身份集合、去重键集合）在打开会话、解析增量或无盘上索引的分类时按需加载，超过 `_HOT_ROW_BUDGET` 行 / `_HOT_FILE_BUDGET` 个文件按最近最少使用淘汰，单文件自身超过行预算时每次入口用完即卸载并清空这些集合。会话列表、分类计数与免检计数在缓存可用时只读 SQLite `identities` 表（`identity_presence`/`exempt_identities`），无缓存时才按需读取行并立即释放；搜索用 SQLite `files.search_text` 预筛候选，再逐行确认（内存中的文件用热行、冷文件只读已发布的行）。解析后摘要只按本次新增/替换的行增量更新，不扫描其余已发布行；文件重读或从缓存恢复时全量重建。任何会改变已发布行内容的路径都必须同步摘要，否则必须全量重建。`_HOT_ROW_BUDGET`/`_HOT_FILE_BUDGET` 约束的是各入口返回后的常驻热索引；单次全量解析一个 history 文件或返回整会话明细列表时仍会为该次调用构建相应行对象，瞬时峰值随该文件/会话大小线性增长，不属于常驻预算。
+- **解析缓存** `review/data/loader_cache.db`（`review/cache_store.py`，按文件整体替换、单事务写入，冷启动只读摘要表）：淘汰前、进程退出（`close()`）与有增量的文件按 30 秒节流后台落盘；每文件在事务内分配数据库单调 revision，写入按 `(writer UUID, 本地单调版本, base_revision)` 做 compare-and-set（多个独立 loader 共享缓存库时旧快照同样不能覆盖新写入），被拒绝的 path 由 loader 按当前 history 刷新索引、更新基线 revision 后有限重试，不静默丢弃 dirty；写盘中的 path 视为未提交（读/分类/搜索使用内存行），提交后使分类缓存失效；多语句缓存读取与身份表读取固定在同一个 SQLite 只读事务快照中，初始化由单飞锁保护；身份表摘要随 files 摘要校验，缺行或篡改会作废缓存并冷恢复；身份摘要按 `(identity, uid, is_user)` 主键升序流式 SHA-256（域前缀、UTF-8 长度前缀字段与行计数）计算，不构造全量 Python 副本，schema v5 起旧摘要自动作废重建；删除写墓碑（包括尚无缓存行的 path）阻止旧后台快照复活；`identities` 表保存已发布行身份供分类与免检查询；每文件带 `exempt_uids` 配置指纹与内容校验摘要（文件摘要/已发布行/全量行，含搜索文本与行内容一致性）。`SCHEMA_VERSION` 变化、配置变化或文件损坏/不一致时作废对应缓存并从 history 冷解析重建。旧版单文件 JSON sidecar 不是 SQLite 库，启动时同样作废，`review/main.py` 会删除遗留的 `loader_cache.json`。
 - 待审列表/统计/明细使用同一把 store 锁内的 `statuses_snapshot`（状态、计数、revision 同代返回；写时复制 + `PRAGMA data_version` 检测外部提交），计数缓存 key 含各会话的 fingerprint 集合，避免“同条数换 fingerprint”后持续返回旧计数。大文件尾读按逻辑非空行计数并有界读取，兼容 CR/LF/CRLF。
 - 会话明细接口分页（`?page=&page_size=`，默认锚定第一条待审所在页；判定后重开自动跳下一批）。
 - 审核状态存自己的库（`reviewed_entries` / `abnormal_records` / `review_log`）。
@@ -1082,7 +1085,7 @@ Anysearch MCP JSON-RPC over httpx。`safe_search()` 失败返回 `""`（不阻�
 10. **`plugins/feed/` 是已移除插件的空目录**：只存在于工作区、不入库，可直接删除。
 11. **插件工具 owner/stage 生命周期**：预加载的内置插件工具在入口执行前被接管进当前加载 attempt 的 stage；禁用、卸载、关闭与失败重载必须清理 stage、import 工具快照与绑定实例，否则会出现工具残留、旧 handler 被复用或插件实例无法回收（见 `llm_tools.py`、`plugin_system.py` 的统一卸载路径）。
 12. **出站最终门控**：TTS、主动聊天等排队操作不仅要在 scheduler 派发前重验 `enabled`/generation，还要在实际 socket 发送取得连接发送锁后再次校验；已进入 socket 写入的消息不可撤回，取消只应影响尚未开始写入的消息，且不能产生幽灵归档或残留发送指纹。
-13. **审核缓存身份是完整前缀 SHA-256**：增长时逐块校验已消费前缀（`review/loader.py`，`_CACHE_VERSION=13`），旧 sidecar 会作废；v12 重建 v11 可能错误保留的晚到引用重复行，按最早有效归档位置去重；v13 使用运行时共用的 CQ 解析，重建字符串消息中曾遗漏的用户提问和引用。不要再用“尾部 64B 相同”推断纯追加。等长且同一时间戳粒度内的就地改写仍是已披露边界。
+13. **审核缓存身份是完整前缀 SHA-256**：增长时逐块校验已消费前缀（`review/loader.py`；缓存格式版本是 `review/cache_store.py` 的 `SCHEMA_VERSION`，旧 JSON sidecar 自动作废）。历史上 v12 重建 v11 可能错误保留的晚到引用重复行，按最早有效归档位置去重；v13 使用运行时共用的 CQ 解析，重建字符串消息中曾遗漏的用户提问和引用。不要再用“尾部 64B 相同”推断纯追加。等长且同一时间戳粒度内的就地改写仍是已披露边界。行不常驻内存（#236），改解析逻辑时要保持摘要与行一致。
 
 源码与配置会持续演进；本节仅保留稳定约束，具体行为以相应实现为准。
 
