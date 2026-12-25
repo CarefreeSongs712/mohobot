@@ -34,6 +34,8 @@
 | [designs/REQ-6_news_feature_design.md](designs/REQ-6_news_feature_design.md) | 设计 | 已实现·已合入 | 未标注 | dev | 注入窗口待补，见 [TODO §1.2](../TODO.md) |
 | [designs/REQ-7_OOC_mitigation_design.md](designs/REQ-7_OOC_mitigation_design.md) | 设计 | 已实现·已合入 | 未标注 | dev | 模型行为改善程度需样例评估 |
 | [designs/singing_backend.md](designs/singing_backend.md) | 提案 | 提案（未实施） | 未标注 | — | 唱歌后端方案 |
+| [designs/llm-fallback-per-use-mockup.svg](designs/llm-fallback-per-use-mockup.svg) | 面板草图 | 已实现·待评审（本地） | 2026-12-24 | feat/llm-fallback-per-use | Chat/Vision/Emotion 按用途配置自定义备用模型 |
+| [superpowers/specs/2026-12-24-llm-fallback-per-use-design.md](superpowers/specs/2026-12-24-llm-fallback-per-use-design.md) | 设计规格 | 已实现·待评审（本地） | 2026-12-24 | feat/llm-fallback-per-use | 按用途继承、自定义或限制首选目标的策略边界 |
 | [designs/song_index_cache_async_build_design.md](designs/song_index_cache_async_build_design.md) | 设计 | 历史记录（已交付） | 2026-10-30 | PR #98 | 歌曲索引持久化缓存 |
 | [designs/specs/2026-11-29-pre-main-issues-design.md](designs/specs/2026-11-29-pre-main-issues-design.md) | 设计 | 已实现·已合入 | 2026-11-29 | #193、#194 | 合 main 前 #135/#176 收尾 |
 | [superpowers/specs/2026-11-23-plugin-entry-root-design.md](superpowers/specs/2026-11-23-plugin-entry-root-design.md) | 设计 | 已实现·已合入 | 2026-11-23 | #171 | 嵌套入口按包根解析 |

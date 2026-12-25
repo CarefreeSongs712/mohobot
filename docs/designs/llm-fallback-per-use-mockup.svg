@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="828" viewBox="0 0 1240 828" role="img" aria-labelledby="title desc">
+  <title id="title">Mohobot 按用途设置备用提供商：面板草图</title>
+  <desc id="desc">保留现有提供商和默认模型配置，在其下为 Chat、Vision、Emotion 添加各自的备用顺序。示例中的名称和状态不是运行数据。</desc>
+  <defs><style>
+    text {font-family: system-ui, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; fill:#e8edf7; font-size:15px}
+    .title {font-size:27px;font-weight:700} .h {font-size:19px;font-weight:700} .b {font-weight:650}
+    .muted {fill:#acb8ce} .small {font-size:13px} .blue {fill:#9ec1ff} .amber {fill:#ffcd85}
+    .card {fill:#1b2231;stroke:#334057} .line {stroke:#334057} .field {fill:#141b29;stroke:#465573}
+    .active {fill:#24395e;stroke:#638fe4} .row {fill:#202a3d} .pill {fill:#29364d} .btn {fill:#356bc4}
+  </style></defs>
+  <rect width="1240" height="828" fill="#111725"/>
+  <text class="title" x="42" y="53">模型配置 · 按用途设置备用顺序</text>
+  <rect x="1020" y="29" width="178" height="34" rx="17" fill="#493621"/>
+  <text class="small amber b" x="1109" y="51" text-anchor="middle">实现参考 · 本地待评审</text>
+  <text class="muted" x="42" y="83">提供商信息只填一次；Chat、Vision 和 Emotion 各自选择备用模型。</text>
+
+  <rect class="card" x="42" y="105" width="1156" height="119" rx="14"/>
+  <text class="h" x="64" y="138">多提供商</text>
+  <text class="muted small" x="180" y="138">沿用现有区域：地址、密钥、默认模型；密钥不在路由表显示</text>
+  <rect class="field" x="64" y="157" width="312" height="43" rx="8"/>
+  <rect class="field" x="393" y="157" width="312" height="43" rx="8"/>
+  <rect class="field" x="722" y="157" width="312" height="43" rx="8"/>
+  <text x="80" y="184">默认 Chat：intern</text><text class="muted" x="354" y="184">⌄</text>
+  <text x="409" y="184">默认 Vision：使用旧字段</text><text class="muted" x="683" y="184">⌄</text>
+  <text x="738" y="184">默认 Emotion：使用旧字段</text><text class="muted" x="1012" y="184">⌄</text>
+
+  <rect class="card" x="42" y="244" width="1156" height="504" rx="14"/>
+  <text class="h" x="64" y="279">故障降级</text>
+  <rect class="active" x="878" y="257" width="139" height="34" rx="8"/>
+  <text class="small blue b" x="947" y="279" text-anchor="middle">全局降级 · 开启</text>
+  <rect class="field" x="1029" y="257" width="145" height="34" rx="8"/>
+  <text class="small" x="1101" y="279" text-anchor="middle">全局冷却：90 秒</text>
+
+  <rect class="active" x="64" y="306" width="356" height="62" rx="9"/>
+  <rect class="field" x="434" y="306" width="363" height="62" rx="9"/>
+  <rect class="field" x="811" y="306" width="363" height="62" rx="9"/>
+  <text class="b" x="82" y="331">Chat</text><text class="small blue" x="82" y="351">自定义 · 2 个备用</text>
+  <text class="b" x="452" y="331">Vision</text><text class="small muted" x="452" y="351">仅首选 · 图片不发给文本模型</text>
+  <text class="b" x="829" y="331">Emotion</text><text class="small muted" x="829" y="351">仅首选 · 不继承 Chat 备用列表</text>
+
+  <text class="b" x="64" y="406">Chat 策略</text>
+  <rect class="field" x="155" y="382" width="240" height="35" rx="8"/>
+  <text class="small" x="169" y="404">自定义备用顺序</text><text class="muted" x="373" y="404">⌄</text>
+  <text class="small muted" x="417" y="405">可选：继承全局顺序 / 自定义备用顺序 / 仅首选</text>
+  <path class="line" d="M64 429H1174"/>
+  <text class="small muted" x="79" y="452">顺序</text><text class="small muted" x="184" y="452">提供商</text>
+  <text class="small muted" x="492" y="452">模型</text><text class="small muted" x="790" y="452">说明</text>
+  <rect class="row" x="64" y="464" width="1110" height="44" rx="8"/>
+  <rect class="row" x="64" y="514" width="1110" height="44" rx="8"/>
+  <rect class="row" x="64" y="564" width="1110" height="44" rx="8"/>
+  <text class="b" x="79" y="492">1 · 首选</text><text x="184" y="492">intern</text><text x="492" y="492">提供商默认模型</text>
+  <text class="small muted" x="790" y="492">从上方读取；Bot 已指定时用 Bot 的首选</text>
+  <text class="b" x="79" y="542">2 · 备用</text><text x="184" y="542">ajax</text><text x="492" y="542">提供商默认模型 ⌄</text>
+  <text class="small muted" x="790" y="542">可指定模型</text><text class="blue" x="1050" y="542">↑　↓　×</text>
+  <text class="b" x="79" y="592">3 · 备用</text><text x="184" y="592">xcm</text><text x="492" y="592">提供商默认模型 ⌄</text>
+  <text class="small muted" x="790" y="592">可指定模型</text><text class="blue" x="1050" y="592">↑　↓　×</text>
+  <rect class="field" x="64" y="624" width="136" height="36" rx="8"/>
+  <text class="small blue b" x="132" y="647" text-anchor="middle">＋ 添加备用</text>
+  <text class="small muted" x="217" y="647">流式和非流式 Chat 共用此顺序；已输出正文或进入工具续轮后不切换。</text>
+  <path class="line" d="M64 676H1174"/>
+  <text class="small muted" x="64" y="716">示例顺序：intern → ajax → xcm；冷却只影响实际尝试顺序，不改写配置。</text>
+  <rect class="btn" x="1026" y="690" width="148" height="38" rx="8"/>
+  <text class="b" x="1100" y="715" text-anchor="middle">保存提供商配置</text>
+
+  <text class="small muted" x="42" y="783">示例仅演示界面，不表示线上顺序或健康状态。Vision / Emotion 只允许管理员明确选入适用的提供商和模型。</text>
+</svg>

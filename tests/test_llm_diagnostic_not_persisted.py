@@ -351,7 +351,9 @@ async def test_nonstream_tool_followup_failure_keeps_diagnostic_marker():
         )
         reply, tool_results = await handler._llm.chat(bot, _event(), [], {})
         assert isinstance(reply, LLMDiagnostic), type(reply)
-        assert reply == "[LLM 调用失败: HTTP 502 bad gateway]", reply
+        assert reply.startswith("[LLM 调用失败: "), reply
+        assert "HTTP 502 bad gateway" not in reply
+        assert '"kind":"request_error"' in reply
         assert isinstance(tool_results, list) and tool_results, tool_results
         await handler.close()
 

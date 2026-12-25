@@ -807,6 +807,8 @@ class WebPanel:
             from mohobot.models.config import BotConfig
             from mohobot.persona_service import BotConfigNotFoundError
             bot_id = self._safe_id(bot_id, "bot_id")
+            if "llm_primary_only" in body.data and type(body.data["llm_primary_only"]) is not bool:
+                raise HTTPException(status_code=400, detail="llm_primary_only 必须是布尔值")
             sent_fields = body.model_fields_set
             keyword_editor_requested = bool(
                 sent_fields & {"keyword_reply_entries", "keyword_reply_baseline"}
@@ -1142,14 +1144,47 @@ class WebPanel:
                 "chat_provider": cfg.llm.chat_provider,
                 "vision_provider": cfg.llm.vision_provider,
                 "emotion_provider": cfg.llm.emotion_provider,
+                "fallback": cfg.llm.fallback.to_dict(),
             }
 
         @app.put("/api/providers")
         async def update_providers(request: Request, body: ConfigUpdateRequest):
             await _require_auth(request)
-            from mohobot.models.config import GlobalConfig, _normalize_providers
+            from mohobot.models.config import (
+                GlobalConfig, _normalize_providers, _normalize_llm_fallback,
+                _normalize_llm_fallback_scenarios, validate_llm_fallback_references,
+            )
             cfg = GlobalConfig.load(self._config_path)
             data = body.data or {}
+            check_references = "providers" in data
+            if "fallback" in data:
+                incoming = data["fallback"]
+                if not isinstance(incoming, dict):
+                    raise HTTPException(status_code=400, detail="fallback 必须是对象")
+                current = cfg.llm.fallback.to_dict()
+                if "scenarios" in incoming:
+                    try:
+                        current["scenarios"] = _normalize_llm_fallback_scenarios(incoming["scenarios"], strict=True)
+                    except ValueError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                    check_references = True
+                if "enabled" in incoming:
+                    enabled = incoming["enabled"]
+                    if type(enabled) is not bool:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="fallback.enabled 必须是布尔值",
+                        )
+                    current["enabled"] = enabled
+                if "cooldown_seconds" in incoming:
+                    cooldown = incoming["cooldown_seconds"]
+                    if type(cooldown) is not int or not 0 <= cooldown <= 86400:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="fallback.cooldown_seconds 必须是 0–86400 的整数",
+                        )
+                    current["cooldown_seconds"] = cooldown
+                cfg.llm.fallback = _normalize_llm_fallback(current)
             if "providers" in data:
                 incoming = data.get("providers")
                 if not isinstance(incoming, list):
@@ -1165,12 +1200,19 @@ class WebPanel:
                     old = current.get(str(item.get("id") or "")) or {}
                     if key in ("", self._MASK):
                         item["api_key"] = str(old.get("api_key") or "")
-                    # 前端行编辑器不维护 models; 未提交时保留原值,
-                    # 否则每次保存都会把 models 清空。
-                    if not item.get("models") and old.get("models"):
+                    # Legacy clients may omit models or send [] because their editor
+                    # did not expose the catalogue; preserve those values. New panel
+                    # payloads mark the field explicit so an intentional [] clears it.
+                    if item.get("models_explicit") is not True and not item.get("models") and old.get("models"):
                         item["models"] = list(old.get("models") or [])
+                    item.pop("models_explicit", None)
                     merged.append(item)
                 cfg.llm.providers = _normalize_providers(merged)
+            if check_references:
+                try:
+                    validate_llm_fallback_references(cfg.llm.fallback.scenarios, cfg.llm.providers)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
             for role in ("chat", "vision", "emotion"):
                 field = f"{role}_provider"
                 if field in data:

@@ -43,6 +43,25 @@ class ServerConfig:
     access_token: str = ""
 
 
+LLM_FALLBACK_ROLES = ("chat", "vision", "emotion")
+LLM_FALLBACK_MODES = ("inherit", "custom", "primary_only")
+
+
+@dataclass
+class LLMFallbackConfig:
+    """Cross-provider fallback policy for transient LLM failures."""
+    enabled: bool = True
+    cooldown_seconds: int = 90
+    scenarios: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "cooldown_seconds": self.cooldown_seconds,
+            **({"scenarios": _normalize_llm_fallback_scenarios(self.scenarios)} if self.scenarios else {}),
+        }
+
+
 @dataclass
 class LLMConfig:
     """LLM provider configuration.
@@ -82,6 +101,7 @@ class LLMConfig:
     # 每项: {"id": 唯一标识, "name": 显示名, "base_url": ..., "api_key": ...,
     #        "default_model": ..., "models": [...]}
     providers: list[dict] = field(default_factory=list)
+    fallback: LLMFallbackConfig = field(default_factory=LLMFallbackConfig)
     chat_provider: str = ""       # 默认 chat 提供商 id; 空 = 用 chat_base_url/chat_api_key
     vision_provider: str = ""     # 默认 vision 提供商 id; 空 = 用 vision_base_url/...
     emotion_provider: str = ""    # 默认 emotion 提供商 id; 空 = 用 emotion_base_url/...
@@ -344,6 +364,87 @@ def _normalize_vision_mode(value) -> str:
     return mode if mode in ("describe", "direct") else "describe"
 
 
+def _normalize_llm_fallback(value) -> LLMFallbackConfig:
+    """Parse fallback settings while retaining explicit false and zero values."""
+    if not isinstance(value, dict):
+        value = {}
+    enabled = value.get("enabled", True)
+    cooldown = value.get("cooldown_seconds", 90)
+    if type(enabled) is not bool:
+        enabled = True
+    if type(cooldown) is not int or not 0 <= cooldown <= 86400:
+        cooldown = 90
+    return LLMFallbackConfig(
+        enabled=enabled, cooldown_seconds=cooldown,
+        scenarios=_normalize_llm_fallback_scenarios(value.get("scenarios")),
+    )
+
+
+def _normalize_llm_fallback_scenarios(value, *, strict: bool = False) -> dict[str, dict[str, Any]]:
+    """Parse YAML conservatively; reject malformed edits at the panel boundary."""
+    def invalid(message: str) -> None:
+        if strict:
+            raise ValueError(message)
+
+    if not isinstance(value, dict):
+        invalid("fallback.scenarios 必须是对象")
+        return {} if value is None else {role: {"mode": "primary_only", "targets": []} for role in LLM_FALLBACK_ROLES}
+    result = {}
+    for role, policy in value.items():
+        if role not in LLM_FALLBACK_ROLES:
+            invalid("存在不支持的降级用途")
+            continue
+        if not isinstance(policy, dict) or policy.get("mode") not in LLM_FALLBACK_MODES:
+            invalid(f"{role}: 降级模式无效")
+            result[role] = {"mode": "primary_only", "targets": []}
+            continue
+        raw_targets = policy.get("targets", [])
+        if not isinstance(raw_targets, list):
+            invalid(f"{role}: 备用名单必须是数组")
+            raw_targets = []
+        targets = []
+        seen = set()
+        for index, target in enumerate(raw_targets, 1):
+            if not isinstance(target, dict):
+                invalid(f"{role}: 第 {index} 个备用项无效")
+                continue
+            provider, model = target.get("provider"), target.get("model", "")
+            if (not isinstance(provider, str) or not provider.strip() or not isinstance(model, str)):
+                invalid(f"{role}: 第 {index} 个备用项需选择提供商及适用模型")
+                continue
+            pair = (provider.strip(), model.strip())
+            if pair in seen:
+                invalid(f"{role}: 第 {index} 个备用项重复")
+                continue
+            seen.add(pair)
+            targets.append({"provider": pair[0], "model": pair[1]})
+        result[role] = {"mode": policy["mode"], "targets": targets}
+    return result
+
+
+def validate_llm_fallback_references(scenarios: dict, providers: list[dict]) -> None:
+    """Check references against post-edit providers, including saved inactive lists."""
+    by_id = {provider["id"]: provider for provider in providers}
+    for role, policy in scenarios.items():
+        seen = set()
+        for index, target in enumerate(policy["targets"], 1):
+            provider = by_id.get(target["provider"])
+            label = f"{role}: 第 {index} 个备用项"
+            if provider is None:
+                raise ValueError(f"{label}引用了不存在的提供商，请先解除引用")
+            model = target["model"]
+            if not model and role == "chat":
+                model = provider["default_model"]
+            if not model:
+                raise ValueError(f"{label}的提供商没有默认模型")
+            if target["model"] and model not in {provider["default_model"], *provider["models"]}:
+                raise ValueError(f"{label}引用了未登记的模型，请先登记模型或解除引用")
+            key = (target["provider"], model)
+            if key in seen:
+                raise ValueError(f"{label}与已有备用项解析为同一模型")
+            seen.add(key)
+
+
 def _normalize_providers(value) -> list[dict]:
     """归一化 llm.providers: 只保留有 id 的项, 字段转字符串并去重。
 
@@ -569,6 +670,7 @@ class GlobalConfig:
                 chat_api_key=llm_raw.get("chat_api_key", ""),
                 chat_max_tokens=llm_raw.get("chat_max_tokens", 4096),
                 providers=_normalize_providers(llm_raw.get("providers")),
+                fallback=_normalize_llm_fallback(llm_raw.get("fallback")),
                 chat_provider=str(llm_raw.get("chat_provider", "") or "").strip(),
                 vision_provider=str(llm_raw.get("vision_provider", "") or "").strip(),
                 emotion_provider=str(llm_raw.get("emotion_provider", "") or "").strip(),
@@ -760,6 +862,7 @@ class GlobalConfig:
                 "chat_api_key": self.llm.chat_api_key,
                 "chat_max_tokens": self.llm.chat_max_tokens,
                 "providers": [dict(p) for p in (self.llm.providers or [])],
+                "fallback": self.llm.fallback.to_dict(),
                 "chat_provider": self.llm.chat_provider,
                 "vision_provider": self.llm.vision_provider,
                 "emotion_provider": self.llm.emotion_provider,
@@ -930,6 +1033,7 @@ class GlobalConfig:
                 "chat_api_key": self.llm.chat_api_key,
                 "chat_max_tokens": self.llm.chat_max_tokens,
                 "providers": [dict(p) for p in (self.llm.providers or [])],
+                "fallback": self.llm.fallback.to_dict(),
                 "chat_provider": self.llm.chat_provider,
                 "vision_provider": self.llm.vision_provider,
                 "emotion_provider": self.llm.emotion_provider,
@@ -1105,7 +1209,7 @@ class BotConfig:
     # 多套 key(如 snowluma + deepseek)时可让不同 bot 走不同提供商。
     chat_provider_override: str = ""
     vision_provider_override: str = ""
-
+    llm_primary_only: bool = False
     # TTS 语音: 是否开启该 bot 的 LLM 自动朗读与 /tts 指令(MiniMax 全局配置共用)
     tts_enabled: bool = False
     # MiniMax 克隆音色 ID(留空用全局 TTSConfig.voice_id)
@@ -1143,6 +1247,7 @@ class BotConfig:
             vision_model_override=raw.get("vision_model_override", ""),
             chat_provider_override=str(raw.get("chat_provider_override", "") or ""),
             vision_provider_override=str(raw.get("vision_provider_override", "") or ""),
+            llm_primary_only=raw.get("llm_primary_only", False) is True,
             tts_enabled=bool(raw.get("tts_enabled", False)),
             tts_voice_id=str(raw.get("tts_voice_id", "") or ""),
             command_prefix=raw.get("command_prefix", "/"),
@@ -1198,6 +1303,7 @@ class BotConfig:
             "vision_model_override": self.vision_model_override,
             "chat_provider_override": self.chat_provider_override,
             "vision_provider_override": self.vision_provider_override,
+            "llm_primary_only": self.llm_primary_only,
             "tts_enabled": self.tts_enabled,
             "tts_voice_id": self.tts_voice_id,
             "command_prefix": self.command_prefix,

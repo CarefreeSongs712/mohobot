@@ -183,7 +183,9 @@ async def test_nonstream_followup_failure_keeps_existing_behavior():
     )
     reply, tool_results = await svc.chat("bot_001", None, [], {})
 
-    assert reply == "[LLM 调用失败: HTTP 502 bad gateway]", reply
+    assert reply.startswith("[LLM 调用失败: "), reply
+    assert "HTTP 502 bad gateway" not in reply
+    assert '"kind":"request_error"' in reply
     assert [item["tool_call_id"] for item in tool_results] == ["c1", "c2"]
     await svc.close()
 
