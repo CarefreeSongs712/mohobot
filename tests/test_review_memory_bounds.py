@@ -1193,16 +1193,32 @@ def test_multi_statement_cache_reads_use_one_snapshot(tmp_path: Path) -> None:
 def test_concurrent_first_initialization_records_dirty_files(tmp_path: Path) -> None:
     """N15: 并发首次请求阻塞在 open 时, 初始化完成后解析结果必须可落盘。"""
     import threading
-    import time
 
     from review.cache_store import LoaderCacheStore
+
+    class TrackingLock:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self.contended = threading.Event()
+
+        def __enter__(self):
+            if not self._lock.acquire(blocking=False):
+                self.contended.set()
+                self._lock.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self._lock.release()
+            return False
 
     root = tmp_path / "data"
     rel = "history/bot_001/private/2000122.jsonl"
     _append(root / rel, [_user("m1", "3000001", "first", BASE + 1)])
     cache = tmp_path / "loader_cache.db"
     data = MohobotData(root, cache_path=cache)
-    entered, release, second_started = threading.Event(), threading.Event(), threading.Event()
+    tracking = TrackingLock()
+    data._init_lock = tracking
+    entered, release = threading.Event(), threading.Event()
     orig_open = LoaderCacheStore.open
     state = {"first": True}
 
@@ -1215,10 +1231,8 @@ def test_concurrent_first_initialization_records_dirty_files(tmp_path: Path) -> 
 
     errors: list[BaseException] = []
 
-    def run(flag: threading.Event | None = None):
+    def run():
         try:
-            if flag is not None:
-                flag.set()
             data.list_sessions(force=True)
         except BaseException as exc:
             errors.append(exc)
@@ -1228,10 +1242,9 @@ def test_concurrent_first_initialization_records_dirty_files(tmp_path: Path) -> 
             first = threading.Thread(target=run)
             first.start()
             assert entered.wait(5)
-            second = threading.Thread(target=run, args=(second_started,))
+            second = threading.Thread(target=run)
             second.start()
-            assert second_started.wait(5)
-            time.sleep(0.05)
+            assert tracking.contended.wait(5)
             release.set()
             first.join(10)
             second.join(10)
@@ -1333,3 +1346,59 @@ def test_load_tombstones_failure_recovers_cold_without_unbound_error(tmp_path: P
             assert [row["mid"] for row in data.filtered_rows(sk)] == ["m1"]
     finally:
         data.close()
+
+
+def test_large_identity_validation_streams_without_full_python_copy(tmp_path: Path) -> None:
+    """N20: 大身份表校验按行的常量内存流式摘要, 不构造完整 Python 副本。"""
+    import tracemalloc
+    from review.cache_store import (
+        LoaderCacheStore, _FILE_COLUMNS, _normalize_digest_value,
+    )
+
+    root = tmp_path / "data"
+    sk = "bot_001/private/2000126"
+    rel = "history/bot_001/private/2000126.jsonl"
+    _append(root / rel, [_user("m1", "3000001", "first", BASE + 1)])
+    cache = tmp_path / "loader_cache.db"
+    data = MohobotData(root, cache_path=cache)
+    try:
+        data.filtered_rows(sk)
+        data.flush_cache()
+    finally:
+        data.close()
+    with closing(sqlite3.connect(str(cache))) as conn, conn:
+        file_id = conn.execute("SELECT id FROM files WHERE path = ?", (rel,)).fetchone()[0]
+        conn.executemany(
+            "INSERT INTO identities (file, identity, uid, is_user) VALUES (?, ?, '', 0)",
+            [(file_id, f"mid:bulk-{i:06d}") for i in range(50000)],
+        )
+        rows = conn.execute(
+            "SELECT identity, uid, is_user FROM identities WHERE file = ? "
+            "ORDER BY identity, uid, is_user", (file_id,),
+        )
+        digest = LoaderCacheStore._identity_digest(rows)
+        row = conn.execute(
+            "SELECT " + ", ".join(_FILE_COLUMNS) + " FROM files WHERE path = ?", (rel,)
+        ).fetchone()
+        fields = {
+            column: _normalize_digest_value(row[index])
+            for index, column in enumerate(_FILE_COLUMNS)
+        }
+        fields["identities_digest"] = digest
+        fields["files_digest"] = LoaderCacheStore._files_digest_from_fields(fields)
+        conn.execute(
+            "UPDATE files SET identities_digest = ?, files_digest = ? WHERE path = ?",
+            (digest, fields["files_digest"], rel),
+        )
+    store = LoaderCacheStore(cache)
+    store.open()
+    try:
+        tracemalloc.start()
+        found, exempt = store.identity_sets(rel, ["mid:m1"], set())
+        _current, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert found == {"mid:m1"}
+        assert exempt == set()
+        assert peak < 4_000_000, peak
+    finally:
+        store.close()

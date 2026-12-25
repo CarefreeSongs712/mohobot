@@ -10,7 +10,9 @@
   SQLite ``identities`` 表回答分类与免检身份查询, 不需要把身份集合装入内存;
 - 多语句读取固定在同一个 SQLite 只读事务快照中 (``read_snapshot`` 可跨
   ``load_files``/``load_tombstones``), 身份表 ``identities`` 另带摘要随
-  files 摘要校验, 缺行或篡改会抛 ``CacheStoreError`` 触发作废冷恢复;
+  files 摘要校验 (按主键顺序流式增量 SHA-256, 不构造全量 Python 副本), 缺行
+  或篡改会抛 ``CacheStoreError`` 触发作废冷恢复; schema v5 之前的摘要自动
+  作废重建;
 - ``write_entries`` 在 BEGIN IMMEDIATE 事务中按持久化数据库 revision 与
   writer UUID/本地单调版本做 compare-and-set, 旧背景快照不能覆盖更新的
   写入, 返回被拒 path 的当前 revision 供 loader 刷新后有限重试; 删除写墓碑
@@ -34,9 +36,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _SQLITE_MAGIC = b"SQLite format 3\x00"
+_IDENTITY_DIGEST_DOMAIN = b"mohobot.cache.identities.v1" + bytes((0,))
 _TABLES = ("files", "cache_rows", "bot_mids", "identities", "meta")
 _FILE_COLUMNS = (
     "id", "path", "mtime", "mtime_ns", "ctime_ns", "change_ns", "size", "offset",
@@ -499,10 +502,43 @@ class LoaderCacheStore:
             raise CacheStoreError("缓存身份表头非法")
         return row[0], row[1], row[2]
 
-    def _verify_identities(
+    @staticmethod
+    def _update_identity_digest(
+        hasher: Any, identity: str, uid: str, is_user: int,
+    ) -> None:
+        """增量身份摘要的规范编码(UTF-8, 大端定长长度/计数)。
+
+        按 (identity, uid, is_user) 升序逐行: 域前缀
+        ``mohobot.cache.identities.v1\0``，每行依次写入
+        u64(len(identity_utf8)) || identity_utf8 ||
+        u64(len(uid_utf8)) || uid_utf8 || u8(is_user)，
+        最后写入 u64(总行数)。只保留固定大小哈希状态。
+        """
+        for value in (identity, uid):
+            encoded = value.encode("utf-8")
+            hasher.update(len(encoded).to_bytes(8, "big"))
+            hasher.update(encoded)
+        hasher.update(bytes((is_user,)))
+
+    @classmethod
+    def _identity_digest(cls, rows) -> str:
+        hasher = hashlib.sha256(_IDENTITY_DIGEST_DOMAIN)
+        count = 0
+        for identity, uid, is_user in rows:
+            cls._update_identity_digest(hasher, identity, uid, is_user)
+            count += 1
+        hasher.update(count.to_bytes(8, "big"))
+        return hasher.hexdigest()
+
+    def _scan_identities(
         self, conn: sqlite3.Connection, file_id: int, expected_digest: str,
-    ) -> list[list[Any]]:
-        rows: list[list[Any]] = []
+        *, wanted: set[str] | None = None, exempt_uids: set[str] | None = None,
+    ) -> tuple[set[str] | None, set[str] | None]:
+        """按主键顺序流式校验身份表并只收集需要的结果，不构造全量 Python 列表。"""
+        hasher = hashlib.sha256(_IDENTITY_DIGEST_DOMAIN)
+        count = 0
+        found: set[str] | None = set() if wanted is not None else None
+        exempt: set[str] | None = set() if exempt_uids is not None else None
         for identity, uid, is_user in conn.execute(
             "SELECT identity, uid, is_user FROM identities WHERE file = ? "
             "ORDER BY identity, uid, is_user", (file_id,),
@@ -510,10 +546,16 @@ class LoaderCacheStore:
             if (not isinstance(identity, str) or not isinstance(uid, str)
                     or type(is_user) is not int or is_user not in (0, 1)):
                 raise CacheStoreError("缓存身份索引条目非法")
-            rows.append([identity, uid, is_user])
-        if _digest_value(rows) != expected_digest:
+            self._update_identity_digest(hasher, identity, uid, is_user)
+            count += 1
+            if wanted is not None and identity in wanted:
+                found.add(identity)
+            if exempt_uids is not None and is_user == 1 and uid in exempt_uids:
+                exempt.add(identity)
+        hasher.update(count.to_bytes(8, "big"))
+        if hasher.hexdigest() != expected_digest:
             raise CacheStoreError("缓存身份索引摘要校验失败")
-        return rows
+        return found, exempt
 
     def identity_presence(self, path: str, identities: list[str] | set[str]) -> set[str] | None:
         """文件已发布行中存在的给定身份集合; 条目不存在/已删除返回 None。"""
@@ -523,10 +565,10 @@ class LoaderCacheStore:
                 meta = self._raw_file_meta(conn, path)
                 if meta is None or meta[1]:
                     return None
-                rows = self._verify_identities(conn, meta[0], meta[2])
-                if not unique:
-                    return set()
-                return {identity for identity, _uid, _is_user in rows if identity in unique}
+                found, _exempt = self._scan_identities(
+                    conn, meta[0], meta[2], wanted=unique,
+                )
+                return found if found is not None else set()
             except CacheStoreError:
                 raise
             except (sqlite3.Error, ValueError, TypeError) as exc:
@@ -540,13 +582,10 @@ class LoaderCacheStore:
                 meta = self._raw_file_meta(conn, path)
                 if meta is None or meta[1]:
                     return None
-                rows = self._verify_identities(conn, meta[0], meta[2])
-                if not uids:
-                    return set()
-                return {
-                    identity for identity, uid, is_user in rows
-                    if is_user == 1 and uid in uids
-                }
+                _found, exempt = self._scan_identities(
+                    conn, meta[0], meta[2], exempt_uids=uids,
+                )
+                return exempt if exempt is not None else set()
             except CacheStoreError:
                 raise
             except (sqlite3.Error, ValueError, TypeError) as exc:
@@ -564,17 +603,10 @@ class LoaderCacheStore:
                 meta = self._raw_file_meta(conn, path)
                 if meta is None or meta[1]:
                     return None
-                rows = self._verify_identities(conn, meta[0], meta[2])
-                found = (
-                    {identity for identity, _uid, _is_user in rows if identity in unique}
-                    if unique else set()
+                found, exempt = self._scan_identities(
+                    conn, meta[0], meta[2], wanted=unique, exempt_uids=uids,
                 )
-                exempt = (
-                    {identity for identity, uid, is_user in rows
-                     if is_user == 1 and uid in uids}
-                    if uids else set()
-                )
-                return found, exempt
+                return (found or set()), (exempt or set())
             except CacheStoreError:
                 raise
             except (sqlite3.Error, ValueError, TypeError) as exc:
@@ -679,7 +711,7 @@ class LoaderCacheStore:
                 bots_digest = _digest_value([sorted_raw, bot_pairs])
                 if bots_digest != entry["rows_digest"]:
                     raise CacheStoreError("缓存全量行摘要校验失败")
-                self._verify_identities(conn, file_id, entry["identities_digest"])
+                self._scan_identities(conn, file_id, entry["identities_digest"])
                 summary = entry["summary"]
                 if summary["row_count"] != len(published):
                     raise CacheStoreError("缓存摘要与已发布行数不一致")
@@ -833,10 +865,7 @@ class LoaderCacheStore:
                             entry, revision=revision, writer_id=writer_id,
                             local_version=local_version,
                         )
-                        base_fields["identities_digest"] = _digest_value(
-                            [[identity, uid, is_user]
-                             for identity, uid, is_user in identities]
-                        )
+                        base_fields["identities_digest"] = self._identity_digest(identities)
                         files_digest = self._files_digest_from_fields(base_fields)
                         base_fields["deleted"] = 0
                         base_fields["files_digest"] = files_digest
