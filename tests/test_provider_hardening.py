@@ -310,6 +310,37 @@ def test_put_providers_preserves_models():
         assert by["snowluma"]["api_key"] == "sk-SUPER-SECRET-snow"
 
 
+def test_put_providers_rejects_invalid_fallback_scalars_without_saving():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        cfg = GlobalConfig()
+        cfg.llm = _llm()
+        cfg.llm.fallback.enabled = True
+        cfg.llm.fallback.cooldown_seconds = 90
+        client, auth, cfg_path = _panel(tmp, cfg)
+
+        invalid_payloads = [
+            {"enabled": "false"},
+            {"enabled": 0},
+            {"cooldown_seconds": -1},
+            {"cooldown_seconds": 86401},
+            {"cooldown_seconds": 12.5},
+            {"cooldown_seconds": "30"},
+            {"cooldown_seconds": None},
+            {"cooldown_seconds": True},
+        ]
+        for fallback in invalid_payloads:
+            response = client.put(
+                "/api/providers",
+                headers=auth,
+                json={"data": {"fallback": fallback}},
+            )
+            assert response.status_code == 400, (fallback, response.text)
+            reloaded = GlobalConfig.load(cfg_path)
+            assert reloaded.llm.fallback.enabled is True
+            assert reloaded.llm.fallback.cooldown_seconds == 90
+
+
 def test_put_providers_explicitly_clears_models_or_rejects_dangling_fallback():
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)

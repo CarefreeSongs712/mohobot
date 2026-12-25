@@ -1918,15 +1918,16 @@ class LLMService:
             "temperature": float(getattr(llm_snapshot, "emotion_temperature", 0.3)),
             "max_tokens": int(getattr(llm_snapshot, "emotion_max_tokens", 512)),
         }
-        # No cross-provider capability declaration exists for emotion. Keep the
-        # SDK's existing in-provider retry behavior rather than disabling it with
-        # app-managed fallback when the candidate list contains only this provider.
+        # Keep fallback enabled even for a single Emotion target so transient
+        # failures still enter the shared cooldown table. _request_with_fallback
+        # independently keeps the SDK's in-provider retries unless there are
+        # multiple application-managed targets.
         resp, active_target, error = await self._request_with_fallback(
             targets,
             lambda candidate: candidate.client.chat.completions.create(
                 model=candidate.model, **params,
             ),
-            fallback_enabled and len(targets) > 1, cooldown_seconds,
+            fallback_enabled, cooldown_seconds,
             self._fallback_budget(llm_snapshot, "emotion", targets),
         )
         if error is not None or resp is None:

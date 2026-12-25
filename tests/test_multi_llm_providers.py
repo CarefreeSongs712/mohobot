@@ -408,9 +408,103 @@ async def test_custom_fallback_budget_bounds_attempts():
     )
     elapsed = asyncio.get_running_loop().time() - started
     assert result is None and error is not None
-    assert target.provider_id == "p2"
-    assert calls == ["p0", "p1", "p2"]
+    assert calls
+    assert calls == [f"p{index}" for index in range(len(calls))]
+    assert target.provider_id == calls[-1]
+    assert len(calls) <= len(targets)
     assert elapsed < 0.3
+
+
+async def test_custom_fallback_attempt_order_without_wall_clock_dependency():
+    from mohobot.llm_service import LLMService, _ChatTarget
+
+    svc = object.__new__(LLMService)
+    svc._fallback_cooldowns = {}
+    targets = [
+        _ChatTarget(SimpleNamespace(), f"m{index}", f"p{index}", (f"k{index}", f"u{index}"))
+        for index in range(3)
+    ]
+    calls = []
+
+    async def operation(target):
+        calls.append(target.provider_id)
+        raise _status_error(503)
+
+    result, target, error = await svc._request_with_fallback(
+        targets, operation, True, 0, budget_seconds=0.3,
+    )
+
+    assert result is None and error is not None
+    assert calls == ["p0", "p1", "p2"]
+    assert target.provider_id == "p2"
+
+
+async def test_emotion_single_target_transient_failure_enters_shared_cooldown():
+    from mohobot.llm_service import LLMService
+
+    class FailingCompletions:
+        async def create(self, **kwargs):
+            raise _status_error(503)
+
+    llm = _llm_with_providers()
+    llm.emotion_provider = "deepseek"
+    llm.emotion_model = "emotion-y"
+    llm.fallback.enabled = True
+    llm.fallback.cooldown_seconds = 90
+    llm.fallback.scenarios = {
+        "emotion": {"mode": "primary_only", "targets": []},
+    }
+
+    svc = object.__new__(LLMService)
+    svc._cfg = SimpleNamespace(llm=llm)
+    svc._provider_clients = {
+        "deepseek": SimpleNamespace(
+            chat=SimpleNamespace(completions=FailingCompletions()),
+        ),
+    }
+    svc._client_identities = {}
+    svc._emotion_client = None
+    svc._fallback_cooldowns = {}
+
+    result = await svc.analyze_emotion("test")
+
+    assert result is None
+    assert len(svc._fallback_cooldowns) == 1
+    cooldown_key = next(iter(svc._fallback_cooldowns))
+    assert cooldown_key[0] == "deepseek"
+    assert cooldown_key[1] == "emotion-y"
+
+
+async def test_emotion_single_target_does_not_cool_when_fallback_disabled_or_zero():
+    from mohobot.llm_service import LLMService
+
+    class FailingCompletions:
+        async def create(self, **kwargs):
+            raise _status_error(503)
+
+    for enabled, cooldown in ((False, 90), (True, 0)):
+        llm = _llm_with_providers()
+        llm.emotion_provider = "deepseek"
+        llm.emotion_model = "emotion-y"
+        llm.fallback.enabled = enabled
+        llm.fallback.cooldown_seconds = cooldown
+        llm.fallback.scenarios = {
+            "emotion": {"mode": "primary_only", "targets": []},
+        }
+
+        svc = object.__new__(LLMService)
+        svc._cfg = SimpleNamespace(llm=llm)
+        svc._provider_clients = {
+            "deepseek": SimpleNamespace(
+                chat=SimpleNamespace(completions=FailingCompletions()),
+            ),
+        }
+        svc._client_identities = {}
+        svc._emotion_client = None
+        svc._fallback_cooldowns = {}
+
+        assert await svc.analyze_emotion("test") is None
+        assert svc._fallback_cooldowns == {}
 
 
 async def test_hot_sync_stale_failure_does_not_cool_replaced_provider():

@@ -67,7 +67,7 @@ llm:
   # 对 429 / 超时 / 连接错误 / 上游 5xx 按用途策略切换备用节点。
   # Chat 未设置场景时继承 Chat providers 池；Vision / Emotion 默认仅用首选。
   # 自定义名单只尝试明确登记的 provider/model；不要把图片/敏感文本发给未授权端点。
-  # 冷却时间内优先绕过已故障节点；设为 0 仍保留本次请求降级。
+  # 三个用途全局共用冷却表；冷却时间内优先绕过已故障节点，设为 0 仍保留本次请求降级。
   fallback:
     enabled: true
     cooldown_seconds: 90

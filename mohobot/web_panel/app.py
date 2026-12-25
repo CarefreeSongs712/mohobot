@@ -1168,9 +1168,22 @@ class WebPanel:
                     except ValueError as exc:
                         raise HTTPException(status_code=400, detail=str(exc)) from exc
                     check_references = True
-                for key in ("enabled", "cooldown_seconds"):
-                    if key in incoming:
-                        current[key] = incoming[key]
+                if "enabled" in incoming:
+                    enabled = incoming["enabled"]
+                    if type(enabled) is not bool:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="fallback.enabled 必须是布尔值",
+                        )
+                    current["enabled"] = enabled
+                if "cooldown_seconds" in incoming:
+                    cooldown = incoming["cooldown_seconds"]
+                    if type(cooldown) is not int or not 0 <= cooldown <= 86400:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="fallback.cooldown_seconds 必须是 0–86400 的整数",
+                        )
+                    current["cooldown_seconds"] = cooldown
                 cfg.llm.fallback = _normalize_llm_fallback(current)
             if "providers" in data:
                 incoming = data.get("providers")
