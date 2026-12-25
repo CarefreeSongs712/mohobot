@@ -196,6 +196,7 @@ const run = source => vm.runInContext(source, context);
   assert.equal(payload.providers.length, 2);
   assert.equal(payload.providers[1].default_model, 'new-default');
   assert.deepEqual(JSON.parse(JSON.stringify(payload.providers[1].models)), ['vision-v2','emotion-v2']);
+  assert.equal(payload.providers[1].models_explicit, true);
 
   // Vision/Emotion require explicit models and stale provider refs are not silently saved.
   const invalid = run(`providerFallbackValidationError({

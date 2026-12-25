@@ -299,7 +299,7 @@ def test_put_providers_preserves_models():
 
         data = {"providers": [
             {"id": "snowluma", "name": "S2", "base_url": "https://snow.example/v1",
-             "api_key": "", "models": []},   # 前端行编辑器不传 models
+             "api_key": "", "models": []},   # legacy clients still mean “not supplied”
             {"id": "deepseek", "name": "D", "base_url": "https://api.deepseek.com",
              "api_key": ""},
         ], "chat_provider": "snowluma"}
@@ -307,6 +307,37 @@ def test_put_providers_preserves_models():
         reloaded = GlobalConfig.load(cfg_path)
         by = {p["id"]: p for p in reloaded.llm.providers}
         assert by["snowluma"]["models"] == ["gpt-4o", "claude-sonnet-4"], by["snowluma"]["models"]
+        assert by["snowluma"]["api_key"] == "sk-SUPER-SECRET-snow"
+
+
+def test_put_providers_explicitly_clears_models_or_rejects_dangling_fallback():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        cfg = GlobalConfig()
+        cfg.llm = _llm()
+        cfg.llm.providers[0]["models"] = ["gpt-4o", "claude-sonnet-4"]
+        cfg.llm.fallback.scenarios = {
+            "vision": {"mode": "custom", "targets": [{"provider": "snowluma", "model": "claude-sonnet-4"}]},
+        }
+        client, auth, cfg_path = _panel(tmp, cfg)
+        payload = {"data": {"providers": [
+            {"id": "snowluma", "name": "S", "base_url": "https://snow.example/v1",
+             "api_key": "", "models": [], "models_explicit": True},
+            {"id": "deepseek", "name": "D", "base_url": "https://api.deepseek.com",
+             "api_key": "", "models": ["deepseek-chat"], "models_explicit": True},
+        ]}}
+        rejected = client.put("/api/providers", headers=auth, json=payload)
+        assert rejected.status_code == 400, rejected.text
+        assert "模型" in rejected.text
+
+        cfg.llm.fallback.scenarios = {}
+        cfg.save(cfg_path)
+        accepted = client.put("/api/providers", headers=auth, json=payload)
+        assert accepted.status_code == 200, accepted.text
+        reloaded = GlobalConfig.load(cfg_path)
+        by = {p["id"]: p for p in reloaded.llm.providers}
+        assert by["snowluma"]["models"] == []
+        assert by["deepseek"]["models"] == ["deepseek-chat"]
         assert by["snowluma"]["api_key"] == "sk-SUPER-SECRET-snow"
 
 

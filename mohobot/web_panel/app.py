@@ -1187,10 +1187,12 @@ class WebPanel:
                     old = current.get(str(item.get("id") or "")) or {}
                     if key in ("", self._MASK):
                         item["api_key"] = str(old.get("api_key") or "")
-                    # 前端行编辑器不维护 models; 未提交时保留原值,
-                    # 否则每次保存都会把 models 清空。
-                    if not item.get("models") and old.get("models"):
+                    # Legacy clients may omit models or send [] because their editor
+                    # did not expose the catalogue; preserve those values. New panel
+                    # payloads mark the field explicit so an intentional [] clears it.
+                    if item.get("models_explicit") is not True and not item.get("models") and old.get("models"):
                         item["models"] = list(old.get("models") or [])
+                    item.pop("models_explicit", None)
                     merged.append(item)
                 cfg.llm.providers = _normalize_providers(merged)
             if check_references:

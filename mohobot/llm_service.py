@@ -68,14 +68,17 @@ def _attempt_timeout(deadline: float | None, remaining_targets: int) -> float | 
     return max(0.0, deadline - time.monotonic()) / max(1, remaining_targets)
 
 
-async def _iter_with_deadline(stream: Any, deadline: float | None):
+async def _iter_with_deadline(
+    stream: Any, deadline: float | Callable[[], float | None] | None,
+):
     iterator = stream.__aiter__()
     while True:
         try:
-            if deadline is None:
+            current_deadline = deadline() if callable(deadline) else deadline
+            if current_deadline is None:
                 chunk = await iterator.__anext__()
             else:
-                remaining = deadline - time.monotonic()
+                remaining = current_deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("LLM fallback attempt timed out")
                 async with asyncio.timeout(remaining):
@@ -785,7 +788,6 @@ class LLMService:
         deadline = time.monotonic() + budget_seconds if budget_seconds is not None else None
         last_error: Exception | None = None
         last_target = ordered[0]
-        transient_failure_seen = False
         manage_sdk_retries = enabled and len(ordered) > 1
         for index, target in enumerate(ordered):
             last_target = target
@@ -809,12 +811,11 @@ class LLMService:
                 last_error = error
                 if deadline is not None and time.monotonic() >= deadline:
                     break
-                if not retryable and not transient_failure_seen:
-                    # A primary 400/401/403/404 is not a failover signal. Once an
-                    # earlier target had a transient failure, skip a later
-                    # misconfigured target and keep trying the approved list.
+                if not retryable and index == 0:
+                    # A permanent error on the first target is not a failover signal.
+                    # Once an earlier target failed transiently, later broken entries
+                    # are skipped while the explicit list is still being consumed.
                     break
-                transient_failure_seen = transient_failure_seen or retryable
         return None, last_target, last_error
 
     def _current_tools_schemas(self) -> list[dict]:
@@ -906,13 +907,18 @@ class LLMService:
                 **penalty_kwargs,
             )
 
+        # Direct-image requests have no Chat failover candidates. Do not cool the
+        # Chat target for a multimodal-only failure; the same endpoint is retried
+        # immediately with text after the Vision-policy description completes.
         response, active_target, request_error = await self._request_with_fallback(
-            request_targets, _create_chat, fallback_enabled, cooldown_seconds,
+            request_targets, _create_chat,
+            fallback_enabled and not direct_image,
+            cooldown_seconds if not direct_image else 0,
             self._fallback_budget(llm_snapshot, "chat", request_targets),
         )
         if request_error is not None:
-            # Direct image downgrade stays on the original client/model; never send image
-            # content to an alternate provider or retry it under a different capability set.
+            # The multimodal Chat request itself stays on the original client/model;
+            # only its text-only downgrade may use the separately configured Vision policy.
             if direct_image:
                 kind, status, _ = self._note_fallback_failure(
                     primary, request_error, False, 0,
@@ -1083,6 +1089,7 @@ class LLMService:
         )
         manage_sdk_retries = fallback_enabled and len(request_targets) > 1
         target_index = 0
+        active_attempt_deadline: float | None = None
         last_target = stream_targets[0]
         last_error: Exception | None = None
         transient_failure_seen = False
@@ -1145,6 +1152,7 @@ class LLMService:
             attempt_deadline = (
                 time.monotonic() + attempt_budget if attempt_budget is not None else None
             )
+            active_attempt_deadline = attempt_deadline
             try:
                 request_target = self._fallback_request_target(target, manage_sdk_retries)
                 stream = await _within_attempt(
@@ -1157,7 +1165,9 @@ class LLMService:
                 tool_calls_buffer = {}
                 stream_usage = None
                 got_any_data = False
-                async for chunk in _iter_with_deadline(stream, attempt_deadline):
+                async for chunk in _iter_with_deadline(
+                    stream, lambda: active_attempt_deadline,
+                ):
                     usage = getattr(chunk, "usage", None)
                     if usage is not None:
                         stream_usage = usage
@@ -1166,6 +1176,9 @@ class LLMService:
                         continue
                     if delta.content:
                         got_any_data = True
+                        # The custom budget only bounds selecting the first visible
+                        # response; a successful long stream must not be truncated.
+                        active_attempt_deadline = None
                         full_content += delta.content
                         yield (delta.content, False)
                     if delta.tool_calls:
@@ -1190,7 +1203,9 @@ class LLMService:
                 if stream is not None:
                     await _close_abandoned(stream)
                 kind, status, retryable = self._note_fallback_failure(
-                    target, error, fallback_enabled, cooldown_seconds,
+                    target, error,
+                    fallback_enabled and not direct_image,
+                    cooldown_seconds if not direct_image else 0,
                 )
                 last_error = error
                 transient_failure_seen = transient_failure_seen or retryable
@@ -1212,7 +1227,8 @@ class LLMService:
                     )
                     continue
                 if (
-                    not got_any_data and fallback_enabled and retryable
+                    not got_any_data and fallback_enabled
+                    and (retryable or transient_failure_seen)
                     and target_index + 1 < len(stream_targets)
                     and (stream_deadline is None or time.monotonic() < stream_deadline)
                 ):

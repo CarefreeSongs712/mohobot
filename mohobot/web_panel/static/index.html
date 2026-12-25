@@ -602,7 +602,7 @@ tbody tr:hover { background: rgba(255,255,255,.025); }
       </div>
       <section id="provider-fallback-settings" class="provider-fallback" aria-labelledby="provider-fallback-title">
         <h3 id="provider-fallback-title">按用途设置备用顺序</h3>
-        <p class="provider-fallback-note">Chat 包含普通回复、上下文总结和插件文本补全。Vision 仅用于图片转述，不控制直接图片 Chat；图片不会因 Vision 备用而发送给文本模型。</p>
+        <p class="provider-fallback-note">Chat 包含普通回复、上下文总结和插件文本补全。Vision 控制图片转述；直发图片 Chat 失败后会转入 Vision 策略，因此可能把图片发送给 Vision 备用目标。</p>
         <div id="provider-fallback-editor"></div>
       </section>
       <div class="form-row" style="justify-content:flex-end;margin-top:10px">
@@ -2960,6 +2960,7 @@ async function saveProviders() {
     api_key: r.querySelector('.p-key').value,
     default_model: r.querySelector('.p-model').value.trim(),
     models: (r.querySelector('.p-models')?.value || '').split(',').map(model => model.trim()).filter(Boolean),
+    models_explicit: true,
   })).filter(p => p.id);
   const fallbackScenarios = {};
   for (const role of providerFallbackRoles) {

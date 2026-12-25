@@ -450,6 +450,30 @@ async def test_non_retryable_failure_does_not_cross_provider():
     assert svc._fallback_cooldowns == {}
 
 
+async def test_non_retryable_after_transient_skips_to_next_provider():
+    from mohobot.llm_service import LLMService, _ChatTarget
+
+    svc = object.__new__(LLMService)
+    svc._fallback_cooldowns = {}
+    targets = [
+        _ChatTarget(SimpleNamespace(), f"m{i}", f"p{i}", (f"k{i}", f"u{i}"))
+        for i in range(3)
+    ]
+    calls = []
+
+    async def operation(target):
+        calls.append(target.provider_id)
+        if target.provider_id == "p0":
+            raise _status_error(503)
+        if target.provider_id == "p1":
+            raise _status_error(401)
+        return "ok"
+
+    result, target, error = await svc._request_with_fallback(targets, operation, True, 90)
+    assert (result, target.provider_id, error) == ("ok", "p2", None)
+    assert calls == ["p0", "p1", "p2"]
+
+
 class _BrokenStream:
     def __init__(self, error):
         self.error = error
@@ -476,6 +500,23 @@ class _TextStream:
         if self._text is None:
             raise StopAsyncIteration
         text, self._text = self._text, None
+        delta = SimpleNamespace(content=text, tool_calls=None)
+        return SimpleNamespace(usage=None, choices=[SimpleNamespace(delta=delta)])
+
+
+class _DelayedTextStream:
+    def __init__(self, delays_and_text):
+        self._items = list(delays_and_text)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self._items:
+            raise StopAsyncIteration
+        delay, text = self._items.pop(0)
+        if delay:
+            await asyncio.sleep(delay)
         delta = SimpleNamespace(content=text, tool_calls=None)
         return SimpleNamespace(usage=None, choices=[SimpleNamespace(delta=delta)])
 
@@ -534,6 +575,123 @@ async def test_vision_custom_route_retries_with_explicit_model():
     assert result == "图片描述"
     assert [call["model"] for call in primary.calls] == ["gpt-4o"]
     assert [call["model"] for call in backup.calls] == ["vision-x"]
+
+
+async def test_stream_custom_budget_does_not_cut_off_after_visible_output():
+    from mohobot.llm_service import LLMService
+    from mohobot import llm_service as llm_service_module
+
+    target = SimpleNamespace(chat=SimpleNamespace(completions=_StreamCompletions([
+        _DelayedTextStream([(0, "首段"), (0.06, "尾段")]),
+    ])))
+    svc = object.__new__(LLMService)
+    llm = _llm_with_providers()
+    llm.chat_provider = "snowluma"
+    llm.fallback.enabled = True
+    llm.fallback.scenarios = {"chat": {"mode": "custom", "targets": [
+        {"provider": "deepseek", "model": "backup-model"},
+    ]}}
+    svc._cfg = SimpleNamespace(llm=llm)
+    svc._provider_clients = {"snowluma": target, "deepseek": SimpleNamespace()}
+    svc._client_identities = {}
+    svc._available = True
+    svc._fallback_cooldowns = {}
+    svc._tools_schemas = []
+    svc._current_tools_schemas = lambda: []
+
+    async def build_messages(*args, **kwargs):
+        return [{"role": "user", "content": "hello"}]
+
+    async def record_usage(*args, **kwargs):
+        return None
+
+    svc._build_messages = build_messages
+    svc._record_usage = record_usage
+    original_budget = llm_service_module._CUSTOM_FALLBACK_BUDGET["chat"]
+    llm_service_module._CUSTOM_FALLBACK_BUDGET["chat"] = 0.02
+    try:
+        chunks = [chunk async for chunk in svc.chat_stream("bot", None, [], {})]
+    finally:
+        llm_service_module._CUSTOM_FALLBACK_BUDGET["chat"] = original_budget
+
+    assert chunks == [("首段", False), ("尾段", False), ("", True)]
+
+
+async def test_stream_first_non_retryable_does_not_start_fallback():
+    from mohobot.llm_service import LLMService
+
+    clients = {
+        provider: SimpleNamespace(chat=SimpleNamespace(completions=_StreamCompletions([
+            _BrokenStream(_status_error(401)) if provider == "snowluma" else _TextStream("should not run"),
+        ])))
+        for provider in ("snowluma", "deepseek")
+    }
+    llm = _llm_with_providers()
+    llm.chat_provider = "snowluma"
+    llm.fallback.enabled = True
+    svc = object.__new__(LLMService)
+    svc._cfg = SimpleNamespace(llm=llm)
+    svc._provider_clients = clients
+    svc._client_identities = {}
+    svc._available = True
+    svc._fallback_cooldowns = {}
+    svc._tools_schemas = []
+    svc._current_tools_schemas = lambda: []
+
+    async def build_messages(*args, **kwargs):
+        return [{"role": "user", "content": "hello"}]
+
+    async def record_usage(*args, **kwargs):
+        return None
+
+    svc._build_messages = build_messages
+    svc._record_usage = record_usage
+    chunks = [chunk async for chunk in svc.chat_stream("bot", None, [], {})]
+    assert len(clients["snowluma"].chat.completions.calls) == 1
+    assert clients["deepseek"].chat.completions.calls == []
+    assert chunks[-1][1] is True
+
+
+async def test_stream_non_retryable_after_transient_skips_to_next_provider():
+    from mohobot.llm_service import LLMService
+
+    streams = [
+        _BrokenStream(_status_error(503)),
+        _BrokenStream(_status_error(401)),
+        _TextStream("third target"),
+    ]
+    clients = {
+        provider: SimpleNamespace(chat=SimpleNamespace(
+            completions=_StreamCompletions([stream]),
+        ))
+        for provider, stream in zip(("snowluma", "deepseek", "p3"), streams)
+    }
+    llm = _llm_with_providers()
+    llm.providers.append({
+        "id": "p3", "name": "P3", "base_url": "https://p3.invalid/v1",
+        "api_key": "k3", "default_model": "m3", "models": ["m3"],
+    })
+    llm.chat_provider = "snowluma"
+    llm.fallback.enabled = True
+    svc = object.__new__(LLMService)
+    svc._cfg = SimpleNamespace(llm=llm)
+    svc._provider_clients = clients
+    svc._client_identities = {}
+    svc._available = True
+    svc._fallback_cooldowns = {}
+    svc._tools_schemas = []
+    svc._current_tools_schemas = lambda: []
+
+    async def build_messages(*args, **kwargs):
+        return [{"role": "user", "content": "hello"}]
+
+    async def record_usage(*args, **kwargs):
+        return None
+
+    svc._build_messages = build_messages
+    svc._record_usage = record_usage
+    chunks = [chunk async for chunk in svc.chat_stream("bot", None, [], {})]
+    assert chunks == [("third target", False), ("", True)]
 
 
 async def test_stream_iterator_failure_retries_before_visible_output():
