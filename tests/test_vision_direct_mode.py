@@ -43,7 +43,9 @@ def _image_event(url: str = "https://img.example/a.jpg"):
     return event
 
 
-def _stub_service(mode: str, captured: list, fail_first: bool = False, llm=None):
+def _stub_service(
+    mode: str, captured: list, fail_first: bool = False, llm=None, fail_second=None,
+):
     """最小 LLMService: 只借用 _prepare_messages/_build_messages 与 chat()。"""
     from mohobot.llm_service import LLMService
 
@@ -73,6 +75,8 @@ def _stub_service(mode: str, captured: list, fail_first: bool = False, llm=None)
             captured.append(("request", kwargs.get("messages")))
             if fail_first and calls["n"] == 1:
                 raise RuntimeError("400 model does not support image input")
+            if fail_second is not None and calls["n"] == 2:
+                raise fail_second
             return SimpleNamespace(
                 choices=[SimpleNamespace(message=SimpleNamespace(content="好的", tool_calls=None))],
                 usage=None,
@@ -124,6 +128,42 @@ async def test_direct_mode_falls_back_to_describe_on_failure():
     assert len(requests) == 2, requests
     assert isinstance(requests[0][-1]["content"], list), "首次应为多模态"
     assert isinstance(requests[1][-1]["content"], str), "回退后应为纯文本"
+
+
+async def test_direct_stream_downgrade_failure_does_not_cool_chat_target():
+    import httpx
+    from openai import APIStatusError
+
+    captured = []
+    service = _stub_service("direct", captured)
+    calls = []
+
+    def status_error():
+        response = httpx.Response(
+            503, request=httpx.Request("POST", "https://chat.invalid/v1/chat/completions"),
+        )
+        return APIStatusError("upstream unavailable", response=response, body=None)
+
+    class Completions:
+        async def create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise RuntimeError("400 model does not support image input")
+            raise status_error()
+
+    service._chat_client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    service._client_identities = {}
+    service._fallback_cooldowns = {}
+    service._tools_schemas = []
+    service._current_tools_schemas = lambda: []
+
+    chunks = [chunk async for chunk in service.chat_stream("bot_001", _image_event(), [], {})]
+
+    assert len(calls) == 2
+    assert isinstance(calls[0]["messages"][-1]["content"], list)
+    assert isinstance(calls[1]["messages"][-1]["content"], str)
+    assert chunks[-1][1] is True
+    assert service._fallback_cooldowns == {}
 
 
 async def test_direct_mode_downgrade_uses_configured_vision_backup():

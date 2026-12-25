@@ -121,6 +121,8 @@ const run = source => vm.runInContext(source, context);
   assert.equal(loaded.emotion.mode, 'primary_only');
   assert.equal(loaded.vision.mode, 'custom');
   assert.match(fallbackBox.innerHTML, /插件文本补全/);
+  run(`providerFallbackDraft.activeRole='vision'; renderProviderFallback();`);
+  assert.match(fallbackBox.innerHTML, /Vision 自定义备用可能接收原图片/);
   mockProviderResponse.fallback.scenarios = {chat:{mode:'inherit',targets:[]}};
   await context.loadProviders();
   loaded = JSON.parse(run('JSON.stringify(providerFallbackDraft.scenarios)'));

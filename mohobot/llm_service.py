@@ -1202,10 +1202,14 @@ class LLMService:
             except Exception as error:
                 if stream is not None:
                     await _close_abandoned(stream)
+                # A direct-image downgrade is a single-provider compatibility retry,
+                # not a Chat failover candidate; do not cool that Chat target if its
+                # text-only retry also fails (matches the non-streaming path).
+                direct_describe_retry = describe_retry
                 kind, status, retryable = self._note_fallback_failure(
                     target, error,
-                    fallback_enabled and not direct_image,
-                    cooldown_seconds if not direct_image else 0,
+                    fallback_enabled and not direct_image and not direct_describe_retry,
+                    cooldown_seconds if not direct_image and not direct_describe_retry else 0,
                 )
                 last_error = error
                 transient_failure_seen = transient_failure_seen or retryable

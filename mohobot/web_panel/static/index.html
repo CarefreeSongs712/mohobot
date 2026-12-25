@@ -2790,7 +2790,7 @@ function renderProviderFallback() {
     Object.entries(providerFallbackModeLabels).map(([value, label]) => `<option value="${value}"${policy.mode === value ? ' selected' : ''}>${label}</option>`).join('') +
     '</select></div>';
   if (role === 'chat') html += `<p class="provider-fallback-note">Chat 包含普通回复、上下文总结和插件文本补全。继承表示沿用当前 Chat 提供商池；留空备用模型表示使用该提供商当前默认模型。</p>`;
-  if (role === 'vision') html += '<p class="provider-fallback-note">Vision 仅用于把图片转成文字描述，不控制直接图片 Chat。继承表示只用首选提供商；图片不会因 Vision 备用而发送给文本模型；每个备用项都必须选模型。</p>';
+  if (role === 'vision') html += '<p class="provider-fallback-note">Vision 用于独立图片转述；直发图片 Chat 失败后也会重新转述并按 Vision 策略处理，因此 Vision 自定义备用可能接收原图片。继承表示只用首选提供商；每个备用项都必须选模型。</p>';
   if (role === 'emotion') html += '<p class="provider-fallback-note">Emotion 独立于 Chat 备用顺序；继承表示只用首选提供商；每个备用项都必须选模型。</p>';
   if (role !== 'chat' && policy.mode === 'custom' && policy.targets.length) html += '<p class="provider-fallback-send-notice" role="note">此用途请求可能发送到选中的其他提供商；请确认该提供商适合接收这些数据。</p>';
   if (policy.mode === 'custom') {
