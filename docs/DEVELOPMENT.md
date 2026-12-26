@@ -292,14 +292,14 @@ interceptors = [ban_filter, plugin_system, command_handler, keyword_filter]
 1. **记录群内 bot 存在**（`note_group_message`）→ 全局指令去重与合并回复的依据。
 2. **群聊最近消息缓冲**（`_note_group_recent`，内存 `_group_recent_msgs`，单条截断 80 字）。
 3. **环境感知收集**（`plugin_system.collect_perception` → 缓存 `_perception_text`）。
-4. **群聊多 bot 合并回复**（`_try_merged_group_reply`）：命中 `_MERGED_GROUP_TRIGGERS` 且群内多 bot 时，由随机选中的 bot 收集全部 bot 回复，发一条合并转发，其余 bot 静默；返回 `True` 即消费掉。存在 @ 定向时不做合并。
-5. **插件观察钩子**（`plugin_system.dispatch_observed`）：**所有消息**（含未 @bot 的群消息）在 gate 之前先过一遍插件。返回 `(True, reply)` 即消费。存在 @ 定向时钩子照常运行以保留副作用，但未被 @ 的 bot 的消费结果被丢弃。
+4. **群聊多 bot 合并回复**（`_try_merged_group_reply`）：命中 `_MERGED_GROUP_TRIGGERS` 且群内多 bot 时，由随机选中的 bot 收集全部 bot 回复，发一条合并转发，其余 bot 静默；返回 `True` 即消费掉。存在 @ 定向（开头 @ 任意具体 QQ，含外部 bot）时不做合并。
+5. **插件观察钩子**（`plugin_system.dispatch_observed`）：**所有消息**（含未 @bot 的群消息）在 gate 之前先过一遍插件。返回 `(True, reply)` 即消费。存在 @ 定向时钩子照常运行以保留副作用，但未被 @ 的 bot 的消费结果被丢弃（开头 @ 外部 bot 时所有本框架 bot 都丢弃消费结果）。
 6. **群 gate**（`_should_respond_to_group`）—— 只在以下情况放行：
    - 文本以 `/` 开头（命令）
    - 文本 strip 后 lower == `ping`（全局，无需斜杠）
    - **直接 @ 本 bot 的 QQ**（不是 @all）
    - 引用的消息 id 属于**本 bot 自己发过的**（`BotInstance.is_my_message` 追踪）
-6.5. **@ 定向**（`_mention_restricts_command`）：消息里 @ 了**具体 bot**（不含 @全体）时，指令只由被 @ 的 bot 执行；@ 多只则它们各自执行，未被 @ 的 bot 静默跳过。此判断优先于第 7 步抽签；未知指令提醒与 `no_prefix_triggers` 同样遵循。没有 @ 任何 bot 时行为不变。
+6.5. **@ 定向**（`_mention_restricts_command`）：消息开头（首个非空白正文段之前）@ 了**任意具体 QQ**（含其他框架的 bot、普通成员；不含 @全体）时，指令只由该 QQ 对应的本框架 bot 执行；@ 多只则它们各自执行，未被 @ 的 bot 静默跳过，@ 外部 bot 时本框架所有 bot 都跳过。指令正文里的 @（如 `/ban @某人`）视为参数，不当作定向。没有开头 @ 目标时，保留「@ 了已绑定 bot（任意位置）才定向」的兼容规则；没有任何具体 @ 目标时行为不变。此判断优先于第 7 步抽签；未知指令提醒与 `no_prefix_triggers` 同样遵循。
 7. **全局指令去重**（`_should_defer_global_command`）：命中全局指令且群内多 bot 时，只有随机抽签选中的 bot 继续（存在 @ 定向时不做抽签）。
 8. **私聊图片限流**（`_check_image_rate_limit`，10 秒冷却，超限剥掉 image 段只留文本）。
 9. **图片引用归一化**（`_normalize_image_segments`）：NapCat 群图常只有 `file` 没有 `url`，经 `get_image` API 换 base64 → data URI。
@@ -605,9 +605,9 @@ self._daily_task = self._task_supervisor.create_task(
 
 **群内多 bot 去重机制**：`message_handler._should_defer_global_command` 收集内置 `{"/help","/tts"}` + 所有插件的 `global_triggers` + 前缀集 `("/ban","/pass","/dec-")`，命中后调 `BotManager.claim_global_command(group_id, group_message_fingerprint(event))` 认领 —— 指纹由「发送者+时间+消息签名」组成，不含账号独有的 `message_id`，因此同一条物理消息经多个账号推送时得到**同一个 owner**，不会出现都回或都不回。认领结果在 TTL 内复用；owner 离线/被禁用/离开该群时按实时候选重选。只有具备发送能力（Event+API，或 Universal）的 bot 才进入候选，Event-only 连接不参与，避免选中后发送必然失败。
 
-**@ 定向优先于抽签**：消息里只要 @ 了具体 bot（`at` 段的 `qq` 不是 `all`），就只由被 @ 的 bot 执行指令；@ 多只则多只都执行；未被 @ 的 bot 静默。此时不抽签、不合并回复。未 @ 任何 bot 时才走上面的抽签。`qq=0`（未绑定）的 bot 不会被 `@0` 命中。
+**@ 定向优先于抽签**：消息开头的 `at` 段点名任意具体 QQ（含未绑定到 Mohobot 的外部 bot/成员；`qq` 不是 `all`）时，只由该 QQ 对应的本框架 bot 执行指令；@ 多只则多只都执行；未被 @ 的 bot 静默；@ 外部 bot 时本框架全部跳过。开头 @ 外部 bot 时同样不抽签、不合并回复、观察钩子消费不生效。正文之后的 `at` 段视为指令参数（如 `/ban @某人`）。没有开头 @ 目标时，兼容旧的「@ 了已绑定 bot（任意位置）才定向」判断；没有任何具体 @ 目标（包含仅 @全体）时才走抽签。`qq=0`（未绑定）的 bot 不会被 `@0` 命中。
 
-实现位置：`BotManager.bot_ids_for_qqs()`（QQ→bot_id，只认已绑定且在线的）、`extract_at_targets()`（CQ/数组两种格式解析）、`MessageHandler._mention_restricts_command()`。
+实现位置：`MessageHandler._leading_at_targets()`（开头具体 QQ 目标）、`_bot_qq_for_event()`（当前 bot QQ）、`_mention_restricts_command()`、`_try_merged_group_reply()`、`_should_defer_global_command()`；兼容判断仍用 `BotManager.bot_ids_for_qqs()`（QQ→bot_id，只认已绑定且在线的）与 `extract_at_targets()`（CQ/数组两种格式解析）。
 
 **CQ 与数组消息**：框架路由、引用 ID、命令/封禁正文、ping、最近图片读取共用 `utils/cq_code.py` 的段视图。CQ 先识别控制段再单层解码实体；数组字段不重复解码，转义的 CQ 字样保持普通文本。引用 ID 支持 OneBot 负数，群引用触发仍只认当前 bot 在当前群登记过的发送 ID；不通过 `get_msg` 推测门控归属。图片归一化/私聊限流只修改请求内事件与段副本，不覆盖调用方事件或原始 history。插件自己的私有解析器仍须自行兼容两种协议表示。
 

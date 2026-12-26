@@ -481,15 +481,52 @@ class MessageHandler:
             logger.debug(f"解析被 @ 的 bot 失败: {e}")
             return set()
 
+    @staticmethod
+    def _leading_at_targets(event: GroupMessageEvent) -> list[str]:
+        """消息开头、首个非空白文本段之前的 @ 目标 QQ 号。
+
+        开头可带引用/图片/表情等段；一旦出现正文，后面的 at 段视为指令参数
+        (例如 ``/ban @某人``)，不当作对某个 bot 的点名。``@全体`` 忽略。
+        """
+        targets: list[str] = []
+        for seg in message_segments(event.message):
+            seg_type = seg.get("type")
+            data = seg.get("data") or {}
+            if seg_type == "text":
+                text = data.get("text")
+                if isinstance(text, str) and text.strip():
+                    break
+                continue
+            if seg_type != "at":
+                continue
+            qq = str(data.get("qq") or "").strip()
+            if qq.isdigit() and qq not in targets:
+                targets.append(qq)
+        return targets
+
+    def _bot_qq_for_event(self, bot_id: str, event: GroupMessageEvent) -> str:
+        instance = None
+        if self._ws and getattr(self._ws, "_bot_manager", None):
+            instance = self._ws._bot_manager.get(bot_id)
+        if instance is not None:
+            qq = str(getattr(instance, "qq", "") or "")
+            if qq and qq != "0":
+                return qq
+        return str(getattr(event, "self_id", "") or "")
+
     def _mention_restricts_command(
         self, bot_id: str, event: GroupMessageEvent,
     ) -> bool:
-        """该指令是否应因"@ 了别的 bot 而不是我"被跳过。
+        """该指令是否应因"@ 了别的具体目标而不是我"被跳过。
 
-        规则: 群消息里只要 @ 了至少一只已绑定的 bot, 指令就只由被 @ 的 bot
-        执行(@ 多只则多只各自执行); 未被 @ 的 bot 一律跳过。没有 @ 任何 bot
-        时返回 False, 保持原有抽签/全执行语义不变。
+        规则: 群消息开头 @ 了任意具体 QQ(包括其他框架的 bot 或普通成员)时,
+        只由被 @ 的 bot 执行(@ 多只则各自执行); 未被 @ 的 bot 一律跳过。
+        没有开头 @ 目标时，保留旧的"@ 了已绑定 bot(任意位置)才定向"规则，
+        避免破坏 ``/ban @某人`` 这类把 @ 当参数的命令。@全体不算点名。
         """
+        targets = self._leading_at_targets(event)
+        if targets:
+            return self._bot_qq_for_event(bot_id, event) not in targets
         mentioned = self._mentioned_bot_ids(event)
         if not mentioned:
             return False
@@ -595,10 +632,22 @@ class MessageHandler:
         ban_command = (
             ban_interceptor is not None and ban_interceptor.is_ban_command(event)
         )
+        if (
+            ban_command and isinstance(event, GroupMessageEvent)
+            and self._mention_restricts_command(bot_id, event)
+        ):
+            logger.debug(f"封禁指令定向给被 @ 的目标, {bot_id} 跳过 (group={event.group_id})")
+            return
 
         # A/B commands bypass repeat filtering, perception/plugins/emotion and LLM context.
         ab_text = extract_plain_text(event.message).strip()
         if ab_text.split(maxsplit=1)[0:1] and ab_text.split(maxsplit=1)[0].lower() == "/ab" and getattr(self, "_persona_ab", None) is not None:
+            if (
+                isinstance(event, GroupMessageEvent)
+                and self._mention_restricts_command(bot_id, event)
+            ):
+                logger.debug(f"/ab 定向给被 @ 的目标, {bot_id} 跳过 (group={event.group_id})")
+                return
             response = await self._persona_ab.command(bot_id, event, ab_text.split()[1:])
             await self._send_reply(bot_id, event, response)
             return
@@ -2547,8 +2596,9 @@ class MessageHandler:
         if not is_global:
             return False
         # @ 定向优先于抽签: 被 @ 的 bot 都应执行(可能多只), 未被 @ 的已在
-        # gate 阶段跳过, 这里不能再抽签削掉其中一部分。
-        if self._mentioned_bot_ids(event):
+        # gate 阶段跳过, 这里不能再抽签削掉其中一部分。开头 @ 任意具体 QQ
+        # (包括其他框架的 bot)同样属于定向，不能落入随机抽签。
+        if self._leading_at_targets(event) or self._mentioned_bot_ids(event):
             return False
         # 随机选中的 bot 才回复(同一条消息多 bot 协程共享同一抽签结果)。
         # issue #127: 各账号 message_id 不同, 用跨账号稳定指纹认领, 避免
@@ -2594,9 +2644,10 @@ class MessageHandler:
         bots = bm.bots_in_group(group_id)
         if len(bots) <= 1:
             return False  # 单 bot 群: 走原流程即可
-        # @ 定向: 用户点名了具体 bot 时, 由被 @ 的 bot 各自正常回复
+        # @ 定向: 用户点名了具体目标时, 由被 @ 的 bot 各自正常回复
         # (不合并成一条转发, 否则"@ A"却收到包含 A 与 B 的合并消息)。
-        if self._mentioned_bot_ids(event):
+        # 开头 @ 外部 bot 时也由 gate 拦截，不能让合并回复抢先执行。
+        if self._leading_at_targets(event) or self._mentioned_bot_ids(event):
             return False
         sender = bm.pick_bot_for_group(
             group_id, self._group_message_fingerprint(event)) or bots[0]
