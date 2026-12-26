@@ -547,9 +547,6 @@ class GlobalConfig:
     admins: list[int] = field(default_factory=list)  # 全局管理员 QQ 号(封禁/插件命令共用)
     # 用量统计排除的模型: 这些模型的调用不计入 WebUI 用量统计(记录仍落盘, 重启生效)
     usage_excluded_models: list[str] = field(default_factory=list)
-    # LLM 排除群: 这些群号内 bot 不做 LLM 聊天回复(@/引用/ping 均静默), 插件与
-    # 命令不受影响(WebPanel 保存 setattr 同一实例, 天然热生效)
-    llm_excluded_groups: list[int] = field(default_factory=list)
     # 由外部服务(如 Koishi)独占处理的群; 框架收到消息后仍先归档, 随后完全静默。
     external_service_groups: list[int] = field(default_factory=list)
     server: ServerConfig = field(default_factory=ServerConfig)
@@ -653,7 +650,6 @@ class GlobalConfig:
                 str(m).strip() for m in (raw.get("usage_excluded_models") or [])
                 if str(m).strip()
             ],
-            llm_excluded_groups=_int_list(raw.get("llm_excluded_groups")),
             external_service_groups=_int_list(raw.get("external_service_groups")),
             server=ServerConfig(
                 host=server_raw.get("host", "0.0.0.0"),
@@ -936,7 +932,6 @@ class GlobalConfig:
             },
             "admins": list(self.admins),
             "usage_excluded_models": list(self.usage_excluded_models),
-            "llm_excluded_groups": list(self.llm_excluded_groups),
             "external_service_groups": list(self.external_service_groups),
             "ban": {
                 "enabled": self.ban.enabled,
@@ -1107,7 +1102,6 @@ class GlobalConfig:
             },
             "admins": list(self.admins),
             "usage_excluded_models": list(self.usage_excluded_models),
-            "llm_excluded_groups": list(self.llm_excluded_groups),
             "external_service_groups": list(self.external_service_groups),
             "ban": {
                 "enabled": self.ban.enabled,

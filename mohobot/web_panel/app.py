@@ -636,12 +636,6 @@ class WebPanel:
                         "ignore_auto_reply"):
                 if key in data:
                     setattr(cfg, key, data[key])
-            # LLM 排除群(整数列表, 清洗为合法群号)
-            if "llm_excluded_groups" in data:
-                cfg.llm_excluded_groups = [
-                    int(g) for g in (data["llm_excluded_groups"] or [])
-                    if str(g).strip().isdigit()
-                ]
             if "external_service_groups" in data:
                 from mohobot.models.config import _int_list
                 cfg.external_service_groups = _int_list(data["external_service_groups"])

@@ -259,6 +259,12 @@ class PluginSystem(Interceptor):
         updater = getattr(instance, "on_config_update", None)
         if updater is not None and inspect.iscoroutinefunction(updater):
             raise ManifestError("on_config_update 必须是同步函数")
+        for hook_name in ("group_disabled", "group_llm_excluded"):
+            hook = getattr(instance, hook_name, None)
+            if hook is not None and (
+                not callable(hook) or inspect.iscoroutinefunction(hook)
+            ):
+                raise ManifestError(f"{hook_name} 必须是同步函数")
         tick = getattr(instance, "on_tick", None)
         interval = getattr(instance, "interval_sec", None)
         if tick is not None and interval is not None:
@@ -730,6 +736,43 @@ class PluginSystem(Interceptor):
             and meta.get("loaded", False)
             and meta.get("_ready", True)
         )
+
+    def _plugin_group_policy(self, group_id, hook_name: str) -> bool:
+        """Collect a synchronous per-group policy from active plugins (ANY true wins)."""
+        if group_id is None or isinstance(group_id, bool):
+            return False
+        if isinstance(group_id, int):
+            gid = group_id
+        elif isinstance(group_id, str):
+            text = group_id.strip()
+            if not text:
+                return False
+            try:
+                gid = int(text)
+            except ValueError:
+                return False
+        else:
+            return False
+        for meta in tuple(self._plugins):
+            if not self._can_dispatch(meta):
+                continue
+            handler = getattr(meta.get("instance"), hook_name, None)
+            if not callable(handler):
+                continue
+            try:
+                if handler(gid):
+                    return True
+            except Exception as exc:
+                logger.error(f"Plugin {meta.get('name', '?')} {hook_name} failed: {exc}")
+        return False
+
+    def group_disabled(self, group_id) -> bool:
+        """群是否被插件完全禁用(bot 不处理群事件, 也不向群内发送消息)."""
+        return self._plugin_group_policy(group_id, "group_disabled")
+
+    def group_llm_excluded(self, group_id) -> bool:
+        """群是否被插件排除 LLM 聊天回复(命令与插件拦截器仍正常处理)."""
+        return self._plugin_group_policy(group_id, "group_llm_excluded")
 
     async def _run_plugin_handler(self, meta, handler, *args, default=None):
         if not self._can_dispatch(meta):

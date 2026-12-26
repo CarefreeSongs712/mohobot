@@ -36,7 +36,7 @@
 
 - **多 Bot**：群内多 Bot 去重、@ 定向、合并回复是否受影响；
 - **数据分层**：是否触碰 history（只追加）/ contexts（可写工作记忆）/ SQLite（完成轮次）三者边界；
-- **群 gate**：命令、ping、@、引用等触发条件是否变化，`llm_excluded_groups` 与 `external_service_groups` 语义是否保持；
+- **群 gate**：命令、ping、@、引用等触发条件是否变化，`group_control` 的 LLM 排除群/完全禁用群与 `external_service_groups` 语义是否保持；
 - **权限**：管理员判定、命令折叠、面板/审核面板认证；
 - **配置生效方式**：热同步还是重启（容量/信号量类通常需重启）；
 - **安全**：是否引入新的外部请求、文件路径、凭据或渲染注入面。

@@ -46,7 +46,7 @@ class MessageHandler:
     Flow:
       1. Receive raw OneBot event
       2. Archive to history/ (JSONL raw event log)
-      3. External-service group gate (all group events), then classify/dispatch
+      3. External-service / plugin-disabled group gate (all group events), then classify/dispatch
       4. Message ban precheck → perception/merged reply/observe → mention gate
       5. Interceptors run in registered order (ban commands keep their exceptions)
       6. Legacy path: Context load → LLM streaming → reply-quote first chunk
@@ -230,15 +230,19 @@ class MessageHandler:
                 or raw.get("message_type") == "private"
                 or (isinstance(event, RequestEvent) and event.request_type == "friend")
             )
-            if (
-                not private_event and group_id
-                and self._is_external_service_group(group_id)
-            ):
-                logger.debug(
-                    f"Skipping external-service group event: "
-                    f"bot={bot_id}, group={group_id}, type={event.post_type}"
-                )
-                return
+            if not private_event and group_id:
+                if self._is_external_service_group(group_id):
+                    logger.debug(
+                        f"Skipping external-service group event: "
+                        f"bot={bot_id}, group={group_id}, type={event.post_type}"
+                    )
+                    return
+                if self._group_disabled(group_id):
+                    logger.debug(
+                        f"Skipping plugin-disabled group event: "
+                        f"bot={bot_id}, group={group_id}, type={event.post_type}"
+                    )
+                    return
 
             # Step 2: Classify and dispatch
             if isinstance(event, MessageEvent):
@@ -420,18 +424,27 @@ class MessageHandler:
         )
 
     def _group_llm_excluded(self, group_id) -> bool:
-        """该群是否在 LLM 排除名单(llm_excluded_groups): 命中则不做 LLM 聊天回复。
-
-        配置读取自共享 GlobalConfig 实例; 保存后需通过 main 调用 sync_config
-        原位同步, 不能假定 WebPanel 重新加载/保存的配置就是该共享实例。
-        """
-        cfg = getattr(self, "_global_config", None)
-        if cfg is None:
+        """该群是否被已启用插件排除 LLM 聊天回复(命中则跳过聊天链与 ping)。"""
+        plugins = getattr(self, "_plugins", None)
+        checker = getattr(plugins, "group_llm_excluded", None)
+        if not callable(checker):
             return False
-        excluded = getattr(cfg, "llm_excluded_groups", None) or []
         try:
-            return int(group_id) in excluded
-        except (TypeError, ValueError):
+            return bool(checker(group_id))
+        except Exception as exc:
+            logger.error(f"Plugin group_llm_excluded check failed: {exc}")
+            return False
+
+    def _group_disabled(self, group_id) -> bool:
+        """该群是否被已启用插件完全禁用(所有群事件与出站群消息都拦)。"""
+        plugins = getattr(self, "_plugins", None)
+        checker = getattr(plugins, "group_disabled", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker(group_id))
+        except Exception as exc:
+            logger.error(f"Plugin group_disabled check failed: {exc}")
             return False
 
     async def _should_respond_to_group(self, bot_id: str, event: GroupMessageEvent) -> bool:
@@ -587,6 +600,14 @@ class MessageHandler:
             f"type={event.message_type}, text='{text_preview}'"
         )
 
+        # 插件完全禁用群: 归档之后立即退出, 不走封禁/AB/感知/合并/观察/命令/LLM。
+        # handle_event 已对群事件统一拦截; 这里兜住直接调用 _handle_message 的路径。
+        if isinstance(event, GroupMessageEvent) and self._group_disabled(event.group_id):
+            logger.debug(
+                f"Skipping plugin-disabled group message: bot={bot_id}, group={event.group_id}"
+            )
+            return
+
         # 归档已在 handle_event 完成: 在任何观察/感知/合并/图片/LLM 前统一封禁。
         # 这里只判断消息策略, 不执行命令; 封禁命令跳过旁路消费后交原拦截链。
         ban_interceptor = self._get_ban_interceptor()
@@ -710,9 +731,9 @@ class MessageHandler:
                     await self._send_reply(bot_id, event, response)
                 return
 
-        # ── LLM 排除群: 名单内的群不做 LLM 聊天回复, ping 也静默 ──
+        # ── LLM 排除群(插件同步策略): 命中则不做 LLM 聊天回复, ping 也静默 ──
         # (位于拦截器链之后: 插件命令/内置命令/封禁已正常处理完, 只拦 LLM 链路;
-        # 从共享 GlobalConfig 读取; main 保存后通过 sync_config 原位同步)
+        # 插件每次读取最新 plugin_config, 保存配置后无需重启/重载)
         if isinstance(event, GroupMessageEvent) and self._group_llm_excluded(event.group_id):
             logger.info(f"LLM excluded group {event.group_id}: skip LLM reply (bot={bot_id})")
             return

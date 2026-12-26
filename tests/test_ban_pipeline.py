@@ -473,7 +473,7 @@ class BanPipelineTests(unittest.IsolatedAsyncioTestCase):
         buffers.update({"bot_001:2001": long_buffer, "bot_002:2001": [{"content": 9}]})
         updated = GlobalConfig(
             admins=[7777], ban=BanConfig(enabled=False), group_recent_msgs_count=2,
-            ignore_auto_reply=False, llm_excluded_groups=[2001],
+            ignore_auto_reply=False,
             reply=ReplyConfig(
                 stream=False, segment_reply=True, segment_min_len=20, segment_max_len=100,
                 segment_delay_min=0.1, segment_delay_max=0.9, reply_quote=True,
@@ -500,7 +500,6 @@ class BanPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.ban.is_admin(1001))
         self.assertFalse(self.ban._enabled)
         self.assertFalse(self.handler._ignore_auto_reply_enabled())
-        self.assertTrue(self.handler._group_llm_excluded(2001))
         # main 已更新共享对象再同步的场景也必须刷新复制字段和缓冲。
         shared.reply.stream = True
         shared.admins = []

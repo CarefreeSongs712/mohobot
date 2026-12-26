@@ -82,7 +82,38 @@ class _WS:
         return "引用用户"
 
 
+class _PolicyPlugins:
+    def __init__(self, llm_excluded=()):
+        self._llm_excluded = set(llm_excluded)
+
+    def group_llm_excluded(self, group_id):
+        return group_id in self._llm_excluded
+
+    def group_disabled(self, group_id):
+        return False
+
+    async def collect_perception(self, bot_id, event, raw):
+        return ""
+
+    async def dispatch_observed(self, bot_id, event, raw):
+        return (False, None)
+
+    async def intercept(self, bot_id, event, raw):
+        return (False, None)
+
+    async def dispatch_notice(self, bot_id, event, raw):
+        return None
+
+    async def dispatch_request(self, bot_id, event, raw):
+        return False
+
+    async def dispatch_meta(self, bot_id, event, raw):
+        return None
+
+
 def _handler(tmp_path, **config):
+    llm_excluded = config.pop("llm_excluded", ())
+    plugins = _PolicyPlugins(llm_excluded) if llm_excluded else None
     bm = BotManager(data_dir=str(tmp_path))
     for bot_id, qq in (("bot_001", 111), ("bot_002", 222)):
         bm._bots[bot_id] = BotInstance(
@@ -93,7 +124,7 @@ def _handler(tmp_path, **config):
         data_dir=str(tmp_path), group_recent_msgs_count=2,
         reply=ReplyConfig(segment_reply=False, reply_quote=False), **config,
     )
-    handler = MessageHandler(ws, ctx, llm, None, data_dir=str(tmp_path), global_config=cfg,
+    handler = MessageHandler(ws, ctx, llm, plugins, data_dir=str(tmp_path), global_config=cfg,
                              reply_config=cfg.reply)
     return handler, ws, ctx, llm
 
@@ -230,7 +261,7 @@ async def test_cq_images_normalize_without_changing_raw_or_input(tmp_path):
 
 
 async def test_cq_private_image_rate_limit_and_group_guards(tmp_path):
-    h, ws, _, llm = _handler(tmp_path, llm_excluded_groups=[42], external_service_groups=[43])
+    h, ws, _, llm = _handler(tmp_path, llm_excluded=[42], external_service_groups=[43])
     try:
         for gid in (42, 43):
             ev, raw = _event("[CQ:at,qq=111] ping", group_id=gid, mid=gid)

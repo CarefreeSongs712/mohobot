@@ -436,6 +436,7 @@ class MohobotApplication:
             access_token=getattr(self._config.server, "access_token", ""),
             data_dir=self._config.data_dir,
             global_config=self._config,
+            plugin_system=self._plugin_system,
         )
         self._ws_server.set_history_barrier(self._history_barrier)
 
