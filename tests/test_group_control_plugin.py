@@ -234,3 +234,10 @@ async def test_queued_send_rechecks_plugin_policy_and_reports_reason(tmp_path: P
     finally:
         await ws.stop()
         await system.shutdown_plugins()
+
+
+def test_group_control_is_not_a_builtin_system_plugin() -> None:
+    root = Path(__file__).resolve().parent.parent
+    assert not (root / "plugins" / "group_control").exists()
+    assert (root / "tests" / "fixtures" / "group_control" / "main.py").is_file()
+    assert "group_control" not in {p.stem for p in (root / "plugins").glob("*.py")}
