@@ -1,0 +1,14 @@
+{
+  "llm_excluded_groups": {
+    "type": "list",
+    "default": [],
+    "description": "LLM 排除群(逗号分隔)",
+    "hint": "这些群号内 bot 不做 LLM 聊天回复(@/引用/ping 均静默)，插件与命令不受影响；保存立即生效"
+  },
+  "disabled_groups": {
+    "type": "list",
+    "default": [],
+    "description": "完全禁用 Bot 的群(逗号分隔)",
+    "hint": "这些群号内 bot 不处理消息/通知/申请等任何群事件，不执行插件/命令/LLM，也不向群内发送消息(含后台任务/工具)；消息仍归档到 history；保存立即生效"
+  }
+}

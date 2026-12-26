@@ -113,6 +113,18 @@ python tests/test_persona_ab.py   # 人设评估离线状态机/LLM/图卡/API �
 python tests/mock_persona_ab_panel.py --port 19091  # 临时模拟 WebPanel，仅监听 localhost
 ```
 
+关键词编辑器另有按需运行的真实 Firefox 验收，不由根 pytest 或 legacy runner 自动执行：
+
+```bash
+python tests/browser_keyword_editor.py
+# Firefox 包装器无法直接启动 BiDi 时，指定本机原生二进制（Linux snap 示例）：
+python tests/browser_keyword_editor.py --firefox /snap/firefox/current/usr/lib/firefox/firefox
+```
+
+需要 Python 3.12+、已安装的项目依赖（含 `websockets>=13.0`）与支持 WebDriver BiDi 的 Firefox；当前实测平台是 Linux。入口按脚本位置定位仓库，可以从其他目录用脚本绝对路径运行。它使用临时 profile、回环临时端口及假 API，不读取业务配置、登录真实面板或调用真实后端；页面的 `apiJSON`/`personaReadJSON` 包装器保持真实实现。焦点套件会先重新加载页面，避免前面的原生交互残留浏览器焦点导航起点状态。
+
+全部 54 项行为断言（34 项原编辑/保存、2 项配置错误、12 项运行时开关、6 项重绘焦点）、页面源码一致性和 HTTP/BiDi/进程组清理都通过才退出 0；缺依赖、浏览器启动失败或任一检查失败均返回非零。控制台给出临时输出目录，其中包含 JSON 报告、截图与 Firefox 日志。`--output` 可指定一个尚不存在的输出目录，`--firefox` 指定二进制。原始 34 项验收、503 草稿保护与恢复的历史结果见 [PR215 P3 跟进验收](validation/2026-12-08-pr215-p3-follow-up.md)；重绘焦点回归见 [PR215 焦点修复验收](validation/2026-12-09-pr215-focus.md)；K1 初次运行时开关与联合事务的浏览器验收见 [K1 运行时验收](validation/2026-12-09-issue210-keyword-runtime.md)；后续开关草稿与保存响应快照回归见 [PR217 两项 P2 修复验收](validation/2026-12-12-pr217-review-fixes.md)。
+
 ### 人设 A/B 核心集成与存储约束
 
 - `services/persona_ab.py` 是主链共享服务，不是插件；main 注入 MessageHandler、CommandHandler、WebPanel。
@@ -315,9 +327,9 @@ interceptors = [ban_filter, plugin_system, command_handler, keyword_filter]
 
 「标点符号 + 长度分隔法」，优先级从高到低：
 
-0. **长引文保护**：`“…”` 内长度 ≥ 16（`_QUOTE_MIN_LEN`）视为完整语段（歌词/台词）整体单独成段；引文**未闭合**（流式中途）时绝不在引文中间切分。引文前的文字按 `_QUOTE_PREFIX_BOUNDARY`（含冒号/破折号）找边界。
-1. **双换行 `\n\n`** —— 段落分隔，**无条件切**（无最小长度要求）。单个 `\n` 不是分隔。
-2. **硬上限** `_seg_max_len`（默认 60）：超限强制切，尽量切在最后一个标点。
+0. **长引文保护**：`“…”` 内长度 ≥ 16（`_QUOTE_MIN_LEN`）视为完整语段（歌词/台词）整体单独成段；引文**未闭合**（流式中途）时绝不在引文中间切分。引文前的文字在 `_seg_max_len` 窗口内按 `_QUOTE_PREFIX_BOUNDARY`（含冒号/破折号）找最近边界；窗口内无边界时硬切前缀，引文仍完整保留（前缀很短且无边界时保持与引文相连）。
+1. **双换行 `\n\n`** —— 段落分隔，无最小长度要求，但不返回仅空白段；分隔符中的第一个双换行保留在正文段，其后连续换行归一化移除。单个 `\n` 不是分隔。空白段不占发送尝试数或熔断配额。
+2. **硬上限** `_seg_max_len`（默认 60）：非引文段超限强制切，尽量切在最后一个标点。受保护长引文本身可超过该上限。
 3. **软下限** `_seg_min_len`（默认 12）：达到最小长度后可在最后一个强标点（`。！？!?…`）或弱标点（`；;，,、`）处切。
 
 发送时：首段可按 `reply_quote` 引用触发消息，后续段之间 `random.uniform(segment_delay_min, segment_delay_max)` 随机延迟。配置全在 `ReplyConfig`。
@@ -439,6 +451,7 @@ connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_conversations_new_col 
 | `data/plugins_state.json` | 插件启停状态 |
 | `data/plugins_data/{plugin}/…` | 插件私有数据 |
 | `review/data/review.db` | 审核面板自己的库 |
+| `review/data/loader_cache.db` | 审核面板的 history 解析缓存（SQLite，按文件存取，可再生；取代旧 `loader_cache.json`） |
 
 > `data/` 与 `logs/` **完全未纳入版本控制**（`git ls-files data` 为空）。
 
@@ -477,7 +490,9 @@ connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_conversations_new_col 
 | `emotion` | `enabled=False/smart_update/force_update_interval=10/significance_threshold=5/favour_*/intimacy_*/analysis_timeout_sec/keyword_threshold=3/analysis_round_cooldown=2/min_interval_sec=180/max_concurrent=4/queue_*/burst_*(burst_model 默认 DeepSeek-V4-Flash, 示例 yaml 留空=不启用 burst)` |
 | `tts` | `enabled=False/backend="http"/base_url/api_key/convert_to_mp3=true/queue_maxsize=16/timeout/tts_prompt_template/cmd_max_chars=30/cmd_cooldown=120/untagged_tts_prob=0.1/model/voice_id/speed/vol/pitch/sample_rate=32000/bitrate=128000/format="mp3"` |
 | `music_knowledge: dict` | 无类型字典，不经 WebUI |
-| 顶层标量 | `touch_replies`, `log_dir`, `data_dir`, `plugins_dir`, `context_summary_*` 系列, `group_recent_msgs_count`, `ignore_auto_reply`, `usage_excluded_models`, `llm_excluded_groups`, `external_service_groups`, `snitch_admin_group` |
+| 顶层标量 | `touch_replies`, `log_dir`, `data_dir`, `plugins_dir`, `context_summary_*` 系列, `group_recent_msgs_count`, `ignore_auto_reply`, `usage_excluded_models`, `external_service_groups`, `snitch_admin_group` |
+
+> LLM 排除群与完全禁用群已移至 `group_control` 插件配置（`data/plugins_config/group_control.json`）；`GlobalConfig` / `/api/config` / 全局配置面板不再包含 `llm_excluded_groups`。 宿主自 `0.2.0` 起提供同步群控策略钩子，`group_control` 插件清单要求 `mohobot_version >=0.2.0`。
 
 OOC 治理分两层: `reply.ooc_guard_enabled` 在发送口(含 TTS 文案)删除冷门文字系统乱码、丢弃内心独白段、整条回复级判定英文漂移(中文回复中的英文报错/代码/URL 引用放行, 用户明确要求外语/翻译时豁免); `strip_english_fillers` 清理句首英文填充词。命中记 `[ooc-guard]` 日志。LLM 语言约束(始终简体中文, 翻译请求放宽)由 `_persona_with_language` 拼在人设之后、环境信息之前。
 
@@ -563,9 +578,13 @@ OOC 治理分两层: `reply.ooc_guard_enabled` 在发送口(含 TTS 文案)删�
 | `on_request` | `async (self, bot_id, event, raw)` | `bool`（True = 已接管） | 好友/入群申请 |
 | `on_perception` | `async (self, bot_id, event, raw)` | `str`（多插件用 `\n` 拼） | 注入 LLM 请求，**不落盘** |
 | `on_config_update` | `(self, config: dict) -> None` | 忽略 | 面板保存插件配置后 |
+| `group_llm_excluded` | 同步 `(self, group_id: int) -> bool` | 是否跳过 LLM 聊天链（含 ping），命令/插件拦截器不受影响 | 拦截器链之后、LLM/ping 之前 |
+| `group_disabled` | 同步 `(self, group_id: int) -> bool` | 是否在群内完全禁用 Bot | 入站归档后所有群事件入口、`_handle_message` 入口、WSServer 出站群发送前/实际 dispatch |
 | `on_startup` | `(self)` 无参，sync/async 均可 | 忽略 | 插件加载完 |
 | `on_shutdown` | `(self)` 无参，sync/async 均可 | 忽略 | 关闭时（逆序） |
 | `on_tick` | `(self)` 无参，sync/async 均可 | 忽略 | 周期任务（需配合 `interval_sec`） |
+
+`group_llm_excluded` / `group_disabled` 必须是同步函数（加载时校验），插件被禁用或未就绪时不生效；多个插件任意一个返回 `True` 即生效。`group_disabled` 命中后：群消息先归档到 history 再跳过全部下游（通知/申请/meta 同样跳过），WSServer 的群发送保护在入队、`dispatch_guard` 与实际 dispatch 前都会重查，返回 `blocked/group_disabled`（查询和私聊不拦）。`group_control` 内置插件同时提供两项配置并每次读取最新 `plugin_config`，保存即热生效。
 
 `handled=True` 的含义：**管线停止**，`response` 由框架发送（经 `_send_reply`，带长文本自动合并转发与工具泄漏防御）。插件自己发图就返回 `(True, None)`。
 
@@ -597,6 +616,12 @@ self._daily_task = self._task_supervisor.create_task(
 实现位置：`BotManager.bot_ids_for_qqs()`（QQ→bot_id，只认已绑定且在线的）、`extract_at_targets()`（CQ/数组两种格式解析）、`MessageHandler._mention_restricts_command()`。
 
 **CQ 与数组消息**：框架路由、引用 ID、命令/封禁正文、ping、最近图片读取共用 `utils/cq_code.py` 的段视图。CQ 先识别控制段再单层解码实体；数组字段不重复解码，转义的 CQ 字样保持普通文本。引用 ID 支持 OneBot 负数，群引用触发仍只认当前 bot 在当前群登记过的发送 ID；不通过 `get_msg` 推测门控归属。图片归一化/私聊限流只修改请求内事件与段副本，不覆盖调用方事件或原始 history。插件自己的私有解析器仍须自行兼容两种协议表示。
+
+**发送 ID 保留边界（#137）**：`services/sent_messages.py` 的 `SentMessageStore` 由同一 bot 的 Event/API peer 共享。使用 monotonic 时钟，最后一次登记后最长保留 7 天；每 `(chat_type, chat_id)` 最多 2,048 个唯一 ID、共享总计 32,768 个，超限按最后登记顺序提前淘汰。重复登记刷新时间和顺序，查询不续期；惰性删除过期 ID 与空会话桶，不逐消息扫描全表。Event/API 单侧断线或角色替换时沿用仍存活 peer 的整个存储对象；全部断开或 Universal 全量重新注册后新建窗口（与旧集合的生命周期一致）。过期/淘汰的旧引用不再单独触发群回复，但命令、`ping`、明确 @ 的现有路径不变；不使用 `get_msg` 补猜归属。容量和 TTL 是集中常量，暂不新增配置界面。
+
+**感知群名缓存（#137）**：`plugins/perception/main.py` 的缓存归属于插件实例，成功 600 秒、失败/空名/异常 60 秒，共用 4,096 项 LRU 容量。TTL 从请求完成起算，用 monotonic 时钟；命中更新 LRU 顺序而不续期，请求键到期即删，冷键最多每 60 秒在访问时扫描清理一次。`enable_platform` 切换或插件关闭会清空缓存并切换代次；重载失败后恢复同一旧实例时，启动钩子以新缓存代次重新激活，退役前的在途响应仍不能回填。没有后台清理任务；空闲时可暂留不超过容量的过期条目，实例销毁后释放。
+
+**主动聊天状态（#137）**：插件独立 `state.sqlite3` 按 bot/用户事务读写，修订号拒绝陈旧任务覆盖；同一会话的变更和所有权读取共用顺序锁，生成后/发送前等待此前来信提交，避免线程逆序及 WAL 旧快照误发；不同会话的读取保持独立。配置变更使旧生成作废，仍被允许的用户按新配置重排；排除名单在目标行事务内重验，为其他用户改名单不会吞掉本用户的登记/排期，全局启停仍使旧任务失效。旧 JSON 只读导入一次，失败回滚并保留原文件；框架重试启动已关闭的插件时重建状态库。线程工作在插件关闭时排空。兼容与备份边界见[主动聊天说明](../plugins/proactive_chat/README.md#旧状态兼容与备份)。离线基准 `scripts/benchmark_issue137.py` 默认比较固定旧引擎与当前实现的 1k/5k/10k 会话、8 并发持久化；输出延迟、事件循环心跳与进程 I/O，初始化/导入不在计时窗口，不能视作生产吞吐或物理磁盘指标。
 
 **`/help` 与 `/status` 卡片**：`/help` 由 `command_handler._build_help_sections` 按固定分类聚会，`_build_help_pages` 处理权限折叠与每页 30 条拆分；渲染在 `mohobot/utils/image_card.py`，按字体实际宽度换行/截断，不在命令或括号中间硬切。`/status` 是目录插件 `plugins/status/`，数据采集在 `main.py`，排版在 `mohobot/utils/status_card.py`。两者共用 `mohobot/utils/contact_info.py` 解析联系方式；`/help` 通过 `plugin_system.get_plugin_config("status")` 读取同一份配置，插件未加载时回退默认值。`status.admin_qqs` 只用于卡片展示「联系管理员」，命令权限始终由全局 `admins` 决定；`community_group`/`help_url` 由两卡共用。`/status` 内存条用 `free/buffers/cached` 做版本无关分解（应用 + 缓存 + 空闲 == 总量），`available` 单列展示，不参与堆叠加法。修改卡片布局时优先调渲染模块并补 `tests/test_status_help_redesign.py` 的边界断言。
 
@@ -1034,6 +1059,8 @@ Anysearch MCP JSON-RPC over httpx。`safe_search()` 失败返回 `""`（不阻�
 - **群聊单文件会话**：群聊归档本身已合并存储（`history/group/{群号}.jsonl`，见 §4.6），session_key 仍固定 `"_merged/group/{群号}"`（兼容 review.db 既有结论）。bot 发言按行内 `bot_id` 归属（旧数据无该字段时按 self_id 反查 bots 配置）；用户消息命中 @/引用 时归属到对应 bot（同时命中多只取 bot_id 排序最前者）。按 bot 的 mid 集合（`bot_mids_by_bot`）与 self_id（文件内 message_sent 行自带 ∪ bots 配置）做过滤。用户消息无 id 时按 time+uid+text 兜底去重；bot 发言不做内容级去重。
 - `WSServer` 出站层把 bot 发送的消息以 `post_type: "message_sent"` 追加进同一个 history JSONL（`ws_server._write_archive_line`，echo 超时用 `local:` id 兜底；发送明确失败不归档；`base64://` 大字段净化为占位）。
 - 加载器对 history 文件做**增量解析**（记录 offset，只读新增字节）。增长时先流式校验已消费前缀的完整 SHA-256，摘要不符（截断/替换/就地改写）即全量重读，纯追加才继续增量；已观察到删除时主动撤销该文件及派生缓存。等长且落在同一时间戳粒度内的就地改写仍属已披露的检测边界。
+- **内存模型（#236）**：每个文件常驻的只有标量元数据与摘要（入审总数、带 mid 行数、无 mid 唯一身份计数、最后时间、显示名；搜索全文持久化只存 SQLite，身份集合不进入冷摘要），行（解析行、消息 ID、引用索引、身份集合、去重键集合）在打开会话、解析增量或无盘上索引的分类时按需加载，超过 `_HOT_ROW_BUDGET` 行 / `_HOT_FILE_BUDGET` 个文件按最近最少使用淘汰，单文件自身超过行预算时每次入口用完即卸载并清空这些集合。会话列表、分类计数与免检计数在缓存可用时只读 SQLite `identities` 表（`identity_presence`/`exempt_identities`），无缓存时才按需读取行并立即释放；搜索用 SQLite `files.search_text` 预筛候选，再逐行确认（内存中的文件用热行、冷文件只读已发布的行）。解析后摘要只按本次新增/替换的行增量更新，不扫描其余已发布行；文件重读或从缓存恢复时全量重建。任何会改变已发布行内容的路径都必须同步摘要，否则必须全量重建。`_HOT_ROW_BUDGET`/`_HOT_FILE_BUDGET` 约束的是各入口返回后的常驻热索引；单次全量解析一个 history 文件或返回整会话明细列表时仍会为该次调用构建相应行对象，瞬时峰值随该文件/会话大小线性增长，不属于常驻预算。
+- **解析缓存** `review/data/loader_cache.db`（`review/cache_store.py`，按文件整体替换、单事务写入，冷启动只读摘要表）：淘汰前、进程退出（`close()`）与有增量的文件按 30 秒节流后台落盘；每文件在事务内分配数据库单调 revision，写入按 `(writer UUID, 本地单调版本, base_revision)` 做 compare-and-set（多个独立 loader 共享缓存库时旧快照同样不能覆盖新写入），被拒绝的 path 由 loader 按当前 history 刷新索引、更新基线 revision 后有限重试，不静默丢弃 dirty；写盘中的 path 视为未提交（读/分类/搜索使用内存行），提交后使分类缓存失效；多语句缓存读取与身份表读取固定在同一个 SQLite 只读事务快照中，初始化由单飞锁保护；身份表摘要随 files 摘要校验，缺行或篡改会作废缓存并冷恢复；身份摘要按 `(identity, uid, is_user)` 主键升序流式 SHA-256（域前缀、UTF-8 长度前缀字段与行计数）计算，不构造全量 Python 副本，schema v5 起旧摘要自动作废重建；删除写墓碑（包括尚无缓存行的 path）阻止旧后台快照复活；`identities` 表保存已发布行身份供分类与免检查询；每文件带 `exempt_uids` 配置指纹与内容校验摘要（文件摘要/已发布行/全量行，含搜索文本与行内容一致性）。`SCHEMA_VERSION` 变化、配置变化或文件损坏/不一致时作废对应缓存并从 history 冷解析重建。旧版单文件 JSON sidecar 不是 SQLite 库，启动时同样作废，`review/main.py` 会删除遗留的 `loader_cache.json`。
 - 待审列表/统计/明细使用同一把 store 锁内的 `statuses_snapshot`（状态、计数、revision 同代返回；写时复制 + `PRAGMA data_version` 检测外部提交），计数缓存 key 含各会话的 fingerprint 集合，避免“同条数换 fingerprint”后持续返回旧计数。大文件尾读按逻辑非空行计数并有界读取，兼容 CR/LF/CRLF。
 - 会话明细接口分页（`?page=&page_size=`，默认锚定第一条待审所在页；判定后重开自动跳下一批）。
 - 审核状态存自己的库（`reviewed_entries` / `abnormal_records` / `review_log`）。
@@ -1064,7 +1091,7 @@ Anysearch MCP JSON-RPC over httpx。`safe_search()` 失败返回 `""`（不阻�
 10. **`plugins/feed/` 是已移除插件的空目录**：只存在于工作区、不入库，可直接删除。
 11. **插件工具 owner/stage 生命周期**：预加载的内置插件工具在入口执行前被接管进当前加载 attempt 的 stage；禁用、卸载、关闭与失败重载必须清理 stage、import 工具快照与绑定实例，否则会出现工具残留、旧 handler 被复用或插件实例无法回收（见 `llm_tools.py`、`plugin_system.py` 的统一卸载路径）。
 12. **出站最终门控**：TTS、主动聊天等排队操作不仅要在 scheduler 派发前重验 `enabled`/generation，还要在实际 socket 发送取得连接发送锁后再次校验；已进入 socket 写入的消息不可撤回，取消只应影响尚未开始写入的消息，且不能产生幽灵归档或残留发送指纹。
-13. **审核缓存身份是完整前缀 SHA-256**：增长时逐块校验已消费前缀（`review/loader.py`，`_CACHE_VERSION=13`），旧 sidecar 会作废；v12 重建 v11 可能错误保留的晚到引用重复行，按最早有效归档位置去重；v13 使用运行时共用的 CQ 解析，重建字符串消息中曾遗漏的用户提问和引用。不要再用“尾部 64B 相同”推断纯追加。等长且同一时间戳粒度内的就地改写仍是已披露边界。
+13. **审核缓存身份是完整前缀 SHA-256**：增长时逐块校验已消费前缀（`review/loader.py`；缓存格式版本是 `review/cache_store.py` 的 `SCHEMA_VERSION`，旧 JSON sidecar 自动作废）。历史上 v12 重建 v11 可能错误保留的晚到引用重复行，按最早有效归档位置去重；v13 使用运行时共用的 CQ 解析，重建字符串消息中曾遗漏的用户提问和引用。不要再用“尾部 64B 相同”推断纯追加。等长且同一时间戳粒度内的就地改写仍是已披露边界。行不常驻内存（#236），改解析逻辑时要保持摘要与行一致。
 
 源码与配置会持续演进；本节仅保留稳定约束，具体行为以相应实现为准。
 

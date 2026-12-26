@@ -43,12 +43,14 @@ def _image_event(url: str = "https://img.example/a.jpg"):
     return event
 
 
-def _stub_service(mode: str, captured: list, fail_first: bool = False):
+def _stub_service(
+    mode: str, captured: list, fail_first: bool = False, llm=None, fail_second=None,
+):
     """最小 LLMService: 只借用 _prepare_messages/_build_messages 与 chat()。"""
     from mohobot.llm_service import LLMService
 
     svc = LLMService.__new__(LLMService)
-    svc._cfg = SimpleNamespace(llm=LLMConfig(vision_mode=mode))
+    svc._cfg = SimpleNamespace(llm=llm or LLMConfig(vision_mode=mode))
     svc._image_cache = None
     svc._song_annotator = None
     svc._vision_available = True
@@ -73,6 +75,8 @@ def _stub_service(mode: str, captured: list, fail_first: bool = False):
             captured.append(("request", kwargs.get("messages")))
             if fail_first and calls["n"] == 1:
                 raise RuntimeError("400 model does not support image input")
+            if fail_second is not None and calls["n"] == 2:
+                raise fail_second
             return SimpleNamespace(
                 choices=[SimpleNamespace(message=SimpleNamespace(content="好的", tool_calls=None))],
                 usage=None,
@@ -124,6 +128,121 @@ async def test_direct_mode_falls_back_to_describe_on_failure():
     assert len(requests) == 2, requests
     assert isinstance(requests[0][-1]["content"], list), "首次应为多模态"
     assert isinstance(requests[1][-1]["content"], str), "回退后应为纯文本"
+
+
+async def test_direct_stream_downgrade_failure_does_not_cool_chat_target():
+    import httpx
+    from openai import APIStatusError
+
+    captured = []
+    service = _stub_service("direct", captured)
+    calls = []
+
+    def status_error():
+        response = httpx.Response(
+            503, request=httpx.Request("POST", "https://chat.invalid/v1/chat/completions"),
+        )
+        return APIStatusError("upstream unavailable", response=response, body=None)
+
+    class Completions:
+        async def create(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise RuntimeError("400 model does not support image input")
+            raise status_error()
+
+    service._chat_client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    service._client_identities = {}
+    service._fallback_cooldowns = {}
+    service._tools_schemas = []
+    service._current_tools_schemas = lambda: []
+
+    chunks = [chunk async for chunk in service.chat_stream("bot_001", _image_event(), [], {})]
+
+    assert len(calls) == 2
+    assert isinstance(calls[0]["messages"][-1]["content"], list)
+    assert isinstance(calls[1]["messages"][-1]["content"], str)
+    assert chunks[-1][1] is True
+    assert service._fallback_cooldowns == {}
+
+
+async def test_direct_mode_downgrade_uses_configured_vision_backup():
+    import httpx
+    from openai import APIStatusError
+    from mohobot.llm_service import LLMService
+
+    def status_error(status):
+        response = httpx.Response(status, request=httpx.Request("POST", "https://vision.invalid/v1/chat/completions"))
+        return APIStatusError(f"upstream {status}", response=response, body=None)
+
+    llm = LLMConfig(vision_mode="direct", chat_model="chat-model", vision_model="vision-primary")
+    llm.providers = [
+        {"id": "chat", "name": "Chat", "base_url": "https://chat.invalid/v1",
+         "api_key": "chat-key", "default_model": "chat-model", "models": ["chat-model"]},
+        {"id": "vision-primary", "name": "Vision primary", "base_url": "https://vision.invalid/v1",
+         "api_key": "vision-key", "default_model": "vision-primary-model",
+         "models": ["vision-primary-model"]},
+        {"id": "vision-backup", "name": "Vision backup", "base_url": "https://vision-backup.invalid/v1",
+         "api_key": "backup-key", "default_model": "vision-backup-model",
+         "models": ["vision-backup-model"]},
+    ]
+    llm.chat_provider = "chat"
+    llm.vision_provider = "vision-primary"
+    llm.fallback.scenarios = {
+        "chat": {"mode": "primary_only", "targets": []},
+        "vision": {"mode": "custom", "targets":[
+            {"provider": "vision-backup", "model": "vision-backup-model"},
+        ]},
+    }
+    captured = []
+    service = _stub_service("direct", captured, fail_first=True, llm=llm)
+    vision_primary = _stub_vision_completions([status_error(503)])
+    vision_backup = _stub_vision_completions(["图片来自 Vision 备用"])
+    service._provider_clients = {
+        "chat": service._chat_client,
+        "vision-primary": SimpleNamespace(chat=SimpleNamespace(completions=vision_primary)),
+        "vision-backup": SimpleNamespace(chat=SimpleNamespace(completions=vision_backup)),
+    }
+    del service._describe_image_for_text  # exercise the real Vision strategy path
+    service._client_identities = {}
+    service._vision_client = service._provider_clients["vision-primary"]
+    service._vision_available = True
+    service._fallback_cooldowns = {}
+
+    async def record_usage(*args, **kwargs):
+        return None
+    service._record_usage = record_usage
+
+    reply, _ = await LLMService.chat(service, "bot_001", _image_event(), [], {})
+    assert reply == "好的", reply
+    requests = [entry for entry in captured if entry[0] == "request"]
+    assert isinstance(requests[0][1][-1]["content"], list)
+    assert isinstance(requests[1][1][-1]["content"], str)
+    assert "图片来自 Vision 备用" in requests[1][1][-1]["content"]
+    assert [call["model"] for call in vision_primary.calls] == ["vision-primary-model"]
+    assert [call["model"] for call in vision_backup.calls] == ["vision-backup-model"]
+    cooldown_keys = list(service._fallback_cooldowns)
+    assert all(key[0] == "vision-primary" for key in cooldown_keys), cooldown_keys
+    assert all(key[0] != "chat" for key in cooldown_keys), "multimodal-only Chat failure must not cool that target"
+
+
+class _VisionCompletions:
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = []
+
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=outcome))], usage=None,
+        )
+
+
+def _stub_vision_completions(outcomes):
+    return _VisionCompletions(outcomes)
 
 
 async def main() -> None:

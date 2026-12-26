@@ -46,7 +46,7 @@ class MessageHandler:
     Flow:
       1. Receive raw OneBot event
       2. Archive to history/ (JSONL raw event log)
-      3. External-service group gate (all group events), then classify/dispatch
+      3. External-service / plugin-disabled group gate (all group events), then classify/dispatch
       4. Message ban precheck → perception/merged reply/observe → mention gate
       5. Interceptors run in registered order (ban commands keep their exceptions)
       6. Legacy path: Context load → LLM streaming → reply-quote first chunk
@@ -230,15 +230,19 @@ class MessageHandler:
                 or raw.get("message_type") == "private"
                 or (isinstance(event, RequestEvent) and event.request_type == "friend")
             )
-            if (
-                not private_event and group_id
-                and self._is_external_service_group(group_id)
-            ):
-                logger.debug(
-                    f"Skipping external-service group event: "
-                    f"bot={bot_id}, group={group_id}, type={event.post_type}"
-                )
-                return
+            if not private_event and group_id:
+                if self._is_external_service_group(group_id):
+                    logger.debug(
+                        f"Skipping external-service group event: "
+                        f"bot={bot_id}, group={group_id}, type={event.post_type}"
+                    )
+                    return
+                if self._group_disabled(group_id):
+                    logger.debug(
+                        f"Skipping plugin-disabled group event: "
+                        f"bot={bot_id}, group={group_id}, type={event.post_type}"
+                    )
+                    return
 
             # Step 2: Classify and dispatch
             if isinstance(event, MessageEvent):
@@ -420,18 +424,27 @@ class MessageHandler:
         )
 
     def _group_llm_excluded(self, group_id) -> bool:
-        """该群是否在 LLM 排除名单(llm_excluded_groups): 命中则不做 LLM 聊天回复。
-
-        配置读取自共享 GlobalConfig 实例; 保存后需通过 main 调用 sync_config
-        原位同步, 不能假定 WebPanel 重新加载/保存的配置就是该共享实例。
-        """
-        cfg = getattr(self, "_global_config", None)
-        if cfg is None:
+        """该群是否被已启用插件排除 LLM 聊天回复(命中则跳过聊天链与 ping)。"""
+        plugins = getattr(self, "_plugins", None)
+        checker = getattr(plugins, "group_llm_excluded", None)
+        if not callable(checker):
             return False
-        excluded = getattr(cfg, "llm_excluded_groups", None) or []
         try:
-            return int(group_id) in excluded
-        except (TypeError, ValueError):
+            return bool(checker(group_id))
+        except Exception as exc:
+            logger.error(f"Plugin group_llm_excluded check failed: {exc}")
+            return False
+
+    def _group_disabled(self, group_id) -> bool:
+        """该群是否被已启用插件完全禁用(所有群事件与出站群消息都拦)。"""
+        plugins = getattr(self, "_plugins", None)
+        checker = getattr(plugins, "group_disabled", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker(group_id))
+        except Exception as exc:
+            logger.error(f"Plugin group_disabled check failed: {exc}")
             return False
 
     async def _should_respond_to_group(self, bot_id: str, event: GroupMessageEvent) -> bool:
@@ -587,6 +600,14 @@ class MessageHandler:
             f"type={event.message_type}, text='{text_preview}'"
         )
 
+        # 插件完全禁用群: 归档之后立即退出, 不走封禁/AB/感知/合并/观察/命令/LLM。
+        # handle_event 已对群事件统一拦截; 这里兜住直接调用 _handle_message 的路径。
+        if isinstance(event, GroupMessageEvent) and self._group_disabled(event.group_id):
+            logger.debug(
+                f"Skipping plugin-disabled group message: bot={bot_id}, group={event.group_id}"
+            )
+            return
+
         # 归档已在 handle_event 完成: 在任何观察/感知/合并/图片/LLM 前统一封禁。
         # 这里只判断消息策略, 不执行命令; 封禁命令跳过旁路消费后交原拦截链。
         ban_interceptor = self._get_ban_interceptor()
@@ -710,9 +731,9 @@ class MessageHandler:
                     await self._send_reply(bot_id, event, response)
                 return
 
-        # ── LLM 排除群: 名单内的群不做 LLM 聊天回复, ping 也静默 ──
+        # ── LLM 排除群(插件同步策略): 命中则不做 LLM 聊天回复, ping 也静默 ──
         # (位于拦截器链之后: 插件命令/内置命令/封禁已正常处理完, 只拦 LLM 链路;
-        # 从共享 GlobalConfig 读取; main 保存后通过 sync_config 原位同步)
+        # 插件每次读取最新 plugin_config, 保存配置后无需重启/重载)
         if isinstance(event, GroupMessageEvent) and self._group_llm_excluded(event.group_id):
             logger.info(f"LLM excluded group {event.group_id}: skip LLM reply (bot={bot_id})")
             return
@@ -867,6 +888,7 @@ class MessageHandler:
         text = ""
         markers: list[str] = []
         first_photo: dict | None = None  # 需要识别概要的第一张照片(其余照片只留占位)
+        first_photo_marker_index: int | None = None
         for seg in segs:
             if not isinstance(seg, dict):
                 continue
@@ -887,6 +909,7 @@ class MessageHandler:
                     markers.append("[图片]")
                     if first_photo is None:
                         first_photo = seg
+                        first_photo_marker_index = len(markers) - 1
                 continue
             markers.append(self._SEG_PLACEHOLDERS.get(stype, "[消息]"))
 
@@ -895,11 +918,9 @@ class MessageHandler:
                 bot_id, first_photo, describe_missing=describe_missing,
             )
             if desc:
-                # 替换第一张照片的 "[图片]" 占位为 带概要 形式
-                for i in range(len(markers) - 1, -1, -1):
-                    if markers[i] == "[图片]":
-                        markers[i] = f"[图片]（概要：{desc}）"
-                        break
+                # 只替换被描述的第一张照片对应的 marker。
+                if first_photo_marker_index is not None:
+                    markers[first_photo_marker_index] = f"[图片]（概要：{desc}）"
 
         body = " ".join(m for m in markers if m)
         if text or body:
@@ -1593,7 +1614,7 @@ class MessageHandler:
                     delivery, bot_id, event, seg, first_sent,
                     collected=display_parts, sent_counter=sent_counter)
 
-            if is_final and buffer:
+            if is_final and buffer.strip():
                 # Stream ended with text left in the buffer — 正常情况必须冲刷,
                 # 但仍受单回合分段熔断约束(不能绕过 attempted 上限)。
                 if attempted >= self._MAX_SEGMENTS_PER_TURN:
@@ -2192,13 +2213,22 @@ class MessageHandler:
 
         Rules (标点符号+长度分隔法):
           0. 长引文保护: 引号(“”)内长度 ≥ _QUOTE_MIN_LEN 的引文(歌词/台词)
-             整体单独成段, 引文未闭合(流式中途)时绝不在引文中间切分
-          1. Double newline (\n\n) — paragraph break, ALWAYS splits (no min length)
+             整体单独成段, 引文未闭合(流式中途)时绝不在引文中间切分;
+             引文前缀仍按 _SEG_MAX_LEN 分段
+          1. Double newline (\n\n) — paragraph break, splits without min length;
+             empty/whitespace-only pieces are normalized away, not returned as segments
           2. Hard cap: force-flush at _SEG_MAX_LEN, cutting at last punctuation
           3. Segment ≥ _SEG_MIN_LEN may flush at last strong/soft punctuation
         """
         segments: list[str] = []
         n = len(buffer)
+
+        def append_nonblank(segment: str) -> None:
+            # Sending strips segment edges; don't make a blank line its own attempted
+            # delivery (or consume the per-turn segment cap). Newlines within content
+            # and the first paragraph separator stay verbatim; excess blank lines normalize away.
+            if segment.strip():
+                segments.append(segment)
 
         # 一次线性扫描收集全部"长引号对"(绝对索引)与首个未闭合引号位;
         # 循环用游标 pos 在原字符串上推进, 不再每轮重扫剩余文本。
@@ -2221,37 +2251,44 @@ class MessageHandler:
             elif unclosed_at is not None and unclosed_at >= pos:
                 kind, open_idx = "unclosed", unclosed_at - pos
             if kind is not None and open_idx is not None and open_idx >= 0:
-                before = buffer[pos : pos + open_idx]
+                before = buffer[pos : pos + min(open_idx, self._seg_max_len)]
                 cut = self._quote_prefix_cut(before) if before else None
-                if kind == "unclosed":
-                    # 引文未闭合(流式中途): 引号前的文字按边界先发,
-                    # 引文部分留在缓冲等待闭合, 绝不在引文中间切分
-                    if cut:
-                        segments.append(buffer[pos : pos + cut])
-                        pos += cut
-                    break
-                # 引文已闭合且足够长 → 引文整体单独成段
-                if cut is not None and 0 < cut <= open_idx:
-                    segments.append(buffer[pos : pos + cut])
+                # Only inspect the bounded prefix, never the protected quote.
+                if cut is None and open_idx >= self._seg_max_len:
+                    cut = self._find_cut(before) or self._seg_max_len
+                if cut:
+                    append_nonblank(buffer[pos : pos + cut])
                     pos += cut
+                    # For an incomplete quote, keep a short remaining prefix with
+                    # the quote until its closing delimiter arrives. Long prefixes
+                    # continue flushing so no unprotected segment exceeds the cap.
+                    if kind == "unclosed" and open_idx - cut < self._seg_max_len:
+                        break
                     continue
+                if kind == "unclosed":
+                    # Keep the remaining short prefix and incomplete quote until
+                    # another boundary or the closing quote arrives.
+                    break
                 if not before.strip():
-                    segments.append(buffer[pos + open_idx : pos + close_idx + 1])
-                    pos += close_idx + 1
-                    si += 1
-                    continue
-                # 引号前有文字但无边界 → 与引文黏在一起成段(不在句中硬切)
-                segments.append(buffer[pos : pos + close_idx + 1])
+                    append_nonblank(buffer[pos + open_idx : pos + close_idx + 1])
+                else:
+                    # Preserve the existing attachment of a short, boundary-free
+                    # prefix to its complete quote.
+                    append_nonblank(buffer[pos : pos + close_idx + 1])
                 pos += close_idx + 1
                 si += 1
                 continue
 
-            # 1. Double newline paragraph break — split regardless of length
+            # 1. Double newline paragraph break — split regardless of length.
             idx = buffer.find("\n\n", pos)
             if idx != -1:
-                cut = (idx - pos) + 2
-                segments.append(buffer[pos : pos + cut])
-                pos += cut
+                paragraph_cut = (idx - pos) + 2
+                # Keep the first paragraph separator verbatim, but normalize
+                # further consecutive newlines instead of returning blank segments.
+                append_nonblank(buffer[pos : pos + paragraph_cut])
+                pos += paragraph_cut
+                while pos < n and buffer[pos] == "\n":
+                    pos += 1
                 continue
 
             # 2. Hard cap reached — cut at last punctuation within cap, else force
@@ -2259,7 +2296,7 @@ class MessageHandler:
                 cut = self._find_cut(buffer[pos : pos + self._seg_max_len])
                 if cut is None:
                     cut = self._seg_max_len
-                segments.append(buffer[pos : pos + cut])
+                append_nonblank(buffer[pos : pos + cut])
                 pos += cut
                 continue
 
@@ -2267,7 +2304,7 @@ class MessageHandler:
             if n - pos >= self._seg_min_len:
                 cut = self._find_cut(buffer[pos:])
                 if cut is not None and cut >= self._seg_min_len:
-                    segments.append(buffer[pos : pos + cut])
+                    append_nonblank(buffer[pos : pos + cut])
                     pos += cut
                     continue
 

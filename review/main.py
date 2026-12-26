@@ -27,6 +27,20 @@ def _load_admins(repo_root: Path) -> set[str]:
         return set()
 
 
+def _drop_legacy_sidecar(path: Path) -> None:
+    """删除旧版单文件 JSON sidecar(issue #236 起由 loader_cache.db 取代)。
+
+    它只是可再生缓存, 新版不读它; 留着只会在 review/data 和备份里占空间。
+    删不掉也不影响运行。
+    """
+    if not path.is_file():
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def main() -> None:
     import uvicorn
     from loguru import logger
@@ -57,9 +71,11 @@ def main() -> None:
     logger.remove()
     logger.add(sys.stderr, level="INFO")
 
+    cache_path = REVIEW_DIR / "data" / "loader_cache.db"
+    _drop_legacy_sidecar(cache_path.with_suffix(".json"))
     data = MohobotData(
         data_dir,
-        cache_path=REVIEW_DIR / "data" / "loader_cache.json",
+        cache_path=cache_path,
         exempt_uids=_load_admins(REVIEW_DIR.parent),
     )
     store = ReviewStore(REVIEW_DIR / "data" / "review.db")
@@ -73,7 +89,7 @@ def main() -> None:
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="warning")
     finally:
         try:
-            data.flush_cache()  # history 解析缓存落盘(重启免冷解析)
+            data.close()  # history 解析缓存落盘(重启免冷解析)并关闭缓存库
         except Exception:
             pass
         store.close()

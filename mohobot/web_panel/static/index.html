@@ -6,26 +6,41 @@
 <title>Mohobot Web Panel</title>
 <style>
 :root {
-  --bg: #0f1115;
-  --bg-panel: #171a21;
-  --bg-card: #1e222b;
-  --bg-input: #14171d;
-  --bg2: #14171d;
-  --border: #2a2f3a;
-  --text: #d7dce4;
-  --text-dim: #8b93a3;
-  --accent: #4f8cff;
-  --accent-hover: #6ba0ff;
+  --bg: #0a0d13;
+  --bg-panel: #0f141d;
+  --bg-card: #151b28;
+  --bg-input: #0e1219;
+  --bg2: #0e1219;
+  --border: #202839;
+  --border-strong: #2d3a52;
+  --text: #dde3ee;
+  --text-dim: #8a93a8;
+  --accent: #5b8cff;
+  --accent-hover: #7aa5ff;
+  --accent-soft: rgba(91,140,255,.13);
   --green: #3fb950;
   --red: #f85149;
   --yellow: #d29922;
   --radius: 10px;
+  --shadow-card: inset 0 1px 0 rgba(255,255,255,.03), 0 6px 18px rgba(0,0,0,.22);
+  --font-mono: "Cascadia Code", Consolas, "Courier New", monospace;
 }
 * { margin: 0; padding: 0; box-sizing: border-box; }
 html, body { height: 100%; }
+* { scrollbar-width: thin; scrollbar-color: #2b3548 transparent; }
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { background: #2b3548; border-radius: 5px; border: 2px solid transparent; background-clip: padding-box; }
+*::-webkit-scrollbar-thumb:hover { background: #3d4c68; border: 2px solid transparent; background-clip: padding-box; }
+::selection { background: rgba(91,140,255,.35); }
+input[type="checkbox"] { accent-color: var(--accent); }
 body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-  background: var(--bg); color: var(--text); font-size: 14px;
+  background:
+    radial-gradient(1100px 700px at 85% -10%, rgba(91,140,255,.07), transparent 55%),
+    radial-gradient(900px 600px at -10% 110%, rgba(91,140,255,.05), transparent 50%),
+    var(--bg);
+  color: var(--text); font-size: 14px;
   display: flex; overflow: hidden;
 }
 /* ── Sidebar ── */
@@ -35,19 +50,25 @@ body {
   height: 100vh;
 }
 .sidebar .logo {
-  padding: 20px 18px; font-size: 17px; font-weight: 700; color: var(--accent);
+  padding: 20px 18px; font-size: 17px; font-weight: 700;
+  background: linear-gradient(90deg, #a7c4ff, #5b8cff);
+  -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
   border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px;
 }
-.sidebar .logo .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); display: inline-block; }
+.sidebar .logo .dot {
+  width: 10px; height: 10px; border-radius: 50%; background: var(--accent); display: inline-block;
+  box-shadow: 0 0 8px rgba(91,140,255,.8);
+}
 .sidebar nav { flex: 1; overflow-y: auto; padding: 10px 0; }
 .sidebar nav .nav-item {
   display: flex; align-items: center; gap: 10px; padding: 11px 18px;
-  color: var(--text-dim); cursor: pointer; transition: all .15s;
+  color: var(--text-dim); cursor: pointer; transition: background .15s, color .15s;
   border-left: 3px solid transparent; user-select: none;
 }
-.sidebar nav .nav-item:hover { background: var(--bg-card); color: var(--text); }
+.sidebar nav .nav-item:hover { background: rgba(255,255,255,.03); color: var(--text); }
 .sidebar nav .nav-item.active {
-  background: var(--bg-card); color: var(--accent);
+  background: linear-gradient(90deg, rgba(91,140,255,.16), rgba(91,140,255,.03));
+  color: var(--accent);
   border-left-color: var(--accent); font-weight: 600;
 }
 .sidebar nav .nav-item .icon { font-size: 16px; width: 22px; text-align: center; }
@@ -55,14 +76,15 @@ body {
 .sidebar .side-footer .user { color: var(--text-dim); font-size: 13px; margin-bottom: 8px; }
 .sidebar .side-footer .logout-btn {
   width: 100%; padding: 8px; background: transparent; color: var(--red);
-  border: 1px solid var(--border); border-radius: 6px; cursor: pointer; font-size: 13px;
+  border: 1px solid var(--border); border-radius: 8px; cursor: pointer; font-size: 13px;
+  transition: background .15s, border-color .15s;
 }
-.sidebar .side-footer .logout-btn:hover { background: rgba(248,81,73,.1); }
+.sidebar .side-footer .logout-btn:hover { background: rgba(248,81,73,.1); border-color: rgba(248,81,73,.4); }
 /* ── Main ── */
 .main { flex: 1; overflow-y: auto; padding: 24px 28px; }
 .main .page { display: none; }
 .main .page.active { display: block; }
-.page h2 { font-size: 20px; margin-bottom: 6px; }
+.page h2 { font-size: 20px; font-weight: 650; letter-spacing: .2px; margin-bottom: 6px; }
 .page .subtitle { color: var(--text-dim); margin-bottom: 20px; font-size: 13px; }
 /* ── Cards / grids ── */
 .grid { display: grid; gap: 14px; margin-bottom: 20px; }
@@ -71,81 +93,123 @@ body {
 .grid.cols-4 { grid-template-columns: repeat(4, 1fr); }
 @media (max-width: 1100px) { .grid.cols-3, .grid.cols-4 { grid-template-columns: repeat(2, 1fr); } }
 .card {
-  background: var(--bg-card); border: 1px solid var(--border);
-  border-radius: var(--radius); padding: 18px;
+  background: linear-gradient(180deg, rgba(255,255,255,.02), rgba(255,255,255,0) 42%), var(--bg-card);
+  border: 1px solid var(--border); border-radius: var(--radius); padding: 18px;
+  box-shadow: var(--shadow-card);
 }
-.card .card-title { font-size: 13px; color: var(--text-dim); margin-bottom: 12px; text-transform: uppercase; letter-spacing: .5px; }
-.stat-value { font-size: 26px; font-weight: 700; }
+.card .card-title { font-size: 12px; color: var(--text-dim); margin-bottom: 12px; text-transform: uppercase; letter-spacing: .8px; }
+.stat-value {
+  font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums;
+  background: linear-gradient(180deg, #f2f6ff, #b7c5e0);
+  -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
+}
 .stat-label { color: var(--text-dim); font-size: 12px; margin-top: 4px; }
-.usage-health { padding: 10px 12px; margin: 0 0 12px; border: 1px solid var(--border); border-radius: 6px; color: var(--text-dim); font-size: 13px; }
-.usage-health[data-state="degraded"] { border-color: var(--red); color: var(--red); }
-.usage-health[data-state="recovered"] { border-color: var(--yellow); color: var(--yellow); }
-.stat-bar { height: 6px; background: var(--bg-input); border-radius: 3px; margin-top: 10px; overflow: hidden; }
-.stat-bar .fill { height: 100%; background: var(--accent); border-radius: 3px; transition: width .4s; }
-.stat-bar .fill.warn { background: var(--yellow); }
-.stat-bar .fill.danger { background: var(--red); }
+.usage-health {
+  padding: 10px 14px; margin: 0 0 12px; border: 1px solid var(--border); border-radius: 8px;
+  color: var(--text-dim); font-size: 13px; background: rgba(255,255,255,.015);
+}
+.usage-health[data-state="degraded"] { border-color: rgba(248,81,73,.5); color: var(--red); background: rgba(248,81,73,.07); }
+.usage-health[data-state="recovered"] { border-color: rgba(210,153,34,.5); color: var(--yellow); background: rgba(210,153,34,.07); }
+.stat-bar { height: 6px; background: rgba(255,255,255,.05); border-radius: 3px; margin-top: 10px; overflow: hidden; }
+.stat-bar .fill { height: 100%; background: linear-gradient(90deg, #4d7ef2, #7aa5ff); border-radius: 3px; transition: width .4s; box-shadow: 0 0 8px rgba(91,140,255,.35); }
+.stat-bar .fill.warn { background: linear-gradient(90deg, #b8860b, #d29922); box-shadow: 0 0 8px rgba(210,153,34,.3); }
+.stat-bar .fill.danger { background: linear-gradient(90deg, #d63b34, #f85149); box-shadow: 0 0 8px rgba(248,81,73,.3); }
 /* ── Tables ── */
 table { width: 100%; border-collapse: collapse; }
 th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover { color: var(--accent); }
 tr.usage-row { cursor: pointer; }
+tr.usage-row:hover { background: var(--accent-soft) !important; }
 tr.usage-detail td { border-top: none; font-size: 13px; }
-th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
-th { color: var(--text-dim); font-weight: 500; font-size: 12px; }
-tbody tr:hover { background: rgba(255,255,255,.02); }
-.badge { padding: 3px 10px; border-radius: 20px; font-size: 12px; }
-.badge.online { background: rgba(63,185,80,.15); color: var(--green); }
-.badge.offline { background: rgba(248,81,73,.15); color: var(--red); }
-.badge.enabled { background: rgba(63,185,80,.15); color: var(--green); }
-.badge.disabled { background: rgba(139,147,163,.15); color: var(--text-dim); }
+th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid rgba(255,255,255,.045); font-size: 13px; }
+th { color: var(--text-dim); font-weight: 500; font-size: 12px; letter-spacing: .4px; border-bottom: 1px solid var(--border-strong); }
+td { font-variant-numeric: tabular-nums; }
+tbody tr { transition: background .12s; }
+tbody tr:hover { background: rgba(255,255,255,.025); }
+.badge { padding: 2px 10px; border-radius: 20px; font-size: 12px; font-weight: 600; display: inline-block; }
+.badge.online, .badge.enabled { background: rgba(63,185,80,.13); color: var(--green); border: 1px solid rgba(63,185,80,.35); }
+.badge.offline { background: rgba(248,81,73,.13); color: var(--red); border: 1px solid rgba(248,81,73,.35); }
+.badge.disabled { background: rgba(138,147,168,.13); color: var(--text-dim); border: 1px solid rgba(138,147,168,.3); }
 /* ── Forms ── */
 .form-row { margin-bottom: 14px; }
 .form-row label { display: block; color: var(--text-dim); font-size: 12px; margin-bottom: 6px; }
 .form-row input, .form-row select, .form-row textarea {
   width: 100%; padding: 9px 12px; background: var(--bg-input);
-  border: 1px solid var(--border); border-radius: 6px; color: var(--text);
+  border: 1px solid var(--border); border-radius: 8px; color: var(--text);
   font-size: 13px; font-family: inherit; outline: none;
+  transition: border-color .15s, box-shadow .15s;
 }
-.form-row input:focus, .form-row select:focus, .form-row textarea:focus { border-color: var(--accent); }
+.form-row input::placeholder, .form-row textarea::placeholder { color: #5d6a80; }
+.form-row input:focus, .form-row select:focus, .form-row textarea:focus {
+  border-color: var(--accent); box-shadow: 0 0 0 3px rgba(91,140,255,.15);
+}
 .form-row textarea { min-height: 90px; resize: vertical; line-height: 1.6; }
 .form-row .hint { color: var(--text-dim); font-size: 11px; margin-top: 4px; }
+.provider-fallback { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border); }
+.provider-fallback-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 12px 0; }
+.provider-fallback-tab { text-align: left; min-height: 54px; }
+.provider-fallback-tab[aria-selected="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.provider-fallback-tab small { display: block; margin-top: 3px; color: var(--text-dim); font-weight: 400; }
+.provider-fallback-target { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(150px, 1.2fr) auto; gap: 8px; align-items: center; margin: 8px 0; }
+.provider-fallback-target select { min-width: 0; width: 100%; padding: 8px 10px; background: var(--bg-input); border: 1px solid var(--border); border-radius: 7px; color: var(--text); }
+.provider-fallback-note { color: var(--text-dim); font-size: 12px; margin: 8px 0; }
+.provider-fallback-send-notice { color: var(--warning, #d97706); border-left: 3px solid currentColor; padding: 6px 10px; margin: 8px 0; font-size: 12px; }
+@media (max-width: 760px) { .provider-fallback-tabs { grid-template-columns: 1fr; } .provider-fallback-target { grid-template-columns: 1fr; } }
 .btn {
-  padding: 9px 18px; background: var(--accent); color: #fff; border: none;
-  border-radius: 6px; cursor: pointer; font-size: 13px; transition: background .15s;
+  padding: 9px 18px; background: linear-gradient(180deg, #6b9aff, #4d7ef2); color: #fff; border: none;
+  border-radius: 8px; cursor: pointer; font-size: 13px;
+  transition: filter .15s, transform .05s, box-shadow .15s;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.18), 0 2px 6px rgba(77,126,242,.25);
 }
-.btn:hover { background: var(--accent-hover); }
-.btn.secondary { background: var(--bg-input); color: var(--text); border: 1px solid var(--border); }
-.btn.secondary:hover { border-color: var(--accent); color: var(--accent); }
-.btn.danger { background: transparent; color: var(--red); border: 1px solid var(--border); }
-.btn.danger:hover { background: rgba(248,81,73,.1); }
+.btn:hover { background: linear-gradient(180deg, #7aa5ff, #5b8cff); filter: brightness(1.05); }
+.btn:active { transform: translateY(1px); }
+.btn.secondary { background: var(--bg-card); color: var(--text); border: 1px solid var(--border-strong); box-shadow: none; }
+.btn.secondary:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); filter: none; }
+.btn.danger { background: transparent; color: var(--red); border: 1px solid var(--border-strong); box-shadow: none; }
+.btn.danger:hover { background: rgba(248,81,73,.1); border-color: rgba(248,81,73,.4); filter: none; }
 .btn.small { padding: 5px 12px; font-size: 12px; }
 .btn.btn-sm { padding: 4px 10px; font-size: 12px; }
-.btn:disabled { opacity: .5; cursor: not-allowed; }
+.btn:disabled { opacity: .5; cursor: not-allowed; transform: none; filter: none; }
+.nav-item:focus-visible, .btn:focus-visible, .filter-btn:focus-visible, .logout-btn:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
 /* ── Toggle switch ── */
 .switch { position: relative; width: 40px; height: 22px; display: inline-block; }
 .switch input { opacity: 0; width: 0; height: 0; }
 .switch .slider {
-  position: absolute; inset: 0; background: var(--bg-input); border: 1px solid var(--border);
+  position: absolute; inset: 0; background: #1a2230; border: 1px solid var(--border-strong);
   border-radius: 22px; cursor: pointer; transition: .2s;
 }
 .switch .slider::before {
   content: ""; position: absolute; width: 16px; height: 16px; left: 2px; top: 2px;
-  background: var(--text-dim); border-radius: 50%; transition: .2s;
+  background: #77839a; border-radius: 50%; transition: .2s;
+  box-shadow: 0 1px 3px rgba(0,0,0,.4);
 }
-.switch input:checked + .slider { background: rgba(79,140,255,.3); border-color: var(--accent); }
-.switch input:checked + .slider::before { transform: translateX(18px); background: var(--accent); }
+.switch input:checked + .slider { background: rgba(91,140,255,.3); border-color: var(--accent); }
+.switch input:checked + .slider::before { transform: translateX(18px); background: var(--accent); box-shadow: 0 0 6px rgba(91,140,255,.6); }
 /* ── Login ── */
-.login-wrap { position: fixed; inset: 0; background: var(--bg); display: flex; align-items: center; justify-content: center; z-index: 100; }
-.login-box {
-  width: 360px; background: var(--bg-panel); border: 1px solid var(--border);
-  border-radius: 12px; padding: 36px;
+.login-wrap {
+  position: fixed; inset: 0;
+  background:
+    radial-gradient(1100px 700px at 85% -10%, rgba(91,140,255,.07), transparent 55%),
+    radial-gradient(900px 600px at -10% 110%, rgba(91,140,255,.05), transparent 50%),
+    var(--bg);
+  display: flex; align-items: center; justify-content: center; z-index: 100;
 }
-.login-box h1 { font-size: 20px; color: var(--accent); margin-bottom: 6px; text-align: center; }
+.login-box {
+  width: 360px; background: var(--bg-panel); border: 1px solid var(--border-strong);
+  border-radius: 14px; padding: 36px; box-shadow: 0 18px 50px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.04);
+}
+.login-box h1 {
+  font-size: 22px; margin-bottom: 6px; text-align: center; color: var(--accent);
+}
 .login-box .sub { color: var(--text-dim); text-align: center; font-size: 13px; margin-bottom: 26px; }
 .login-box input {
   width: 100%; padding: 11px 14px; margin-bottom: 14px; background: var(--bg-input);
   border: 1px solid var(--border); border-radius: 8px; color: var(--text); font-size: 14px; outline: none;
+  transition: border-color .15s, box-shadow .15s;
 }
-.login-box input:focus { border-color: var(--accent); }
+.login-box input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(91,140,255,.15); }
 .login-box .btn { width: 100%; padding: 11px; font-size: 14px; }
 .login-error { color: var(--red); font-size: 13px; margin-top: 10px; text-align: center; min-height: 18px; }
 .hidden { display: none !important; }
@@ -154,36 +218,46 @@ tbody tr:hover { background: rgba(255,255,255,.02); }
 .log-toolbar .filter-btn {
   padding: 6px 14px; background: var(--bg-input); border: 1px solid var(--border);
   border-radius: 20px; color: var(--text-dim); cursor: pointer; font-size: 12px;
+  transition: background .15s, color .15s, border-color .15s;
 }
-.log-toolbar .filter-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.log-toolbar .filter-btn:hover { color: var(--text); border-color: var(--border-strong); }
+.log-toolbar .filter-btn.active {
+  background: linear-gradient(180deg, #6b9aff, #4d7ef2); color: #fff;
+  border-color: transparent; box-shadow: 0 2px 8px rgba(77,126,242,.35);
+}
 .log-container {
-  background: #0c0e12; border: 1px solid var(--border); border-radius: var(--radius);
+  background: #090c11; border: 1px solid var(--border); border-radius: var(--radius);
   height: calc(100vh - 260px); min-height: 320px; overflow-y: auto;
-  font-family: "Cascadia Code", Consolas, "Courier New", monospace; font-size: 12.5px; padding: 10px 0;
+  font-family: var(--font-mono); font-size: 12.5px; padding: 10px 0;
+  box-shadow: inset 0 2px 12px rgba(0,0,0,.35);
 }
-.log-entry { padding: 3px 16px; border-bottom: 1px solid rgba(255,255,255,.03); white-space: pre-wrap; word-break: break-all; }
-.log-entry .t { color: #565e6e; }
-.log-entry .lvl { font-weight: 700; margin: 0 6px; }
-.log-entry .lvl.DEBUG { color: var(--text-dim); }
-.log-entry .lvl.INFO { color: var(--accent); }
-.log-entry .lvl.WARNING { color: var(--yellow); }
-.log-entry .lvl.ERROR { color: var(--red); }
-.log-entry .lvl.CRITICAL { color: var(--red); }
+.log-entry { padding: 3px 16px; border-bottom: 1px solid rgba(255,255,255,.025); white-space: pre-wrap; word-break: break-all; transition: background .12s; }
+.log-entry:hover { background: rgba(255,255,255,.02); }
+.log-entry .t { color: #5d6a80; }
+.log-entry .lvl { font-weight: 700; margin: 0 6px; border-radius: 4px; padding: 0 5px; }
+.log-entry .lvl.DEBUG { color: var(--text-dim); background: rgba(138,147,168,.1); }
+.log-entry .lvl.INFO { color: #7fabff; background: rgba(91,140,255,.12); }
+.log-entry .lvl.WARNING { color: var(--yellow); background: rgba(210,153,34,.12); }
+.log-entry .lvl.ERROR { color: var(--red); background: rgba(248,81,73,.12); }
+.log-entry .lvl.CRITICAL { color: #ff7b74; background: rgba(248,81,73,.2); }
 /* ── Conversation ── */
 .conv-layout { display: flex; gap: 14px; height: calc(100vh - 220px); min-height: 420px; }
-.conv-col { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); overflow-y: auto; }
+.conv-col {
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius);
+  overflow-y: auto; box-shadow: var(--shadow-card);
+}
 .conv-col.col-left { width: 240px; min-width: 240px; }
 .conv-col.col-mid { width: 180px; min-width: 180px; }
 .conv-col.col-right { flex: 1; }
-.conv-item { padding: 10px 14px; cursor: pointer; border-bottom: 1px solid var(--border); font-size: 13px; }
+.conv-item { padding: 10px 14px; cursor: pointer; border-bottom: 1px solid rgba(255,255,255,.04); font-size: 13px; transition: background .12s; }
 .conv-item:hover { background: rgba(255,255,255,.03); }
-.conv-item.active { background: rgba(79,140,255,.12); color: var(--accent); }
+.conv-item.active { background: var(--accent-soft); color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
 .conv-item .small { color: var(--text-dim); font-size: 11px; margin-top: 3px; }
 .conv-empty { padding: 30px 14px; color: var(--text-dim); text-align: center; font-size: 13px; }
 .conv-msgs { padding: 14px; }
 .conv-msg { padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; font-size: 13px; line-height: 1.6; position: relative; }
-.conv-msg.user { background: rgba(79,140,255,.08); border: 1px solid rgba(79,140,255,.2); }
-.conv-msg.assistant { background: rgba(63,185,80,.06); border: 1px solid rgba(63,185,80,.15); }
+.conv-msg.user { background: rgba(91,140,255,.08); border: 1px solid rgba(91,140,255,.22); }
+.conv-msg.assistant { background: rgba(63,185,80,.06); border: 1px solid rgba(63,185,80,.16); }
 .conv-msg .role-tag { font-size: 11px; color: var(--text-dim); margin-bottom: 4px; display: flex; justify-content: space-between; }
 .conv-msg .edit-btn { cursor: pointer; color: var(--text-dim); font-size: 11px; }
 .conv-msg .edit-btn:hover { color: var(--accent); }
@@ -192,8 +266,9 @@ tbody tr:hover { background: rgba(255,255,255,.02); }
   border-radius: 6px; color: var(--text); padding: 8px; font-family: inherit;
   font-size: 13px; line-height: 1.6; min-height: 60px; resize: vertical;
 }
+.conv-msg textarea:focus { border-color: var(--accent); outline: none; }
 .conv-msg .save-row { margin-top: 6px; display: flex; gap: 8px; }
-.conv-actions { display: flex; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.conv-actions { display: flex; gap: 8px; padding: 10px 14px; border-bottom: 1px solid rgba(255,255,255,.04); flex-wrap: wrap; }
 /* 对话数据: 搜索/分页工具栏 */
 .conv-toolbar { display: flex; gap: 6px; padding: 8px; border-bottom: 1px solid var(--border); align-items: center; position: sticky; top: 0; background: var(--bg-card); z-index: 5; }
 .conv-toolbar input { flex: 1; min-width: 0; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 12px; }
@@ -202,15 +277,58 @@ tbody tr:hover { background: rgba(255,255,255,.02); }
 .conv-pager button:disabled { opacity: .4; cursor: not-allowed; }
 /* ── Misc ── */
 .toast {
-  position: fixed; top: 20px; right: 20px; padding: 12px 18px; border-radius: 8px;
-  background: var(--bg-card); border: 1px solid var(--border); color: var(--text);
-  z-index: 200; font-size: 13px; box-shadow: 0 4px 20px rgba(0,0,0,.4);
+  position: fixed; top: 20px; right: 20px; padding: 12px 18px; border-radius: 10px;
+  background: var(--bg-card); border: 1px solid var(--border-strong); color: var(--text);
+  z-index: 200; font-size: 13px; box-shadow: 0 10px 32px rgba(0,0,0,.5);
   transition: opacity .3s; max-width: 360px;
 }
-.toast.ok { border-color: var(--green); }
-.toast.err { border-color: var(--red); }
-.loading { color: var(--text-dim); padding: 30px; text-align: center; }
-.bot-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; background: var(--bg-input); border: 1px solid var(--border); border-radius: 20px; font-size: 12px; }
+.toast.ok { border-color: rgba(63,185,80,.5); box-shadow: 0 10px 32px rgba(0,0,0,.5), 0 0 12px rgba(63,185,80,.15); }
+.toast.err { border-color: rgba(248,81,73,.5); box-shadow: 0 10px 32px rgba(0,0,0,.5), 0 0 12px rgba(248,81,73,.15); }
+.loading { color: var(--text-dim); padding: 30px; text-align: center; animation: loading-pulse 1.6s ease-in-out infinite; }
+@keyframes loading-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+.bot-chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px;
+  background: var(--accent-soft); border: 1px solid rgba(91,140,255,.3); border-radius: 20px; font-size: 12px;
+}
+.bot-config-actions { position: sticky; bottom: 0; background: var(--bg-card); border-top: 1px solid var(--border); padding: 12px 0; z-index: 4; }
+.bot-config-actions [role="status"] { margin-top: 8px; overflow-wrap: anywhere; }
+.keyword-editor { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--border); }
+.keyword-editor h3 { margin-bottom: 8px; }
+.keyword-table { width: 100%; table-layout: fixed; }
+.keyword-table th:first-child { width: 27%; }
+.keyword-table th:last-child { width: 105px; }
+.keyword-table td { vertical-align: top; padding: 8px 5px; }
+.keyword-table input, .keyword-table textarea { box-sizing: border-box; width: 100%; min-width: 0; padding: 8px; background: var(--bg-input); color: var(--text); border: 1px solid var(--border); border-radius: 6px; font: inherit; }
+.keyword-table input:focus, .keyword-table textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+#page-config .card { min-width: 0; }
+@media (max-width: 1100px) { #page-config > .grid.cols-2 { grid-template-columns: minmax(0, 1fr); } }
+.keyword-table textarea { min-height: 92px; resize: vertical; }
+.keyword-label { display: block; margin-bottom: 5px; font-size: 12px; color: var(--text-dim); }
+.keyword-row-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.keyword-error { display: block; color: var(--danger, #f87171); overflow-wrap: anywhere; }
+.keyword-tools { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.keyword-editor pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
+@media (max-width: 650px) {
+  .keyword-table, .keyword-table tbody, .keyword-table tr, .keyword-table td { display: block; width: 100%; }
+  .keyword-table thead { display: none; }
+  .keyword-table tr { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 12px; padding: 8px; }
+  .keyword-table td { box-sizing: border-box; }
+  .keyword-row-actions { flex-wrap: nowrap; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+@media (forced-colors: active) {
+  .btn:not(.secondary):not(.danger) {
+    background: ButtonFace; color: ButtonText; border: 1px solid ButtonText; box-shadow: none;
+  }
+  .btn:not(.secondary):not(.danger):hover {
+    background: Highlight; border-color: Highlight; color: HighlightText;
+  }
+  .log-toolbar .filter-btn.active {
+    background: Highlight; border-color: Highlight; color: HighlightText; box-shadow: none;
+  }
+}
 </style>
 </head>
 <body>
@@ -375,7 +493,10 @@ tbody tr:hover { background: rgba(255,255,255,.02); }
           <button class="btn" onclick="bindBotPrompt()">🔗 绑定 QQ</button>
         </div>
         <div id="config-bot-form"></div>
-        <button class="btn" id="config-bot-save" onclick="saveBotConfig()" disabled>保存 Bot 配置</button>
+        <div class="bot-config-actions">
+          <button class="btn" id="config-bot-save" onclick="saveBotConfig()" disabled>保存 Bot 配置</button>
+          <div id="config-bot-status" class="hint" role="status" aria-live="polite"></div>
+        </div>
         <div id="unbound-list" style="margin-top:12px"></div>
       </div>
     </div>
@@ -466,6 +587,12 @@ tbody tr:hover { background: rgba(255,255,255,.02); }
         <button class="btn btn-sm" onclick="addProviderRow()">➕ 新增提供商</button>
       </div>
       <div class="grid cols-3" style="margin-top:12px">
+        <div><label class="field-label">Fallback 降级</label>
+          <label class="switch"><input type="checkbox" id="cfg-fallback-enabled" onchange="updateProviderFallbackVisibility()"><span class="slider"></span></label>
+          <span class="small">遇到超时/429/5xx 时切换备用节点</span></div>
+        <div id="provider-fallback-cooldown-row"><label class="field-label">故障冷却（秒）</label>
+          <input id="cfg-fallback-cooldown" class="field-input" type="number" min="0" max="86400" step="1">
+          <span class="small">0 = 不冷却，仅本次切换</span></div>
         <div><label class="field-label">默认 Chat 提供商</label>
           <select id="cfg-chat_provider" class="field-input"></select></div>
         <div><label class="field-label">默认 Vision 提供商</label>
@@ -473,6 +600,11 @@ tbody tr:hover { background: rgba(255,255,255,.02); }
         <div><label class="field-label">默认 Emotion 提供商</label>
           <select id="cfg-emotion_provider" class="field-input"></select></div>
       </div>
+      <section id="provider-fallback-settings" class="provider-fallback" aria-labelledby="provider-fallback-title">
+        <h3 id="provider-fallback-title">按用途设置备用顺序</h3>
+        <p class="provider-fallback-note">Chat 包含普通回复、上下文总结和插件文本补全。Vision 控制图片转述；直发图片 Chat 失败后会转入 Vision 策略，因此可能把图片发送给 Vision 备用目标。</p>
+        <div id="provider-fallback-editor"></div>
+      </section>
       <div class="form-row" style="justify-content:flex-end;margin-top:10px">
         <button class="btn" onclick="saveProviders()">保存提供商配置</button>
       </div>
@@ -812,7 +944,12 @@ async function api(path, options = {}) {
 async function apiJSON(path, options = {}) {
   const res = await api(path, options);
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+  if (!res.ok) {
+    const detail = data.detail;
+    const message = typeof detail === 'string' ? detail :
+      (detail && typeof detail.message === 'string' ? detail.message : 'HTTP ' + res.status);
+    throw Object.assign(new Error(message), { status: res.status, detail });
+  }
   return data;
 }
 
@@ -855,6 +992,9 @@ async function login() {
 }
 
 function logout() {
+  botConfigDrafts.clear();
+  keywordEditorState = null;
+  ++botConfigGeneration;
   const oldToken = token;
   token = '';
   localStorage.removeItem('mohobot_token');
@@ -868,6 +1008,7 @@ let pageRequestGeneration = 0;
 document.querySelectorAll('.nav-item').forEach(item => {
   item.addEventListener('click', () => {
     const previousPage = document.querySelector('.nav-item.active')?.dataset.page;
+    captureBotConfigDraft();
     ++pageRequestGeneration;
     ++personaChoicesGeneration;
     ++personasPageGeneration;
@@ -1516,7 +1657,6 @@ async function loadConfigPage() {
       '<div class="card-title">🛡 管理员</div>' +
       formField('admins', '管理员 QQ(逗号分隔)', (globalConfigCache.admins || []).join(','), { hint: '可执行 /ban、插件管理命令(如 /群列表 /退群)的管理员 QQ 号' }) +
       formField('snitch_admin_group', '告状管理群号', globalConfigCache.snitch_admin_group, { hint: 'snitch 工具向该群发送告警消息; 0=关闭工具; 保存立即生效' }) +
-      formField('llm_excluded_groups', 'LLM 排除群(逗号分隔)', (globalConfigCache.llm_excluded_groups || []).join(','), { hint: '这些群号内 bot 不做 LLM 聊天回复(@/引用/ping 均静默), 插件与命令不受影响; 保存立即生效' }) +
       '<hr style="border-color:var(--border);margin:14px 0">' +
       '<div class="card-title">🚫 封禁系统</div>' +
       checkField('ban.enabled', '启用封禁功能', globalConfigCache.ban?.enabled, '被禁用户的全部消息将被静默忽略') +
@@ -1613,17 +1753,393 @@ function _botProviderOptions(selected) {
   return html;
 }
 
+// Ordered keyword rows remain arrays: numeric keywords must not pass through an object.
+const botConfigDrafts = new Map();
+let keywordEditorState = null;
+let repaintingKeywordEditor = false;
+const copyBotValue = value => JSON.parse(JSON.stringify(value));
+const sameBotValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const copyKeywordRows = rows => rows.map(row => ({keyword: row.keyword, reply: row.reply}));
+function keywordViewSupported(view) {
+  return Boolean(view && view.version === 1 && view.editable === true && typeof view.baseline === 'string' &&
+    Array.isArray(view.entries) && view.entries.every(row => row && typeof row.keyword === 'string' && typeof row.reply === 'string'));
+}
+function keywordReadonlyValue(config) {
+  const value = Object.hasOwn(config, 'keyword_replies') ? config.keyword_replies : {};
+  const isMapping = value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.values(value).every(reply => typeof reply === 'string');
+  const view = config.keyword_reply_editor;
+  if (isMapping && view?.version === 1 && Array.isArray(view.entries) &&
+      view.entries.every(row => row && typeof row.keyword === 'string' && typeof row.reply === 'string'))
+    return view.entries;
+  return value;
+}
+function readBotConfigFields() {
+  const value = id => document.getElementById('cfg-' + id)?.value || '';
+  return {
+    nickname: value('nickname'), persona_id: value('persona_id'),
+    touch_replies: value('touch_replies').split('\n').map(s => s.trim()).filter(Boolean),
+    chat_model_override: value('chat_model_override'), vision_model_override: value('vision_model_override'),
+    chat_provider_override: value('chat_provider_override'), vision_provider_override: value('vision_provider_override'),
+    llm_primary_only: document.getElementById('cfg-llm_primary_only')?.checked ?? false,
+    command_prefix: value('command_prefix'), enabled: document.getElementById('cfg-enabled')?.checked ?? false,
+    tts_enabled: document.getElementById('cfg-tts_enabled')?.checked ?? false,
+    tts_voice_id: value('tts_voice_id').trim(),
+  };
+}
+function keywordRuntimeSupported(view) {
+  return Boolean(view && view.version === 1 && view.supported === true &&
+    typeof view.enabled === 'boolean' && typeof view.baseline === 'string');
+}
+function keywordRuntimeChanged(state) {
+  return state.runtimeSupported && (state.runtimeEnabled !== state.originalRuntimeEnabled ||
+    (state.runtimeEdited && state.runtimeView?.status === 'invalid'));
+}
+function botDraftChanged(state) {
+  return state && ((!sameBotValue(state.fields, state.initialFields)) ||
+    !sameBotValue(state.entries, state.originalEntries) || keywordRuntimeChanged(state));
+}
+function botDraftIsCurrent(state) {
+  return state && keywordEditorState === state &&
+    document.getElementById('config-bot-form')?.dataset.botId === state.botId &&
+    document.getElementById('config-bot-select')?.value === state.botId;
+}
+function captureBotConfigDraft() {
+  const state = keywordEditorState;
+  if (!state || document.getElementById('config-bot-form')?.dataset.botId !== state.botId) return;
+  state.fields = readBotConfigFields();
+  // Loading/retrying persona choices must not turn the initial ID into an edit.
+  if (document.getElementById('cfg-persona_id')?.dataset.ready !== 'true')
+    state.fields.persona_id = state.fields.persona_id || state.initialFields.persona_id;
+  updateBotDraftNotice(state);
+}
+function updateBotDraftNotice(state) {
+  if (!botDraftIsCurrent(state)) return;
+  const status = document.getElementById('config-bot-status');
+  const count = document.getElementById('keyword-change-count');
+  if (status) {
+    status.textContent = state.message || (botDraftChanged(state) ? '有未保存改动；切换 Bot 时草稿会在本页保留。' : '无未保存改动。');
+    status.classList.toggle('keyword-error', Boolean(state.error));
+  }
+  if (count) count.textContent = state.entries.length + ' 条规则' +
+    (!sameBotValue(state.entries, state.originalEntries) ? ' · 关键词有未保存改动' : ' · 关键词未改动');
+  const runtimeStatus = document.getElementById('keyword-runtime-status');
+  if (runtimeStatus) runtimeStatus.textContent = (state.runtimeView?.message || '当前服务未接入关键词运行时，仍可编辑保存规则。') +
+    (keywordRuntimeChanged(state) ? (state.runtimeEnabled ? ' · 草稿将启用，尚未保存。' : ' · 草稿将关闭，尚未保存。') : '');
+}
+function updateKeywordRuntime(enabled) {
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || !state.runtimeSupported) return;
+  const control = document.getElementById('keyword-runtime-enabled');
+  if (enabled && !state.runtimeEnabled && !confirm('启用后，此 Bot 后续消息将按当前规则自动回复，仍受原群聊触发条件约束。保存后才生效，是否继续？')) {
+    control.checked = state.runtimeEnabled;
+    return;
+  }
+  state.runtimeEnabled = enabled;
+  state.runtimeEdited = true;
+  ++state.runtimeEditVersion;
+  state.message = '';
+  state.error = false;
+  captureBotConfigDraft();
+}
+function disableInvalidKeywordRuntime() {
+  const control = document.getElementById('keyword-runtime-enabled');
+  if (control) control.checked = false;
+  updateKeywordRuntime(false);
+}
+function botDraftMessage(state, message, error = false) {
+  state.message = message;
+  state.error = error;
+  updateBotDraftNotice(state);
+}
+function keywordRowProblem(rows, originals) {
+  const previous = new Set(originals.map(row => row.keyword));
+  const folded = new Map();
+  rows.forEach(row => folded.set(row.keyword.toLowerCase(), (folded.get(row.keyword.toLowerCase()) || 0) + 1));
+  const exact = new Set();
+  for (let i = 0; i < rows.length; ++i) {
+    const key = rows[i].keyword;
+    if (exact.has(key)) return {row: i + 1, message: '关键词重复，请修改或删除这一行。'};
+    exact.add(key);
+    if (!previous.has(key)) {
+      if (!key.trim()) return {row: i + 1, message: '新建或改名的关键词不能为空白。'};
+      if (folded.get(key.toLowerCase()) > 1) return {row: i + 1, message: '关键词转小写后与其他规则重复。'};
+    }
+  }
+  return null;
+}
+function renderKeywordEditor(state, focusTargetId = '') {
+  const root = document.getElementById('keyword-replies-editor');
+  if (!root || !botDraftIsCurrent(state)) return;
+  // Capture at repaint time: an asynchronous read must not steal focus back.
+  const focused = document.activeElement;
+  const hadFocus = root.contains(focused);
+  const focusedId = hadFocus ? focused.id : '';
+  const selection = hadFocus && typeof focused.selectionStart === 'number'
+    ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
+  let html = '<h3>关键词回复</h3><p class="hint">从上到下优先匹配；关键词按小写包含匹配。启用后仍受原群聊触发条件约束，保存后生效。</p>' +
+    '<div class="keyword-tools"><label for="keyword-runtime-enabled">启用关键词自动回复</label>' +
+    `<input id="keyword-runtime-enabled" type="checkbox" onchange="updateKeywordRuntime(this.checked)" ${state.runtimeEnabled ? 'checked' : ''} ${state.runtimeSupported ? '' : 'disabled'} aria-describedby="keyword-runtime-status"></div>` +
+    '<p id="keyword-runtime-status" class="hint" role="status" aria-live="polite"></p>';
+  if (state.runtimeSupported && state.runtimeView?.status === 'invalid') html +=
+    '<button type="button" class="btn btn-sm secondary" onclick="disableInvalidKeywordRuntime()">保留规则，改为关闭状态</button>';
+  if (!state.editable) {
+    html += '<p role="status">' + esc(state.compatibility) + '</p><pre>' + esc(JSON.stringify(keywordReadonlyValue(state.config), null, 2)) + '</pre>';
+  } else {
+    const legacyProblem = state.entries.some((row, i, all) => !row.keyword.trim() ||
+      all.some((other, j) => j !== i && other.keyword.toLowerCase() === row.keyword.toLowerCase()));
+    if (legacyProblem) html += '<p class="hint">存在历史空关键词或大小写重复：原词可保留或删除，不会自动修复；新建和改名须通过校验。</p>';
+    if (state.entries.some(row => /\r/.test(row.keyword + row.reply)))
+      html += '<p class="hint">历史 CR/CRLF 换行在未编辑时原样保留；编辑某个文本框后，该字段的换行按浏览器的 LF 保存。</p>';
+    html += '<div id="keyword-change-count" class="hint" aria-live="polite"></div>' +
+      '<table class="keyword-table"><thead><tr><th scope="col">关键词</th><th scope="col">回复内容</th><th scope="col">顺序与删除</th></tr></thead><tbody>' +
+      state.entries.map((row, i) => `<tr>
+        <td><label class="keyword-label" for="keyword-key-${i}">第 ${i + 1} 条关键词</label>${/[\r\n]/.test(row.keyword)
+          ? `<textarea id="keyword-key-${i}" rows="2" oninput="updateKeywordEntry(${i}, 'keyword', this.value)" aria-describedby="keyword-error-${i}"></textarea>`
+          : `<input id="keyword-key-${i}" type="text" oninput="updateKeywordEntry(${i}, 'keyword', this.value)" aria-describedby="keyword-error-${i}">`}<span class="keyword-error" id="keyword-error-${i}" role="alert"></span></td>
+        <td><label class="keyword-label" for="keyword-reply-${i}">第 ${i + 1} 条回复</label><textarea id="keyword-reply-${i}" rows="3" oninput="updateKeywordEntry(${i}, 'reply', this.value)"></textarea></td>
+        <td><div class="keyword-row-actions"><button type="button" class="btn btn-sm secondary" onclick="moveKeywordEntry(${i}, -1)" aria-label="上移第 ${i + 1} 条规则" ${i === 0 ? 'disabled' : ''}>上移</button><button type="button" class="btn btn-sm secondary" onclick="moveKeywordEntry(${i}, 1)" aria-label="下移第 ${i + 1} 条规则" ${i === state.entries.length - 1 ? 'disabled' : ''}>下移</button><button type="button" class="btn btn-sm danger" onclick="deleteKeywordEntry(${i})" aria-label="删除第 ${i + 1} 条规则">删除</button></div></td>
+      </tr>`).join('') + '</tbody></table>' +
+      '<div class="keyword-tools"><button id="keyword-add-rule" type="button" class="btn btn-sm" onclick="addKeywordEntry()">添加规则</button><button id="keyword-clear-all" type="button" class="btn btn-sm secondary" onclick="clearKeywordEntries()">清空全部</button></div>';
+    if (!state.entries.length) html += '<p class="hint">没有关键词规则；保存将保留空字典。</p>';
+  }
+  html += '<div class="keyword-tools"><button id="keyword-compare-latest" type="button" class="btn btn-sm secondary" onclick="compareLatestKeywords()">读取最新配置并对照</button><button type="button" class="btn btn-sm secondary" onclick="discardBotConfigDraft()">丢弃草稿并重新加载</button></div>';
+  if (state.latest) {
+    html += '<details open><summary>服务器最新关键词（只读，尚未覆盖草稿）</summary>' +
+      '<p>' + esc(state.latest.keyword_reply_runtime?.message || '此服务未返回运行时能力') +
+      ' · 最新开关：' + (state.latest.keyword_reply_runtime?.enabled === true ? '启用' : '关闭') + '</p><pre>' +
+      esc(JSON.stringify(keywordReadonlyValue(state.latest), null, 2)) + '</pre></details>';
+    if (keywordViewSupported(state.latest.keyword_reply_editor) &&
+        (!state.runtimeSupported || keywordRuntimeSupported(state.latest.keyword_reply_runtime))) html +=
+      '<button id="keyword-accept-latest" type="button" class="btn btn-sm secondary" onclick="acceptLatestKeywordBaseline()">确认已对照，保留草稿并使用最新基线</button>';
+  }
+  // Detaching the active node can dispatch a native change event in browsers.
+  // Ignore that synthetic repaint-side event so an async status is not cleared.
+  repaintingKeywordEditor = true;
+  try {
+    root.innerHTML = html;
+  } finally {
+    repaintingKeywordEditor = false;
+  }
+  if (state.editable) state.entries.forEach((row, i) => {
+    // HTML parsing strips a textarea's initial LF. Assign literal values after
+    // rendering; unchanged legacy CR/CRLF remain in the draft, not read from DOM.
+    document.getElementById('keyword-key-' + i).value = row.keyword;
+    document.getElementById('keyword-reply-' + i).value = row.reply;
+  });
+  updateBotDraftNotice(state);
+  if (hadFocus) {
+    const target = [focusTargetId || focusedId, 'keyword-add-rule', 'keyword-compare-latest']
+      .map(id => document.getElementById(id)).find(element => element && !element.disabled);
+    target?.focus?.();
+    if (selection && target?.id === focusedId) target.setSelectionRange?.(...selection);
+  }
+}
+function updateKeywordEntry(index, field, value) {
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || !state.editable || !state.entries[index] || !['keyword', 'reply'].includes(field)) return;
+  state.entries[index][field] = value;
+  const error = document.getElementById('keyword-error-' + index);
+  if (error) error.textContent = '';
+  document.getElementById('keyword-key-' + index)?.removeAttribute?.('aria-invalid');
+  state.message = '';
+  state.error = false;
+  captureBotConfigDraft();
+}
+function addKeywordEntry() {
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || !state.editable) return;
+  captureBotConfigDraft();
+  state.entries.push({keyword: '', reply: ''});
+  state.message = '';
+  renderKeywordEditor(state);
+  document.getElementById('keyword-key-' + (state.entries.length - 1))?.focus?.();
+}
+function deleteKeywordEntry(index) {
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || !state.editable || !state.entries[index]) return;
+  captureBotConfigDraft();
+  state.entries.splice(index, 1);
+  state.message = '';
+  renderKeywordEditor(state);
+  document.getElementById('keyword-key-' + Math.min(index, state.entries.length - 1))?.focus?.();
+}
+function moveKeywordEntry(index, direction) {
+  const state = keywordEditorState;
+  const target = index + direction;
+  if (!botDraftIsCurrent(state) || !state.editable || !state.entries[index] || !state.entries[target] || ![-1, 1].includes(direction)) return;
+  captureBotConfigDraft();
+  [state.entries[index], state.entries[target]] = [state.entries[target], state.entries[index]];
+  state.message = '';
+  renderKeywordEditor(state);
+  document.getElementById('keyword-key-' + target)?.focus?.();
+}
+function clearKeywordEntries() {
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || !state.editable || !state.entries.length || !confirm('清空全部关键词规则？保存后才会写入空字典。')) return;
+  captureBotConfigDraft();
+  state.entries = [];
+  state.message = '';
+  renderKeywordEditor(state, 'keyword-add-rule');
+}
+function keywordFieldError(state, detail) {
+  if (!botDraftIsCurrent(state)) return;
+  const index = Number(detail?.row) - 1;
+  if (Number.isInteger(index) && index >= 0) {
+    const error = document.getElementById('keyword-error-' + index);
+    if (error) error.textContent = detail.message || '这一行有错误。';
+    const input = document.getElementById('keyword-key-' + index);
+    input?.setAttribute?.('aria-invalid', 'true');
+    input?.focus?.();
+  }
+}
+async function compareLatestKeywords() {
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || state.saving) return;
+  captureBotConfigDraft();
+  const generation = botConfigGeneration;
+  const page = pageRequestGeneration;
+  try {
+    const latest = await apiJSON(`/api/bots/${state.botId}/config`, {signal: AbortSignal.timeout(10000)});
+    if (!botDraftIsCurrent(state) || generation !== botConfigGeneration || page !== pageRequestGeneration) return;
+    if (latest.bot_id !== state.botId) throw new Error('服务器返回的 Bot 身份不一致');
+    state.latest = latest;
+    botDraftMessage(state, '已读取最新配置供对照，当前草稿与基线未改变。');
+    renderKeywordEditor(state);
+  } catch (error) {
+    if (botDraftIsCurrent(state) && generation === botConfigGeneration && page === pageRequestGeneration)
+      botDraftMessage(state, '读取最新配置失败，草稿已保留：' + error.message, true);
+  }
+}
+function acceptLatestKeywordBaseline() {
+  const state = keywordEditorState;
+  const view = state?.latest?.keyword_reply_editor;
+  const runtime = state?.latest?.keyword_reply_runtime;
+  if (!botDraftIsCurrent(state) || state.saving || !keywordViewSupported(view) ||
+      (state.runtimeSupported && !keywordRuntimeSupported(runtime)) ||
+      !confirm('确认已经对照并合并服务器最新规则及启用状态？保留当前草稿，下次保存将替换所显示的最新配置。')) return;
+  state.baseline = view.baseline;
+  state.originalEntries = copyKeywordRows(view.entries);
+  if (keywordRuntimeSupported(runtime)) {
+    if (!state.runtimeSupported) state.runtimeEnabled = runtime.enabled;
+    state.runtimeSupported = true;
+    state.runtimeBaseline = runtime.baseline;
+    state.originalRuntimeEnabled = runtime.enabled;
+    state.runtimeView = copyBotValue(runtime);
+  }
+  state.pending = null;
+  state.latest = null;
+  botDraftMessage(state, '已保留草稿并采用刚才对照的基线；尚未写盘。');
+  renderKeywordEditor(state, 'config-bot-save');
+}
+function discardBotConfigDraft() {
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || state.saving) return;
+  captureBotConfigDraft();
+  if ((botDraftChanged(state) || state.pending) && !confirm('丢弃此 Bot 的未保存草稿并重新读取？')) return;
+  botConfigDrafts.delete(state.botId);
+  keywordEditorState = null;
+  loadBotConfig();
+}
+function confirmBotSave(state, snapshot, view, runtime) {
+  Object.assign(state.initialFields, copyBotValue(snapshot.data));
+  if (snapshot.entries !== null) {
+    state.originalEntries = copyKeywordRows(snapshot.entries);
+    state.baseline = view.baseline;
+  }
+  if (keywordRuntimeSupported(runtime)) {
+    // Advance the server baseline without replacing switch edits made in flight.
+    const laterRuntimeEdit = state.runtimeEditVersion !== snapshot.runtimeEditVersion;
+    const keepRuntimeDraft = laterRuntimeEdit || (snapshot.activation === null && keywordRuntimeChanged(state));
+    state.originalRuntimeEnabled = runtime.enabled;
+    state.runtimeBaseline = runtime.baseline;
+    state.runtimeView = copyBotValue(runtime);
+    state.runtimeSupported = true;
+    if (!keepRuntimeDraft) state.runtimeEnabled = runtime.enabled;
+    if (snapshot.activation !== null && !laterRuntimeEdit) state.runtimeEdited = false;
+  }
+  state.pending = null;
+  state.latest = null;
+  if (botDraftIsCurrent(state)) document.getElementById('keyword-runtime-enabled').checked = state.runtimeEnabled;
+  botDraftMessage(state, botDraftChanged(state) ? '本次提交已保存；仍有后续编辑尚未保存。' : 'Bot 配置已保存。');
+}
+async function verifyUnknownBotSave(state) {
+  const snapshot = state.pending;
+  if (!snapshot) return;
+  try {
+    const latest = await apiJSON(`/api/bots/${state.botId}/config`, {signal: AbortSignal.timeout(10000)});
+    if (botConfigDrafts.get(state.botId) !== state || state.pending !== snapshot) return;
+    if (latest.bot_id !== state.botId) throw new Error('服务器返回的 Bot 身份不一致');
+    const ordinaryMatch = Object.entries(snapshot.data).every(([key, value]) => sameBotValue(latest[key], value));
+    const keywordMatch = snapshot.entries === null || (keywordViewSupported(latest.keyword_reply_editor) &&
+      sameBotValue(copyKeywordRows(latest.keyword_reply_editor.entries), snapshot.entries));
+    const latestEditor = latest.keyword_reply_editor;
+    const activationRulesMatch = snapshot.entries === null
+      ? Boolean(latestEditor && typeof latestEditor.baseline === 'string' && latestEditor.baseline === snapshot.keywordBaseline)
+      : keywordViewSupported(latestEditor) &&
+        sameBotValue(copyKeywordRows(latestEditor.entries), snapshot.runtimeEntries);
+    const runtimeMatch = snapshot.activation === null || (keywordRuntimeSupported(latest.keyword_reply_runtime) &&
+      latest.keyword_reply_runtime.enabled === snapshot.activation.enabled && activationRulesMatch);
+    if (ordinaryMatch && keywordMatch && runtimeMatch) {
+      confirmBotSave(state, snapshot, latest.keyword_reply_editor, latest.keyword_reply_runtime);
+      botDraftMessage(state, '请求结果已通过回读确认；' + (botDraftChanged(state) ? '后续编辑仍未保存。' : '本次配置已保存。'));
+    } else {
+      state.latest = latest;
+      botDraftMessage(state, '请求结果未知，回读与提交不一致。草稿已保留，请对照后明确采用最新基线或重新加载；不会自动重写。', true);
+    }
+  } catch (error) {
+    if (botConfigDrafts.get(state.botId) === state && state.pending === snapshot)
+      botDraftMessage(state, '请求结果未知，回读失败；草稿已保留。再次保存只会先回读核对：' + error.message, true);
+  }
+  if (botDraftIsCurrent(state)) renderKeywordEditor(state);
+}
+if (typeof window !== 'undefined') window.addEventListener('beforeunload', event => {
+  captureBotConfigDraft();
+  if ([...botConfigDrafts.values()].some(state => botDraftChanged(state) || state.pending || state.saving)) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+});
+
 async function loadBotConfig() {
+  captureBotConfigDraft();
   const botId = document.getElementById('config-bot-select').value;
+  keywordEditorState = null;
+  const form = document.getElementById('config-bot-form');
+  form.dataset.botId = '';
+  form.innerHTML = botId ? '<p role="status">正在加载 Bot 配置…</p>' : '';
+  const status = document.getElementById('config-bot-status');
+  if (status) status.textContent = botId ? '正在加载，暂不可保存。' : '';
   const generation = ++botConfigGeneration;
   const pageGeneration = pageRequestGeneration;
   ++personaChoicesGeneration;
   document.getElementById('config-bot-save').disabled = true;
   if (!botId) return;
   try {
-    const b = await apiJSON(`/api/bots/${botId}/config`);
+    let b = await apiJSON(`/api/bots/${botId}/config`, {signal: AbortSignal.timeout(10000)});
     if (generation !== botConfigGeneration || pageGeneration !== pageRequestGeneration ||
         botId !== document.getElementById('config-bot-select').value) return;
+    if (!b || b.bot_id !== botId) throw new Error('服务器返回的 Bot 身份不一致');
+    let state = botConfigDrafts.get(botId);
+    if (state && (botDraftChanged(state) || state.pending || state.saving)) {
+      b = state.config;
+    } else {
+      const view = b.keyword_reply_editor;
+      const editable = keywordViewSupported(view);
+      const entries = editable ? copyKeywordRows(view.entries) : [];
+      state = {botId, config: copyBotValue(b), initialFields: null, fields: null,
+        entries, originalEntries: copyKeywordRows(entries), baseline: view?.baseline,
+        editable, compatibility: view?.message || '此服务不支持安全的有序关键词编辑，当前只读；其他 Bot 配置仍可保存。',
+        runtimeSupported: keywordRuntimeSupported(b.keyword_reply_runtime),
+        runtimeEnabled: b.keyword_reply_runtime?.enabled === true,
+        originalRuntimeEnabled: b.keyword_reply_runtime?.enabled === true,
+        runtimeBaseline: b.keyword_reply_runtime?.baseline,
+        runtimeView: b.keyword_reply_runtime ? copyBotValue(b.keyword_reply_runtime) : null,
+        runtimeEdited: false, runtimeEditVersion: 0,
+        saving: false, pending: null, latest: null, message: '', error: false};
+      botConfigDrafts.set(botId, state);
+    }
+    keywordEditorState = state;
     botConfigCache = b;
     document.getElementById('config-bot-form').innerHTML =
       `<div class="form-row"><label>Bot ID(内部标识)</label><input type="text" value="${b.bot_id}" readonly style="background:var(--bg2)"></div>` +
@@ -1645,6 +2161,7 @@ async function loadBotConfig() {
       `<div class="form-row"><label for="cfg-vision_provider_override">Vision 提供商</label>
         <select id="cfg-vision_provider_override">${_botProviderOptions(b.vision_provider_override)}</select></div>` +
       '<div class="hint">多提供商（SnowLuma / DeepSeek 等）在「模型配置」页维护；这里选该 bot 用哪一套，留空跟随全局。</div>' +
+      checkField('llm_primary_only', '仅使用首选提供商', b.llm_primary_only, '仅限此 Bot 上下文的 Chat / Vision；Emotion 不受影响。') +
       formField('command_prefix', '指令前缀', b.command_prefix) +
       `<div class="form-row"><label>启用</label>
         <label class="switch"><input type="checkbox" id="cfg-enabled" ${b.enabled ? 'checked' : ''}><span class="slider"></span></label></div>` +
@@ -1652,13 +2169,38 @@ async function loadBotConfig() {
         <label class="switch"><input type="checkbox" id="cfg-tts_enabled" ${b.tts_enabled ? 'checked' : ''}><span class="slider"></span></label>
         <div class="hint">开启后该 bot 的 LLM 回复可带朗读标注、并响应 /tts 指令(MiniMax API 等在 TTS 板块配置); 修改后需重启生效</div></div>` +
       formField('tts_voice_id', 'TTS 音色 ID（留空用全局）', b.tts_voice_id, { hint: '仅 MiniMax 后端生效的克隆音色; 自建 HTTP 后端音色由服务端固定, 此字段忽略' }) +
-      textareaField('keyword_replies_json', '关键词回复（JSON）', JSON.stringify(b.keyword_replies || {}, null, 2), '格式: {"关键词": "回复内容"}');
-    document.getElementById('config-bot-form').dataset.botId = botId;
-    document.getElementById('cfg-persona_id').dataset.initialId = b.persona_id || 'persona_001';
-    await refreshPersonaChoices();
+      '<section id="keyword-replies-editor" class="keyword-editor" aria-label="关键词回复编辑器"></section>';
+    form.dataset.botId = botId;
+    if (!state.initialFields) {
+      state.initialFields = readBotConfigFields();
+      state.initialFields.persona_id = b.persona_id || 'persona_001';
+      state.fields = copyBotValue(state.initialFields);
+    } else {
+      for (const [key, value] of Object.entries(state.fields)) {
+        const control = document.getElementById('cfg-' + key);
+        if (!control || key === 'persona_id') continue;
+        if (typeof value === 'boolean') control.checked = value;
+        else control.value = Array.isArray(value) ? value.join('\n') : value;
+      }
+    }
+    document.getElementById('cfg-persona_id').dataset.initialId = state.fields.persona_id;
+    form.oninput = form.onchange = () => {
+      if (repaintingKeywordEditor || !botDraftIsCurrent(state)) return;
+      state.message = '';
+      state.error = false;
+      captureBotConfigDraft();
+    };
+    renderKeywordEditor(state);
+    await refreshPersonaChoices(state.fields.persona_id);
+    if (generation === botConfigGeneration && pageGeneration === pageRequestGeneration) updateBotDraftNotice(state);
   } catch (e) {
-    if (generation === botConfigGeneration && pageGeneration === pageRequestGeneration)
+    if (generation === botConfigGeneration && pageGeneration === pageRequestGeneration) {
+      keywordEditorState = null;
+      form.dataset.botId = '';
+      form.innerHTML = '<p role="alert">加载失败。草稿仍保留；请重新选择此 Bot 重试。</p>';
+      if (status) status.textContent = '加载 Bot 配置失败，暂不可保存：' + e.message;
       showToast('加载 Bot 配置失败: ' + e.message, false);
+    }
   }
 }
 
@@ -1711,8 +2253,6 @@ async function saveGlobalConfig() {
     // 顶层 admins(封禁/插件命令共用管理员) — 必须与后端 data["admins"] 对齐
     admins: (document.getElementById('cfg-admins')?.value || '')
       .split(',').map(s => s.trim()).filter(s => /^\d+$/.test(s)).map(Number),
-    llm_excluded_groups: (document.getElementById('cfg-llm_excluded_groups')?.value || '')
-      .split(',').map(s => s.trim()).filter(s => /^\d+$/.test(s)).map(Number),
     // usage_excluded_models: 面板暂无输入项(渲染缺失), 此处不得发送该键——
     // 旧实现每次保存都发 [] 把后端已配置的排除名单清空(静默丢配置)。
     // 后端对缺失键跳过; 补上 UI 输入项后再恢复发送。
@@ -1732,27 +2272,90 @@ async function saveBotConfig() {
     showToast('人设选项尚未成功加载或选择无效，请刷新 / 重试后再保存', false);
     return;
   }
-  const data = {
-    nickname: document.getElementById('cfg-nickname').value,
-    persona_id: document.getElementById('cfg-persona_id').value,
-    touch_replies: (document.getElementById('cfg-touch_replies')?.value || '')
-      .split('\n').map(s => s.trim()).filter(Boolean),
-    chat_model_override: document.getElementById('cfg-chat_model_override').value,
-    vision_model_override: document.getElementById('cfg-vision_model_override').value,
-    chat_provider_override: document.getElementById('cfg-chat_provider_override')?.value || '',
-    vision_provider_override: document.getElementById('cfg-vision_provider_override')?.value || '',
-    command_prefix: document.getElementById('cfg-command_prefix').value,
-    enabled: document.getElementById('cfg-enabled').checked,
-    tts_enabled: document.getElementById('cfg-tts_enabled')?.checked ?? false,
-    tts_voice_id: document.getElementById('cfg-tts_voice_id')?.value?.trim() || '',
+  const state = keywordEditorState;
+  if (!botDraftIsCurrent(state) || state.saving) return;
+  captureBotConfigDraft();
+  const data = {};
+  for (const [key, value] of Object.entries(state.fields)) {
+    if (!sameBotValue(value, state.initialFields[key])) data[key] = copyBotValue(value);
+  }
+  const keywordsChanged = state.editable && !sameBotValue(state.entries, state.originalEntries);
+  const runtimeChanged = keywordRuntimeChanged(state);
+  if (!state.pending && !keywordsChanged && !runtimeChanged && !Object.keys(data).length) {
+    botDraftMessage(state, '无改动，未发送保存请求。');
+    return;
+  }
+  if (!state.pending && keywordsChanged) {
+    const problem = keywordRowProblem(state.entries, state.originalEntries);
+    if (problem) {
+      botDraftMessage(state, '第 ' + problem.row + ' 条：' + problem.message, true);
+      keywordFieldError(state, problem);
+      return;
+    }
+  }
+  if (!state.pending && runtimeChanged && state.runtimeEnabled) {
+    const invalid = keywordRowProblem(state.entries, []);
+    if (invalid) {
+      botDraftMessage(state, '启用前请先修复第 ' + invalid.row + ' 条：' + invalid.message, true);
+      keywordFieldError(state, invalid);
+      return;
+    }
+  }
+  const snapshot = {
+    data,
+    keywordBaseline: state.baseline,
+    runtimeEditVersion: state.runtimeEditVersion,
+    entries: keywordsChanged ? copyKeywordRows(state.entries) : null,
+    activation: runtimeChanged ? {
+      version: 1, enabled: state.runtimeEnabled, baseline: state.runtimeBaseline,
+    } : null,
   };
+  snapshot.runtimeEntries = snapshot.entries || copyKeywordRows(state.originalEntries);
+  const body = {data};
+  if (keywordsChanged) {
+    body.keyword_reply_entries = snapshot.entries;
+    body.keyword_reply_baseline = state.baseline;
+  }
+  if (snapshot.activation) body.keyword_reply_activation = snapshot.activation;
+  state.saving = true;
+  document.getElementById('config-bot-save').disabled = true;
+  const page = pageRequestGeneration;
+  const generation = botConfigGeneration;
   try {
-    data.keyword_replies = JSON.parse(document.getElementById('cfg-keyword_replies_json').value || '{}');
-  } catch (e) { showToast('关键词回复 JSON 格式错误', false); return; }
-  try {
-    await apiJSON(`/api/bots/${botId}/config`, { method: 'PUT', body: { data } });
-    showToast('Bot 配置已保存');
-  } catch (e) { showToast('保存失败: ' + e.message, false); }
+    if (state.pending) {
+      await verifyUnknownBotSave(state);
+      return;
+    }
+    botDraftMessage(state, '正在保存；期间的新编辑仍会保留。');
+    const result = await apiJSON(`/api/bots/${botId}/config`, {
+      method: 'PUT', body, signal: AbortSignal.timeout(15000),
+    });
+    if (botConfigDrafts.get(botId) !== state) return;
+    if (result.status !== 'ok' || (keywordsChanged && !keywordViewSupported(result.keyword_reply_editor)) ||
+        (snapshot.activation && !keywordRuntimeSupported(result.keyword_reply_runtime)))
+      throw new Error('服务器未返回完整的保存确认');
+    if (botDraftIsCurrent(state)) captureBotConfigDraft();
+    confirmBotSave(state, snapshot, result.keyword_reply_editor, result.keyword_reply_runtime);
+  } catch (error) {
+    if (botConfigDrafts.get(botId) !== state) return;
+    if (error.status >= 400 && error.status < 500) {
+      botDraftMessage(state, (error.status === 409 ? '关键词或启用状态已被其他请求修改；请读取最新配置并对照。' : '保存失败：' + error.message) + ' 草稿已保留。', true);
+      if (botDraftIsCurrent(state) && generation === botConfigGeneration && page === pageRequestGeneration)
+        keywordFieldError(state, error.detail);
+    } else {
+      state.pending = snapshot;
+      botDraftMessage(state, '请求结果未知，正在回读核对；不会自动重复写入。', true);
+      await verifyUnknownBotSave(state);
+    }
+  } finally {
+    state.saving = false;
+    // A Bot may become current again after a switch while this request waits.
+    // Its controls must reflect the completed state, even with a new generation.
+    if (botDraftIsCurrent(state)) {
+      updateBotPersonaPreview();
+      updateBotDraftNotice(state);
+    }
+  }
 }
 
 // ═══════════════ Persona A/B ═══════════════
@@ -1882,7 +2485,8 @@ function updateBotPersonaPreview() {
   const p = personaCache.find(item => item.id === selected.value);
   preview.value = p ? p.content : '所选人设不存在，请选择有效人设';
   document.getElementById('config-bot-save').disabled = selected.dataset.ready !== 'true' || !p ||
-    document.getElementById('config-bot-form').dataset.botId !== document.getElementById('config-bot-select').value;
+    document.getElementById('config-bot-form').dataset.botId !== document.getElementById('config-bot-select').value ||
+    (typeof keywordEditorState !== 'undefined' && Boolean(keywordEditorState?.saving));
 }
 
 function updateBotChoices(items, initialId) {
@@ -2112,24 +2716,203 @@ async function loadModels() {
 }
 
 // ── 多提供商编辑(SnowLuma / DeepSeek 等多套 Key 并存) ──
-let providerCache = { providers: [], chat_provider: '', vision_provider: '', emotion_provider: '' };
+const providerFallbackRoles = ['chat', 'vision', 'emotion'];
+const providerFallbackRoleLabels = {chat: 'Chat', vision: 'Vision', emotion: 'Emotion'};
+const providerFallbackModeLabels = {inherit: '继承默认顺序', custom: '自定义备用顺序', primary_only: '仅首选'};
+let providerFallbackDraft = {activeRole: 'chat', scenarios: {}};
+let providerCache = {
+  providers: [], chat_provider: '', vision_provider: '', emotion_provider: '',
+  fallback: { enabled: true, cooldown_seconds: 90 },
+};
 
+function _providerFallbackPolicy(role) {
+  const policy = providerFallbackDraft.scenarios[role];
+  return policy && typeof policy === 'object'
+    ? {mode: policy.mode || 'inherit', targets: Array.isArray(policy.targets) ? policy.targets : []}
+    : {mode: 'inherit', targets: []};
+}
+function _providerEditedList() {
+  const box = document.getElementById('provider-list');
+  if (!box || typeof document.querySelectorAll !== 'function') return providerCache.providers || [];
+  return Array.from(document.querySelectorAll('#provider-list .provider-row')).map(row => ({
+    id: row.querySelector('.p-id').value.trim(),
+    name: row.querySelector('.p-name').value.trim(),
+    default_model: row.querySelector('.p-model').value.trim(),
+    models: (row.querySelector('.p-models')?.value || '').split(',').map(model => model.trim()).filter(Boolean),
+  })).filter(provider => provider.id);
+}
+function _providerForFallback(id) {
+  return _providerEditedList().find(provider => String(provider.id) === String(id)) || null;
+}
+function _providerModelsForFallback(id) {
+  const edited = _providerForFallback(id);
+  const saved = (providerCache.providers || []).find(provider => String(provider.id) === String(id));
+  const models = edited ? [...(edited.models || [])] : [...(saved?.models || [])];
+  const defaultModel = edited?.default_model || saved?.default_model;
+  if (defaultModel) models.unshift(defaultModel);
+  return [...new Set(models.filter(model => typeof model === 'string' && model.trim()).map(model => model.trim()))];
+}
+function _providerFallbackSelectOptions(items, selected, emptyLabel) {
+  const known = items.some(item => String(item.value) === String(selected));
+  const stale = selected && !known
+    ? `<option value="${esc(selected)}" selected>${esc(selected)}（当前未登记，保留原值）</option>` : '';
+  return stale + (emptyLabel ? `<option value=""${selected ? '' : ' selected'}>${esc(emptyLabel)}</option>` : '') +
+    items.map(item => `<option value="${esc(item.value)}"${String(item.value) === String(selected) ? ' selected' : ''}>${esc(item.label)}</option>`).join('');
+}
+function _providerFallbackSummary(role) {
+  const policy = _providerFallbackPolicy(role);
+  const description = providerFallbackModeLabels[policy.mode] || providerFallbackModeLabels.inherit;
+  return description + (policy.mode === 'custom' ? ` · ${policy.targets.length} 个备用` : '');
+}
+function updateProviderFallbackVisibility() {
+  const enabled = document.getElementById('cfg-fallback-enabled')?.checked !== false;
+  const settings = document.getElementById('provider-fallback-settings');
+  const cooldown = document.getElementById('provider-fallback-cooldown-row');
+  if (settings) settings.hidden = !enabled;
+  if (cooldown) cooldown.hidden = !enabled;
+}
+function renderProviderFallback() {
+  const box = document.getElementById('provider-fallback-editor');
+  if (!box) return;
+  if (!providerFallbackRoles.includes(providerFallbackDraft.activeRole)) providerFallbackDraft.activeRole = 'chat';
+  const role = providerFallbackDraft.activeRole;
+  const policy = _providerFallbackPolicy(role);
+  const providerOptions = _providerEditedList().map(provider => ({
+    value: provider.id, label: provider.name ? `${provider.name} (${provider.id})` : provider.id,
+  }));
+  const tabs = providerFallbackRoles.map(item => `<button type="button" class="btn secondary provider-fallback-tab" role="tab" aria-selected="${item === role}" onclick="providerFallbackSelectRole('${item}')">${providerFallbackRoleLabels[item]}<small>${esc(_providerFallbackSummary(item))}</small></button>`).join('');
+  let html = `<div class="provider-fallback-tabs" role="tablist" aria-label="备用策略用途">${tabs}</div>` +
+    `<div class="form-row"><label for="provider-fallback-mode">${providerFallbackRoleLabels[role]} 策略</label>` +
+    `<select id="provider-fallback-mode" class="field-input" onchange="providerFallbackSetMode(this.value)">` +
+    Object.entries(providerFallbackModeLabels).map(([value, label]) => `<option value="${value}"${policy.mode === value ? ' selected' : ''}>${label}</option>`).join('') +
+    '</select></div>';
+  if (role === 'chat') html += `<p class="provider-fallback-note">Chat 包含普通回复、上下文总结和插件文本补全。继承表示沿用当前 Chat 提供商池；留空备用模型表示使用该提供商当前默认模型。</p>`;
+  if (role === 'vision') html += '<p class="provider-fallback-note">Vision 用于独立图片转述；直发图片 Chat 失败后也会重新转述并按 Vision 策略处理，因此 Vision 自定义备用可能接收原图片。继承表示只用首选提供商；每个备用项都必须选模型。</p>';
+  if (role === 'emotion') html += '<p class="provider-fallback-note">Emotion 独立于 Chat 备用顺序；继承表示只用首选提供商；每个备用项都必须选模型。</p>';
+  if (role !== 'chat' && policy.mode === 'custom' && policy.targets.length) html += '<p class="provider-fallback-send-notice" role="note">此用途请求可能发送到选中的其他提供商；请确认该提供商适合接收这些数据。</p>';
+  if (policy.mode === 'custom') {
+    html += '<div class="provider-fallback-note">备用项按从上到下顺序尝试；首选仍由上方默认用途提供商及 Bot 覆盖决定。</div>';
+    if (!policy.targets.length) html += '<p class="provider-fallback-note">当前没有备用项；此自定义列表不会继承默认候选。</p>';
+    html += policy.targets.map((target, index) => {
+      const providerId = String(target?.provider || '');
+      const selectedProviderOptions = _providerFallbackSelectOptions(providerOptions, providerId, '选择提供商');
+      const models = _providerModelsForFallback(providerId).map(model => ({value: model, label: model}));
+      const modelOptions = _providerFallbackSelectOptions(models, String(target?.model || ''), role === 'chat' ? '提供商默认模型' : '选择明确模型');
+      return `<div class="provider-fallback-target" data-index="${index}">` +
+        `<label><span class="provider-fallback-note">备用 ${index + 1} · 提供商</span><select aria-label="${providerFallbackRoleLabels[role]} 备用 ${index + 1} 提供商" onchange="providerFallbackSetProvider(${index}, this.value)">${selectedProviderOptions}</select></label>` +
+        `<label><span class="provider-fallback-note">模型</span><select aria-label="${providerFallbackRoleLabels[role]} 备用 ${index + 1} 模型" onchange="providerFallbackSetModel(${index}, this.value)"${providerId ? '' : ' disabled'}>${modelOptions}</select></label>` +
+        `<div><button type="button" class="btn btn-sm secondary" aria-label="上移备用 ${index + 1}" onclick="providerFallbackMoveTarget(${index}, -1)"${index === 0 ? ' disabled' : ''}>↑</button> ` +
+        `<button type="button" class="btn btn-sm secondary" aria-label="下移备用 ${index + 1}" onclick="providerFallbackMoveTarget(${index}, 1)"${index === policy.targets.length - 1 ? ' disabled' : ''}>↓</button> ` +
+        `<button type="button" class="btn btn-sm danger" aria-label="移除备用 ${index + 1}" onclick="providerFallbackRemoveTarget(${index})">移除</button></div></div>`;
+    }).join('');
+    html += '<button type="button" class="btn btn-sm secondary" onclick="providerFallbackAddTarget()">＋ 添加备用</button>';
+  }
+  box.innerHTML = html;
+}
+function providerFallbackSelectRole(role) {
+  if (!providerFallbackRoles.includes(role)) return;
+  providerFallbackDraft.activeRole = role;
+  renderProviderFallback();
+}
+function providerFallbackSetMode(mode) {
+  if (!Object.hasOwn(providerFallbackModeLabels, mode)) return;
+  const role = providerFallbackDraft.activeRole;
+  const current = _providerFallbackPolicy(role);
+  providerFallbackDraft.scenarios[role] = {mode, targets: current.targets};
+  renderProviderFallback();
+}
+function providerFallbackAddTarget() {
+  const role = providerFallbackDraft.activeRole;
+  const current = _providerFallbackPolicy(role);
+  if (current.mode !== 'custom') return;
+  providerFallbackDraft.scenarios[role] = {mode: 'custom', targets: [...current.targets, {provider: '', model: ''}]};
+  renderProviderFallback();
+}
+function providerFallbackRemoveTarget(index) {
+  const role = providerFallbackDraft.activeRole;
+  const current = _providerFallbackPolicy(role);
+  if (current.mode !== 'custom' || !current.targets[index]) return;
+  const targets = current.targets.slice();
+  targets.splice(index, 1);
+  providerFallbackDraft.scenarios[role] = {mode: 'custom', targets};
+  renderProviderFallback();
+}
+function providerFallbackMoveTarget(index, direction) {
+  const role = providerFallbackDraft.activeRole;
+  const current = _providerFallbackPolicy(role);
+  const next = index + direction;
+  if (current.mode !== 'custom' || !current.targets[index] || !current.targets[next] || ![-1, 1].includes(direction)) return;
+  const targets = current.targets.slice();
+  [targets[index], targets[next]] = [targets[next], targets[index]];
+  providerFallbackDraft.scenarios[role] = {mode: 'custom', targets};
+  renderProviderFallback();
+}
+function providerFallbackSetProvider(index, provider) {
+  const role = providerFallbackDraft.activeRole;
+  const current = _providerFallbackPolicy(role);
+  if (current.mode !== 'custom' || !current.targets[index]) return;
+  const targets = current.targets.slice();
+  targets[index] = {...targets[index], provider};
+  providerFallbackDraft.scenarios[role] = {mode: 'custom', targets};
+  renderProviderFallback();
+}
+function providerFallbackSetModel(index, model) {
+  const role = providerFallbackDraft.activeRole;
+  const current = _providerFallbackPolicy(role);
+  if (current.mode !== 'custom' || !current.targets[index]) return;
+  const targets = current.targets.slice();
+  targets[index] = {...targets[index], model};
+  providerFallbackDraft.scenarios[role] = {mode: 'custom', targets};
+  renderProviderFallback();
+}
+function providerFallbackValidationError(scenarios, providers) {
+  const byId = new Map(providers.map(provider => [provider.id, provider]));
+  for (const role of providerFallbackRoles) {
+    const policy = scenarios[role];
+    if (!policy || !Array.isArray(policy.targets)) continue;
+    const seen = new Set();
+    for (let index = 0; index < policy.targets.length; index++) {
+      const target = policy.targets[index];
+      const label = `${providerFallbackRoleLabels[role]} 备用 ${index + 1}`;
+      const provider = byId.get(target?.provider);
+      if (!provider) return `${label}：请选择当前存在的提供商（被引用的提供商不能删除）`;
+      const explicitModel = String(target?.model || '').trim();
+      const resolvedModel = explicitModel || (role === 'chat' ? String(provider.default_model || '').trim() : '');
+      if (!resolvedModel) return `${label}：Vision / Emotion 必须选择明确模型；Chat 提供商必须有默认模型`;
+      if (explicitModel && !_providerModelsForFallback(provider.id).includes(explicitModel)) return `${label}：模型不在该提供商当前可用模型中`;
+      const key = `${provider.id}\u0000${resolvedModel}`;
+      if (seen.has(key)) return `${label}：同一提供商与模型不能重复`;
+      seen.add(key);
+    }
+  }
+  return '';
+}
+
+function providerFallbackProviderRowsChanged() {
+  if (document.getElementById('provider-fallback-editor')) renderProviderFallback();
+}
+function removeProviderRow(button) {
+  button.parentElement.remove();
+  providerFallbackProviderRowsChanged();
+}
 function _providerRow(p = {}) {
   const div = document.createElement('div');
   div.className = 'provider-row';
-  div.style.cssText = 'display:grid;grid-template-columns:120px 140px 1fr 1fr 130px 32px;gap:6px;margin-bottom:6px;align-items:center';
+  div.style.cssText = 'display:grid;grid-template-columns:100px 130px minmax(160px,1fr) minmax(130px,1fr) 130px minmax(180px,1fr) 32px;gap:6px;margin-bottom:6px;align-items:center';
   div.innerHTML = `
-    <input class="p-id field-input" placeholder="id(唯一)" value="${esc(p.id || '')}">
-    <input class="p-name field-input" placeholder="显示名" value="${esc(p.name || '')}">
+    <input class="p-id field-input" placeholder="id(唯一)" value="${esc(p.id || '')}" onchange="providerFallbackProviderRowsChanged()">
+    <input class="p-name field-input" placeholder="显示名" value="${esc(p.name || '')}" onchange="providerFallbackProviderRowsChanged()">
     <input class="p-base field-input" placeholder="base_url" value="${esc(p.base_url || '')}">
     <input class="p-key field-input" type="password" placeholder="api_key(留空=不改)" value="">
-    <input class="p-model field-input" placeholder="默认模型" value="${esc(p.default_model || '')}">
-    <button class="btn btn-sm" title="删除" onclick="this.parentElement.remove()">✕</button>`;
+    <input class="p-model field-input" placeholder="默认模型" value="${esc(p.default_model || '')}" onchange="providerFallbackProviderRowsChanged()">
+    <input class="p-models field-input" placeholder="可用模型(逗号分隔)" value="${esc((p.models || []).join(', '))}" onchange="providerFallbackProviderRowsChanged()">
+    <button class="btn btn-sm" title="删除" onclick="removeProviderRow(this)">✕</button>`;
   return div;
 }
 
 function addProviderRow(p) {
   document.getElementById('provider-list').appendChild(_providerRow(p || {}));
+  if (document.getElementById('provider-fallback-editor')) renderProviderFallback();
 }
 
 function _fillProviderSelect(id, value, allowEmptyLabel) {
@@ -2150,6 +2933,15 @@ async function loadProviders() {
     _fillProviderSelect('cfg-chat_provider', providerCache.chat_provider);
     _fillProviderSelect('cfg-vision_provider', providerCache.vision_provider);
     _fillProviderSelect('cfg-emotion_provider', providerCache.emotion_provider);
+    const fallback = providerCache.fallback || {};
+    document.getElementById('cfg-fallback-enabled').checked = fallback.enabled !== false;
+    document.getElementById('cfg-fallback-cooldown').value = Number.isInteger(fallback.cooldown_seconds)
+      ? fallback.cooldown_seconds : 90;
+    updateProviderFallbackVisibility();
+    providerFallbackDraft.scenarios = fallback.scenarios && typeof fallback.scenarios === 'object'
+      ? JSON.parse(JSON.stringify(fallback.scenarios)) : {};
+    providerFallbackDraft.activeRole = 'chat';
+    renderProviderFallback();
   } catch (e) {
     // 失败时保留旧缓存, 避免 Bot 配置页下拉与已保存的 override 被静默清空
     showToast('加载提供商失败: ' + e.message, false);
@@ -2164,12 +2956,32 @@ async function saveProviders() {
     base_url: r.querySelector('.p-base').value.trim(),
     api_key: r.querySelector('.p-key').value,
     default_model: r.querySelector('.p-model').value.trim(),
+    models: (r.querySelector('.p-models')?.value || '').split(',').map(model => model.trim()).filter(Boolean),
+    models_explicit: true,
   })).filter(p => p.id);
+  const fallbackScenarios = {};
+  for (const role of providerFallbackRoles) {
+    const policy = _providerFallbackPolicy(role);
+    fallbackScenarios[role] = {mode: policy.mode, targets: policy.targets.map(target => ({
+      provider: String(target?.provider || '').trim(), model: String(target?.model || '').trim(),
+    }))};
+  }
+  const fallbackError = providerFallbackValidationError(fallbackScenarios, providers);
+  if (fallbackError) {
+    showToast(fallbackError, false);
+    return;
+  }
   const data = {
     providers,
     chat_provider: document.getElementById('cfg-chat_provider').value,
     vision_provider: document.getElementById('cfg-vision_provider').value,
     emotion_provider: document.getElementById('cfg-emotion_provider').value,
+    fallback: {
+      enabled: document.getElementById('cfg-fallback-enabled').checked,
+      cooldown_seconds: Math.max(0, Math.min(86400, parseInt(
+        document.getElementById('cfg-fallback-cooldown').value, 10) || 0)),
+      scenarios: fallbackScenarios,
+    },
   };
   try {
     await apiJSON('/api/providers', { method: 'PUT', body: { data } });

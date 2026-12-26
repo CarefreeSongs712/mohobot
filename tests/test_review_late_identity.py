@@ -1,10 +1,21 @@
 """Review identity follows late Bot archives and current history snapshots."""
 import asyncio
 import json
+import sys
 from pathlib import Path
 
 import httpx
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _review_cache import (  # noqa: E402
+    SCHEMA_VERSION,
+    cache_entry,
+    cache_version,
+    set_cache_version,
+    write_cache_entry,
+)  # noqa: E402
 from review.app import create_app
 from review.config import ReviewConfig, ReviewUser
 from review.hash_password import hash_password
@@ -41,7 +52,7 @@ def test_late_echo_recovers_reference_in_batch_incremental_and_sidecar(tmp_path:
                 user = _event("user", replies=("late-bot",))
                 sent = _event("late-bot", bot="bot_001", source=source)
                 _write(path, [user] + ([sent] if mode in {"batch", "cold_complete"} else []))
-                cache = root / "sidecar.json"
+                cache = root / "loader_cache.db"
                 data = MohobotData(root, cache_path=cache)
                 if mode in {"append", "cold_pending"}:
                     assert data.load_entries(sk) == []
@@ -64,7 +75,7 @@ def test_late_reference_deduplicates_and_reassigns_deterministically(tmp_path: P
     sk = "_merged/group/20001"
     user = _event("user", replies=("late-a", "late-b"))
     _write(path, [user, user])
-    data = MohobotData(tmp_path, cache_path=tmp_path / "sidecar.json")
+    data = MohobotData(tmp_path, cache_path=tmp_path / "loader_cache.db")
     assert data.load_entries(sk) == []
     _write(path, [_event("late-b", bot="bot_002")], append=True)
     rows = data.load_entries(sk)
@@ -75,7 +86,7 @@ def test_late_reference_deduplicates_and_reassigns_deterministically(tmp_path: P
     assert [row["mid"] for row in rows].count("user") == 1
     assert rows[0]["bot"] == "bot_001"
     data.flush_cache()
-    cold = MohobotData(tmp_path, cache_path=tmp_path / "sidecar.json")
+    cold = MohobotData(tmp_path, cache_path=tmp_path / "loader_cache.db")
     assert cold.load_entries(sk)[0]["bot"] == "bot_001"
 
 
@@ -87,7 +98,7 @@ def _assert_late_reference_duplicate_preserves_first_archive_position(
     user = _event(mid, replies=("b", "b"))
     sent = _event("b", bot="bot_001")
     _write(path, [user, sent, user] if mode == "batch" else [user])
-    cache = tmp_path / "sidecar.json"
+    cache = tmp_path / "loader_cache.db"
     data = MohobotData(tmp_path, cache_path=cache)
     if mode != "batch":
         assert data.load_entries(sk) == []
@@ -110,7 +121,8 @@ def _assert_late_reference_duplicate_preserves_first_archive_position(
     assert index.reference_lookup == {("reply", "b"): positions}
     assert index.pending_references == set()
     data.flush_cache()
-    saved = cache.read_text(encoding="utf-8")
+    rel = path.relative_to(tmp_path).as_posix()
+    saved = cache_entry(cache, rel)
     cold = MohobotData(tmp_path, cache_path=cache)
     assert cold.load_entries(sk) == rows
     restored = cold._file_cache[str(path)]
@@ -119,7 +131,7 @@ def _assert_late_reference_duplicate_preserves_first_archive_position(
     assert restored.reference_lookup == index.reference_lookup
     assert restored.pending_references == set()
     cold.flush_cache()
-    assert cache.read_text(encoding="utf-8") == saved
+    assert cache_entry(cache, rel) == saved  # 只读的冷实例不改写缓存
     assert path.read_bytes() == archive
 
 
@@ -131,7 +143,7 @@ def _assert_earlier_same_mid_replaces_valid_copy_and_keeps_owner_reassignment(
     first = _event("u", replies=("late", "late", "last"))
     duplicate = _event("u", replies=("visible",))
     _write(path, [first, _event("visible", bot="bot_002"), duplicate])
-    cache = tmp_path / "sidecar.json"
+    cache = tmp_path / "loader_cache.db"
     data = MohobotData(tmp_path, cache_path=cache)
     before = data.load_entries(sk)
     assert [row["mid"] for row in before] == ["visible", "u"]
@@ -168,26 +180,25 @@ def _assert_v11_late_reference_duplicate_cache_rebuilds_from_unchanged_history(
     _write(path, [user, sent, user])
     archive = path.read_bytes()
     duplicate_position = sum(map(len, archive.splitlines(keepends=True)[:2]))
-    cache = tmp_path / "sidecar.json"
+    cache = tmp_path / "loader_cache.db"
     data = MohobotData(tmp_path, cache_path=cache)
     data.load_entries(sk)
     data.flush_cache()
-    payload = json.loads(cache.read_text(encoding="utf-8"))
-    cached = payload["files"][path.relative_to(tmp_path).as_posix()]
+    cached = cache_entry(cache, path.relative_to(tmp_path).as_posix())
     by_mid = {dict(zip(_ROW_FIELDS, row))["mid"]: row for row in cached["rows"]}
     by_mid["u"][_ROW_FIELDS.index("_position")] = duplicate_position
     cached["rows"] = [by_mid["b"], by_mid["u"]]
     cached["references"] = [[duplicate_position, [], ["b"]]]
     cached["pending_rows"] = []
-    payload["version"] = 11  # The old cache already discarded the position-0 candidate.
-    cache.write_text(json.dumps(payload), encoding="utf-8")
+    write_cache_entry(cache, cached)
+    set_cache_version(cache, 11)  # The old cache already discarded the position-0 candidate.
     cold = MohobotData(tmp_path, cache_path=cache)
     rows = cold.load_entries(sk)
     assert [row["mid"] for row in rows] == ["u", "b"]
     assert rows[0]["_position"] == 0
     assert set(cold._file_cache[str(path)].reference_rows) == {0}
     cold.flush_cache()
-    assert json.loads(cache.read_text(encoding="utf-8"))["version"] > 11
+    assert cache_version(cache) == SCHEMA_VERSION  # rebuilt in the current format
     assert path.read_bytes() == archive
 
 
@@ -242,11 +253,11 @@ def test_late_reference_cache_only_keeps_rendered_candidate_and_reference_ids(tm
     user = _event("user", replies=("late",))
     user["message"].append({"type": "json", "data": {"data": "RAW_SEGMENT_NOT_FOR_CACHE"}})
     _write(path, [user])
-    cache = tmp_path / "sidecar.json"
+    cache = tmp_path / "loader_cache.db"
     data = MohobotData(tmp_path, cache_path=cache)
     assert data.load_entries("_merged/group/20001") == []
     data.flush_cache()
-    cached = json.loads(cache.read_text(encoding="utf-8"))["files"]["history/group/20001.jsonl"]
+    cached = cache_entry(cache, "history/group/20001.jsonl")
     # Existing head/tail byte anchors are outside the new candidate cache.
     text = json.dumps({key: cached[key] for key in ("pending_rows", "references")})
     assert "RAW_SEGMENT_NOT_FOR_CACHE" not in text
@@ -338,7 +349,7 @@ def test_reference_candidates_are_invalidated_with_replaced_history(tmp_path: Pa
     for cold in (False, True):
         root = tmp_path / str(cold)
         path = root / "history/group/20001.jsonl"
-        cache = root / "sidecar.json"
+        cache = root / "loader_cache.db"
         _write(path, [_event("old-pending", replies=("later",))])
         data = MohobotData(root, cache_path=cache)
         assert data.load_entries("_merged/group/20001") == []

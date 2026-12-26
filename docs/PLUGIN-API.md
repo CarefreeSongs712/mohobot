@@ -67,6 +67,8 @@ logo: logo.png                # 可选
 
 `on_config_update(config)` 必须同步；`interval_sec` 必须是正数，配合 `on_tick` 使用。
 
+群控策略钩子 `group_llm_excluded(group_id) -> bool` 与 `group_disabled(group_id) -> bool` 同样必须同步（加载时校验），读取插件最新 `plugin_config`。前者只让该群跳过 LLM 聊天链（含 ping），命令/插件仍可用；后者在入站归档后跳过该群全部事件并在传输层禁止向该群发送消息，查询与私聊不受影响。多个启用插件任意一个返回 `True` 即生效；未实现该钩子的插件不受影响。
+
 `on_startup`、`on_shutdown` 的异步执行上限为 30 秒；超时会被取消并记录错误，不会阻塞其它插件加载或关闭。
 
 ## 注入

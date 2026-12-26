@@ -1,0 +1,563 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-07",
+  "time_zone": "Asia/Shanghai",
+  "scope": "Issue #210 local keyword editor only; no K1 activation or plugin protocol changes; no commit, push, PR or deployment.",
+  "branch": "feat/issue210-keyword-editor",
+  "head_and_base": "1bd570316d7d8d7aead84dc0e08359967b71f283",
+  "versions": {
+    "python": "3.12.3",
+    "node": "v22.23.5",
+    "pytest": "8.4.2",
+    "pytest-xdist": "3.8.0",
+    "ruff": "0.17.0",
+    "websockets": "17.2"
+  },
+  "tested_sources_sha256": {
+    "mohobot/persona_service.py": "da64ebbb792a7913b2a3aec61c8643284eb417753626d0901b956d79e4545734",
+    "mohobot/services/keyword_editor.py": "605d4ccf4ca7825265145ff64741e9384f0dc4ebd3ef851e67a0d6ad59c96835",
+    "mohobot/web_panel/app.py": "00b6faf40a21faedf8110845764b6e327a9067a6d6efd63006427cd4dab10bda",
+    "mohobot/web_panel/static/index.html": "aca503fd8d1899cec770bc4a9c4821366000e459d3470780443f1aef7458d4fc",
+    "tests/test_keyword_editor.py": "2ca114d463a22a5e925fbb72b2cd4310670aff36e3841a4d24895ab03ee2014b",
+    "tests/test_keyword_editor_webui.py": "5b537bdcd849f61a72fcc590b3c8bc69c5f4b2b662dce2dc697729cb6d4b8c9f"
+  },
+  "isolated_validation": {
+    "frozen_file_count": 622,
+    "runtime_source_check": {
+      "files": 533,
+      "changed_after": []
+    },
+    "original_box": "/tmp/mohobot-issue210-final-zi40t67y",
+    "manifest_sha256": "c6e4856b84dbbff3d6cf6bdb43733e0fbbe1cf141d19ac2c311f68e8b6ccecd0",
+    "driver": "/tmp/issue210-final-validation.py",
+    "driver_sha256": "c3fe28480e62d78165ab8755c613bb3a779f449b7b00987a2c7923a136949fc8",
+    "environment": "Fresh copy per gate; excluded business data, real config, logs and .git; clean HOME/TMP/cache; proxy environment not inherited; four xdist workers. Legacy uses actual runner with non-loopback DNS responses empty.",
+    "checks": [
+      {
+        "label": "pytest",
+        "command": [
+          "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+          "-B",
+          "-m",
+          "pytest",
+          "-q",
+          "-n",
+          "auto",
+          "--dist",
+          "loadfile",
+          "-o",
+          "faulthandler_timeout=120",
+          "-p",
+          "no:cacheprovider",
+          "tests",
+          "--ignore=tests/test_concurrency.py",
+          "--basetemp",
+          "/tmp/mohobot-issue210-final-zi40t67y/pytest/pytest-temp"
+        ],
+        "cwd": "/tmp/mohobot-issue210-final-zi40t67y/pytest/repo",
+        "exit_code": 0,
+        "seconds": 73.148,
+        "log": "/tmp/mohobot-issue210-final-zi40t67y/pytest.log",
+        "log_sha256": "940a314f4899ccf34c75829742571a58953b4f20d002df9240d669775eae29f0"
+      },
+      {
+        "label": "concurrency",
+        "command": [
+          "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+          "-B",
+          "tests/test_concurrency.py"
+        ],
+        "cwd": "/tmp/mohobot-issue210-final-zi40t67y/concurrency/repo",
+        "exit_code": 0,
+        "seconds": 3.423,
+        "log": "/tmp/mohobot-issue210-final-zi40t67y/concurrency.log",
+        "log_sha256": "52c6f0a3a159decad966e13047e377c267914daf0d0a2ec199c624380fb22b86"
+      },
+      {
+        "label": "ban",
+        "command": [
+          "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+          "-B",
+          "tests/test_ban_pipeline.py"
+        ],
+        "cwd": "/tmp/mohobot-issue210-final-zi40t67y/ban/repo",
+        "exit_code": 0,
+        "seconds": 0.566,
+        "log": "/tmp/mohobot-issue210-final-zi40t67y/ban.log",
+        "log_sha256": "a398429cf7bf85593ec128ba79500a530433bdef19a0e8fcf0e5d6d77bdd7951"
+      },
+      {
+        "label": "reload",
+        "command": [
+          "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+          "-B",
+          "tests/test_plugin_reload.py"
+        ],
+        "cwd": "/tmp/mohobot-issue210-final-zi40t67y/reload/repo",
+        "exit_code": 0,
+        "seconds": 0.716,
+        "log": "/tmp/mohobot-issue210-final-zi40t67y/reload.log",
+        "log_sha256": "e013d44875b0e450a1599aa8ae3714b004d5887df4d6059f8a5e96005f8f8aef"
+      },
+      {
+        "label": "smoke",
+        "command": [
+          "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+          "-B",
+          "tests/smoke_startup.py"
+        ],
+        "cwd": "/tmp/mohobot-issue210-final-zi40t67y/smoke/repo",
+        "exit_code": 0,
+        "seconds": 2.723,
+        "log": "/tmp/mohobot-issue210-final-zi40t67y/smoke.log",
+        "log_sha256": "312b8714e01b8dc668c9af2fd1d0a09af8bd6fb449404eb4570cad8b455ab340"
+      },
+      {
+        "label": "legacy",
+        "command": [
+          "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+          "-B",
+          "-c",
+          "import ipaddress,runpy,socket\nfrom unittest.mock import patch\nreal=socket.getaddrinfo\ndef offline(host,*args,**kwargs):\n    text=host.decode() if isinstance(host,bytes) else str(host)\n    if text in {\"localhost\",\"localhost.localdomain\"}: return real(\"127.0.0.1\",*args,**kwargs)\n    try: local=ipaddress.ip_address(text.split(\"%\",1)[0]).is_loopback\n    except ValueError: local=False\n    return real(host,*args,**kwargs) if local else []\nwith patch(\"socket.getaddrinfo\",offline): runpy.run_path(\"tests/_run_all.py\",run_name=\"__main__\")\n"
+        ],
+        "cwd": "/tmp/mohobot-issue210-final-zi40t67y/legacy/repo",
+        "exit_code": 0,
+        "seconds": 211.569,
+        "log": "/tmp/mohobot-issue210-final-zi40t67y/legacy.log",
+        "log_sha256": "c1b1372375f2a3b5a2f9410d2b2dc70456b2236e1426cdc2244d672625abdb7f"
+      },
+      {
+        "label": "meme",
+        "command": [
+          "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+          "-B",
+          "-m",
+          "pytest",
+          "-q",
+          "-rs",
+          "-p",
+          "no:cacheprovider",
+          "tests",
+          "--basetemp",
+          "/tmp/mohobot-issue210-final-zi40t67y/meme/pytest-temp"
+        ],
+        "cwd": "/tmp/mohobot-issue210-final-zi40t67y/meme/repo/plugins/meme_stealer",
+        "exit_code": 0,
+        "seconds": 15.302,
+        "log": "/tmp/mohobot-issue210-final-zi40t67y/meme.log",
+        "log_sha256": "02528c42dc2d80c6589519f87e306ee9ccd631df3a70600572f49c64546ab7d8"
+      },
+      {
+        "label": "ruff-changed",
+        "command": [
+          "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+          "-B",
+          "-m",
+          "ruff",
+          "check",
+          "--no-cache",
+          "--isolated",
+          "--select",
+          "E4,E7,E9,F",
+          "--ignore",
+          "E402",
+          "mohobot/persona_service.py",
+          "mohobot/services/keyword_editor.py",
+          "mohobot/web_panel/app.py",
+          "tests/test_keyword_editor.py",
+          "tests/test_keyword_editor_webui.py"
+        ],
+        "cwd": "/tmp/mohobot-issue210-final-zi40t67y/ruff-changed/repo",
+        "exit_code": 0,
+        "seconds": 0.065,
+        "log": "/tmp/mohobot-issue210-final-zi40t67y/ruff-changed.log",
+        "log_sha256": "82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18"
+      },
+      {
+        "label": "ruff-repo",
+        "command": [
+          "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+          "-B",
+          "-m",
+          "ruff",
+          "check",
+          "--no-cache",
+          "--isolated",
+          "--select",
+          "E9,F63,F7",
+          "main.py",
+          "mohobot",
+          "plugins",
+          "review",
+          "scripts",
+          "tests"
+        ],
+        "cwd": "/tmp/mohobot-issue210-final-zi40t67y/ruff-repo/repo",
+        "exit_code": 0,
+        "seconds": 0.115,
+        "log": "/tmp/mohobot-issue210-final-zi40t67y/ruff-repo.log",
+        "log_sha256": "82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18"
+      },
+      {
+        "label": "ruff-meme",
+        "command": [
+          "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+          "-B",
+          "-m",
+          "ruff",
+          "check",
+          "--no-cache",
+          "--isolated",
+          "--select",
+          "E4,E7,E9,F",
+          "--ignore",
+          "E402",
+          "main.py",
+          "meme_stealer_core",
+          "tests"
+        ],
+        "cwd": "/tmp/mohobot-issue210-final-zi40t67y/ruff-meme/repo/plugins/meme_stealer",
+        "exit_code": 0,
+        "seconds": 0.115,
+        "log": "/tmp/mohobot-issue210-final-zi40t67y/ruff-meme.log",
+        "log_sha256": "82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18"
+      },
+      {
+        "label": "compile",
+        "command": [
+          "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+          "-m",
+          "compileall",
+          "-q",
+          "main.py",
+          "mohobot",
+          "plugins",
+          "review",
+          "scripts",
+          "tests"
+        ],
+        "cwd": "/tmp/mohobot-issue210-final-zi40t67y/compile/repo",
+        "exit_code": 0,
+        "seconds": 1.618,
+        "log": "/tmp/mohobot-issue210-final-zi40t67y/compile.log",
+        "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "label": "node-check",
+        "command": [
+          "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+          "-B",
+          "-c",
+          "from pathlib import Path\nimport subprocess,sys\nhtml=Path(\"mohobot/web_panel/static/index.html\").read_text(encoding=\"utf-8\")\nscript=html.split(\"<script>\",1)[1].split(\"</script>\",1)[0]\nsys.exit(subprocess.run([\"node\",\"--check\"],input=script,text=True).returncode)\n"
+        ],
+        "cwd": "/tmp/mohobot-issue210-final-zi40t67y/node-check/repo",
+        "exit_code": 0,
+        "seconds": 0.115,
+        "log": "/tmp/mohobot-issue210-final-zi40t67y/node-check.log",
+        "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    ],
+    "counts": {
+      "root_pytest": {
+        "passed": 1658,
+        "warnings": 7
+      },
+      "legacy_files": {
+        "passed": 180,
+        "failed": 0
+      },
+      "ban": {
+        "passed": 14
+      },
+      "meme": {
+        "passed": 654,
+        "skipped": 2,
+        "warnings": 11
+      }
+    },
+    "meme_skips": [
+      "SKIPPED [1] tests/test_workflow_redesign.py:163: git history unavailable",
+      "SKIPPED [1] tests/test_workflow_redesign.py:247: could not import 'umap': No module named 'umap'"
+    ],
+    "first_attempt": {
+      "box": "/tmp/mohobot-issue210-final-ay00i4eq",
+      "exit_code": 1,
+      "reason": "F401 unused typing.Any import in persona_service.py. Removed import; all twelve gates repeated on final source and passed."
+    }
+  },
+  "focused_tests": {
+    "command": "PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_keyword_editor.py tests/test_keyword_editor_webui.py tests/test_persona_service.py tests/test_persona_webui.py",
+    "passed": 68,
+    "warnings": 1,
+    "seconds": 13.92,
+    "exit_code": 0,
+    "timing_note": "Before unused-import removal; final isolated root suite subsequently exercised final sources.",
+    "backend_pytest_items": 30,
+    "backend_test_names": [
+      "test_keyword_editor_suite",
+      "test_ordered_view_and_baseline_bind_bot_content_order_and_version",
+      "test_malformed_and_unsupported_views_are_read_only",
+      "test_existing_blank_and_case_duplicates_allow_reply_edits",
+      "test_full_replace_reorder_and_exact_reply_roundtrip",
+      "test_order_only_change_writes_and_stale_order_conflicts",
+      "test_changed_content_and_wrong_bot_tokens_conflict",
+      "test_empty_delete_rename_and_readding_blank",
+      "test_invalid_entries_are_all_or_nothing_with_ordinary_patch",
+      "test_null_missing_invalid_baselines_and_mixed_legacy_rejected",
+      "test_real_file_lock_reloads_competing_keyword_change",
+      "test_real_file_lock_retains_competing_unrelated_and_unknown_fields",
+      "test_save_waits_for_partial_same_file_write_before_reading",
+      "test_two_concurrent_editors_one_save_one_conflict",
+      "test_noop_does_not_write_even_for_sparse_raw_config",
+      "test_malformed_legacy_values_survive_noop_and_unrelated_save",
+      "test_ordinary_save_never_reinstalls_stale_live_keyword_snapshot",
+      "test_file_failures_never_publish_live_and_cleanup_temporary",
+      "test_persona_identity_and_missing_bot_guards_are_preserved",
+      "test_legacy_keyword_dictionary_call_and_return_type_remain_compatible",
+      "test_config_get_and_put_require_auth_without_writing",
+      "test_get_numeric_order_fields_and_opaque_baseline",
+      "test_new_save_returns_fresh_view_and_ordinary_changes_keep_token",
+      "test_missing_and_identity_mismatch_do_not_offer_fake_editor",
+      "test_null_partial_type_and_row_errors_are_400_with_field",
+      "test_mixed_legacy_keywords_rejected_with_atomic_ordinary_patch",
+      "test_changed_content_order_and_cross_bot_tokens_are_409",
+      "test_malformed_values_read_only_and_ordinary_saves_preserve_them",
+      "test_service_absence_read_only_503_and_legacy_save_works",
+      "test_legacy_service_delegation_keeps_exact_two_argument_signature"
+    ]
+  },
+  "browser": {
+    "name": "Firefox",
+    "versions": {
+      "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+      "websockets": "17.2",
+      "firefox_version_command": {
+        "returncode": 0,
+        "output": "[78792] Sandbox: CanCreateUserNamespace() unshare(CLONE_NEWPID): EPERM\nMozilla Firefox 160.0.1"
+      }
+    },
+    "user_agent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0",
+    "source_sha256": "aca503fd8d1899cec770bc4a9c4821366000e459d3470780443f1aef7458d4fc",
+    "source_bytes": 205354,
+    "passed": 34,
+    "total": 34,
+    "exit_code": 0,
+    "source_stable": true,
+    "cleanup": {
+      "http_server_closed": true,
+      "http_port": 44543,
+      "http_thread_alive": false,
+      "bidi_port": 38927,
+      "bidi_port_closed": true,
+      "firefox_exitcode": -15,
+      "firefox_reaped": true,
+      "firefox_process_group_exists": false
+    },
+    "probes": [
+      {
+        "name": "unchanged-no-put",
+        "passed": true
+      },
+      {
+        "name": "keyboard-tab-focus",
+        "passed": true
+      },
+      {
+        "name": "real-controls-numeric-order-multiline-add-move-delete-save",
+        "passed": true
+      },
+      {
+        "name": "blank-row-error-focus",
+        "passed": true
+      },
+      {
+        "name": "duplicate-row-error-focus",
+        "passed": true
+      },
+      {
+        "name": "hostile-html-remains-literal",
+        "passed": true
+      },
+      {
+        "name": "narrow-editor-fit",
+        "passed": true
+      },
+      {
+        "name": "409-retains-draft",
+        "passed": true
+      },
+      {
+        "name": "comparison-read-only",
+        "passed": true
+      },
+      {
+        "name": "explicit-latest-baseline-adoption",
+        "passed": true
+      },
+      {
+        "name": "server-row-error-focus",
+        "passed": true
+      },
+      {
+        "name": "quick-bot-switch-late-response-and-draft",
+        "passed": true
+      },
+      {
+        "name": "pending-save-keeps-later-edits",
+        "passed": true
+      },
+      {
+        "name": "followup-save-only-later-draft",
+        "passed": true
+      },
+      {
+        "name": "unknown-response-readback-no-duplicate-put",
+        "passed": true
+      },
+      {
+        "name": "unknown-mismatch-repeated-save-readonly",
+        "passed": true
+      },
+      {
+        "name": "clear-all-empty-array-save",
+        "passed": true
+      },
+      {
+        "name": "native-controls-newline-normalization-explicit",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-starts-once",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-switch-other-bot-available",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-reentry-no-duplicate",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-reentry-ack-reenables-save",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-reentry-further-edit-and-followup-save",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-no-duplicate-after-completion",
+        "passed": true
+      },
+      {
+        "name": "deferred-put-other-bot-draft-and-server-isolation",
+        "passed": true
+      },
+      {
+        "name": "leading-lf-literal-config-load",
+        "passed": true
+      },
+      {
+        "name": "leading-lf-literal-reorder-rerender",
+        "passed": true
+      },
+      {
+        "name": "leading-lf-first-content-line-keyboard-edit",
+        "passed": true
+      },
+      {
+        "name": "leading-lf-literal-edit-reorder-save-exact-payload",
+        "passed": true
+      },
+      {
+        "name": "legacy-cr-crlf-newline-key-load-keeps-raw-model",
+        "passed": true
+      },
+      {
+        "name": "legacy-cr-crlf-newline-key-noop-no-put",
+        "passed": true
+      },
+      {
+        "name": "legacy-cr-crlf-newline-key-reorder-save-raw-payload",
+        "passed": true
+      },
+      {
+        "name": "legacy-cr-crlf-newline-key-unrelated-edit-preserves-raw",
+        "passed": true
+      },
+      {
+        "name": "actual-api-wrappers-unchanged-no-real-api-http",
+        "passed": true
+      }
+    ],
+    "leading_lf_payload": {
+      "keyword_reply_entries": [
+        {
+          "keyword": "leading",
+          "reply": "\nedited first <b>literal</b>\n</textarea><img src=x onerror=\"fake.xss++\"> & \"quoted\""
+        },
+        {
+          "keyword": "ordinary",
+          "reply": "other"
+        }
+      ],
+      "keyword_reply_baseline": "regression-leading-lf"
+    },
+    "legacy_payloads": [
+      {
+        "keyword_reply_entries": [
+          {
+            "keyword": "editable",
+            "reply": "ordinary\nreply"
+          },
+          {
+            "keyword": "a\nb\rc\r\nd",
+            "reply": "first\rsecond\r\nthird"
+          }
+        ],
+        "keyword_reply_baseline": "regression-legacy-raw"
+      },
+      {
+        "keyword_reply_entries": [
+          {
+            "keyword": "editable",
+            "reply": "ordinary edited\nreply"
+          },
+          {
+            "keyword": "a\nb\rc\r\nd",
+            "reply": "first\rsecond\r\nthird"
+          }
+        ],
+        "keyword_reply_baseline": "opaque-bot_001-4"
+      }
+    ],
+    "network_scope": "Actual panel HTML, real pointer/keyboard controls. Only api is replaced by fake responses; actual apiJSON/personaReadJSON unchanged. No real API HTTP requests, credentials, bots or business files.",
+    "original_report": "/tmp/mohobot-issue210-real-firefox-zABYyf1o/final/report.json",
+    "original_report_sha256": "71aa29dcf5237cfdc4d854d7352cc817ca808964e06b9aabaa66f9db198c0a69",
+    "harness": "/tmp/mohobot-issue210-real-firefox-zABYyf1o/final_acceptance.py",
+    "harness_sha256": "c9c569178dc6b41a8a6e9bee99bb4b5e27f9b6432e69d1469cdbf8bd60341c94",
+    "base_harness": "/tmp/mohobot-keyword-firefox-68_jqlkf/acceptance.py",
+    "base_harness_sha256": "92b1651c029419e0b99417e8e3aef89704a7e22a7e07136833688e3ad01a1c93",
+    "screenshots": [
+      {
+        "path": "docs/validation/2026-12-07-issue210-desktop.png",
+        "sha256": "efc4833a4752fd15684856485eecafa05229fe8054007600b0d3dff3bc15f2d0",
+        "bytes": 140356
+      },
+      {
+        "path": "docs/validation/2026-12-07-issue210-narrow.png",
+        "sha256": "2bda93ec4a5b9784f13ab1077ccb265fba8eb2687a77023a5b8df91e6c650190",
+        "bytes": 80971
+      }
+    ]
+  },
+  "limits": [
+    "No live API, real bot, LLM or production access.",
+    "Browser acceptance covers Firefox only; no Chromium/WebKit measurement.",
+    "Two meme skips are not passing tests.",
+    "Focused/root/legacy counts overlap and must not be summed.",
+    "622 is the frozen validation-input count before final documentation and evidence archives were added; it is not the final tracked-file count.",
+    "Local temporary raw artifacts are not guaranteed to survive system cleanup; this repository-local candidate archive preserves only the compact results and selected payloads/screenshots."
+  ]
+}

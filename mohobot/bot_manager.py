@@ -23,6 +23,7 @@ import websockets  # 类型注解用(运行时只做注解, 不直接调用)
 from loguru import logger
 
 from mohobot.models.config import BotConfig
+from mohobot.services.sent_messages import SentMessageStore
 
 
 @dataclass
@@ -54,18 +55,16 @@ class BotInstance:
         self.generation: int = 0
         self.stale: bool = False
         self._send_lock: asyncio.Lock = asyncio.Lock()
-        # Track message IDs this bot has SENT, per chat: {"group:123": {"456", "789"}}
-        self._sent_messages: dict[str, set[str]] = {}
+        # Event/API peers share this store, including its indexes and pruning state.
+        self._sent_messages = SentMessageStore()
 
     def record_sent_message(self, chat_type: str, chat_id: int | str, message_id: int | str) -> None:
-        """Record a message ID the bot sent, so replies quoting it can be detected."""
-        key = f"{chat_type}:{chat_id}"
-        self._sent_messages.setdefault(key, set()).add(str(message_id))
+        """Record a sent ID in this bot's bounded reply-ownership window."""
+        self._sent_messages.record(chat_type, chat_id, message_id)
 
     def is_my_message(self, chat_type: str, chat_id: int | str, message_id: int | str) -> bool:
-        """Check if a given message_id was sent by this bot in the given chat."""
-        key = f"{chat_type}:{chat_id}"
-        return str(message_id) in self._sent_messages.get(key, set())
+        """Check ownership in this chat without extending the ID's retention."""
+        return self._sent_messages.contains(chat_type, chat_id, message_id)
 
     async def send(self, data: dict[str, Any]) -> None:
         """Send a JSON message to this bot via WebSocket (thread-safe)."""
@@ -247,7 +246,7 @@ class BotManager:
         # QQ 唯一: 解绑其他 bot 对该 QQ 的绑定
         self._unbind_qq_from_others(qq_int, exclude_bot_id=bot_id)
         cfg.qq = qq_int
-        cfg.save(cfg_path)
+        cfg.save(cfg_path, preserve_keyword_replies_enabled=True)
 
         # 先降级旧 QQ 的所有角色, 再晋升目标 QQ, 避免覆盖 _bots 后留下旧绑定。
         inst = self._bots.get(bot_id)
@@ -285,7 +284,7 @@ class BotManager:
             return False
         old_qq = cfg.qq
         cfg.qq = 0
-        cfg.save(cfg_path)
+        cfg.save(cfg_path, preserve_keyword_replies_enabled=True)
 
         inst = self._bots.get(bot_id)
         if inst is not None:
@@ -312,7 +311,7 @@ class BotManager:
             cfg = BotConfig.load(entry / "config.json")
             if cfg.bot_id and cfg.bot_id != exclude_bot_id and str(cfg.qq) == qq_str:
                 cfg.qq = 0
-                cfg.save(entry / "config.json")
+                cfg.save(entry / "config.json", preserve_keyword_replies_enabled=True)
                 inst = self._bots.get(cfg.bot_id)
                 if inst is not None:
                     self._bots.pop(cfg.bot_id, None)
@@ -349,7 +348,7 @@ class BotManager:
             cfg.bot_id = self.next_bot_id()
             if not cfg.nickname:
                 cfg.nickname = cfg.bot_id
-            cfg.save(cfg_path)
+            cfg.save(cfg_path, preserve_keyword_replies_enabled=True)
 
             new_dir = self._bots_dir / cfg.bot_id
             if new_dir != entry and not new_dir.exists():

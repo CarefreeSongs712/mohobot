@@ -96,6 +96,43 @@ async def test_send_full_text_caps_flood():
     assert "(segment cap: -10)" in reply_line, reply_line
 
 
+async def test_whitespace_only_segments_do_not_consume_cap_or_attempts():
+    """连续空行不生成发送尝试，也不触发错误的 segment-cap 备注。"""
+    sent: list[str] = []
+    handler = _make_handler(sent, cap=2)
+    msgs, sid = _capture_logs()
+    text = "第一段正文足够长。" + "\n" * 10 + "第二段正文足够长。"
+    try:
+        ok = await handler._send_full_text("bot", None, text)
+    finally:
+        logger.remove(sid)
+
+    assert ok is True
+    assert sent == ["第一段正文足够长。", "第二段正文足够长。"], sent
+    reply_line = next(m for m in msgs if "[reply]" in m)
+    assert "segments=2" in reply_line and "attempted=2" in reply_line, reply_line
+    assert "segment cap" not in reply_line, reply_line
+
+
+async def test_stream_reply_whitespace_does_not_attempt_blank_segment():
+    """流式多空行同样不发送/计数空白分段。"""
+    sent: list[str] = []
+    text = "第一段正文足够长。" + "\n" * 10 + "第二段正文足够长。"
+    handler = _make_handler(sent, cap=2, chunks=_stream_chunks(text, piece=3))
+    msgs, sid = _capture_logs()
+    try:
+        result = await handler._stream_llm_reply(
+            "bot", None, [], {}, reply_options={"bot_config": None})
+    finally:
+        logger.remove(sid)
+
+    assert result == text
+    assert len(sent) == 2, sent
+    reply_line = next(m for m in msgs if "[reply]" in m)
+    assert "segments=2" in reply_line and "attempted=2" in reply_line, reply_line
+    assert "segment cap" not in reply_line, reply_line
+
+
 async def test_send_full_text_under_cap_unaffected():
     """回归: 上限以内的回复逐段全发, 不出现熔断告警与截断备注。"""
     sent: list[str] = []
