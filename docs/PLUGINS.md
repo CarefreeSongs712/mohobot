@@ -14,11 +14,19 @@
 | song_sync | `plugins/song_sync/` | 歌曲库定时同步 | 否（详见 [DEVELOPMENT §8.6](DEVELOPMENT.md)） |
 | chat_manager | `plugins/chat_manager/` | 查看聊天记录 / 代发消息 | 否（见下） |
 | ctx_restore | `plugins/ctx_restore/` | 私聊合并转发恢复上下文 | 否 |
+| group_control | `plugins/group_control/` | 按群配置 LLM 排除群与完全禁用群 | 否（见下） |
 | broadcast | `plugins/broadcast/` | 主动广播 | 否 |
 | song_tools | `plugins/song_tools.py` | 歌曲查询 LLM 工具 | 否 |
 | snitch | `plugins/snitch.py` | 内部举报/排查工具 | 否 |
 
 主仓库 `plugins/` 暂保留外置插件的兼容副本用于回归测试；运行时若 `data/plugins/` 存在同名已安装版本，则优先使用已安装版本。外置插件独立维护，通过插件市场安装：`anysearch`、`beszel_servers`、`bilibiliparse`、`divination`、`meme_stealer`、`neteasemusic`、`praise`、`proactive_chat`、`qzone`、`relationship`、`six66`、`welcome`、`wifepicker`。索引仓库为 `CarefreeSongs712/mohobot-plugin-index`，各仓库名为 `mohobot-plugin-<name>`；外置代码应只导入 `mohobot.api`。
+
+## 🚦 群组控管插件（group_control，系统插件）
+
+「插件管理 → group_control → 配置」提供两个逗号分隔的群号列表，保存即热生效，配置文件在 `data/plugins_config/group_control.json`：
+
+- `llm_excluded_groups`（LLM 排除群）：群内不回复 LLM 聊天（@/引用/ping 静默），插件命令与内置命令仍可用。
+- `disabled_groups`（完全禁用 Bot 的群）：群消息仍归档到 history；通知/申请/消息等所有群事件不再进入下游，不执行插件/命令/LLM；传输层拦截向该群发送消息（含插件/工具/后台任务），查询与私聊不受影响。 插件要求宿主 `mohobot_version >=0.2.0`。
 
 ## 插件系统与配置
 

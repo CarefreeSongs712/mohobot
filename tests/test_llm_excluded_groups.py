@@ -1,74 +1,20 @@
-"""LLM 排除群(llm_excluded_groups)回归测试。
+# LLM 排除群(group_control.llm_excluded_groups)与完全禁用群回归测试。
+# 覆盖: 插件策略、排除群 LLM/ping 静默、命令仍可用、完全禁用群全部静默、热更新。
 
-覆盖:
-1. 配置解析: 宽松解析(逗号分隔字符串/非法项) + save/load 往返
-2. _group_llm_excluded 判定: 命中/未命中/无配置/非法群号
-3. 消息管线端到端(_handle_message):
-   - 排除群内 @bot 消息被静默跳过(_stream_llm_reply 不调用、不写上下文)
-   - 排除群内 ping 不回 PONG
-   - 未列入名单的群照常走 LLM
-   - 排除群内插件命令在拦截器链正常处理后, LLM 链路被拦
-"""
+from __future__ import annotations
 
-import asyncio
 import sys
-import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from mohobot.models.config import GlobalConfig, _int_list
+from tests._group_control import load_group_control
 from mohobot.message_handler import MessageHandler
+from mohobot.models.config import GlobalConfig
 from mohobot.models.onebot import GroupMessageEvent, Sender
 
 
-def test_int_list_parsing():
-    assert _int_list([1127440436, "123"]) == [1127440436, 123]
-    assert _int_list("1127440436,456") == [1127440436, 456]
-    assert _int_list(["abc", "", None]) == []
-    assert _int_list(None) == []
-    assert _int_list(123) == []
-    print("PASS test_int_list_parsing")
-
-
-def test_config_roundtrip():
-    with tempfile.TemporaryDirectory() as td:
-        path = Path(td) / "global.yaml"
-        cfg = GlobalConfig(llm_excluded_groups=[1127440436, 999])
-        cfg.save(str(path))
-        loaded = GlobalConfig.load(str(path))
-        assert loaded.llm_excluded_groups == [1127440436, 999]
-        # 缺省为空列表
-        default_cfg = GlobalConfig.load(str(Path(td) / "missing.yaml"))
-        assert default_cfg.llm_excluded_groups == []
-    print("PASS test_config_roundtrip")
-
-
-def test_group_llm_excluded_predicate():
-    def handler_with(config):
-        h = MessageHandler.__new__(MessageHandler)
-        h._global_config = config
-        return h
-
-    h = handler_with(GlobalConfig(llm_excluded_groups=[1127440436]))
-    assert h._group_llm_excluded(1127440436) is True
-    assert h._group_llm_excluded("1127440436") is True, "字符串群号也能命中"
-    assert h._group_llm_excluded(123) is False
-
-    h = handler_with(GlobalConfig(llm_excluded_groups=[]))
-    assert h._group_llm_excluded(1127440436) is False
-
-    h = handler_with(None)
-    assert h._group_llm_excluded(1127440436) is False
-
-    h = handler_with(GlobalConfig(llm_excluded_groups=[1]))
-    assert h._group_llm_excluded(None) is False, "非法群号不崩溃"
-    print("PASS test_group_llm_excluded_predicate")
-
-
-class _FakePluginSystem:
-    """插件系统桩: intercept(/插件命令 → 回复) + 全部钩子放行。"""
-
+class _FakeCommandInterceptor:
     async def intercept(self, bot_id, event, raw):
         text = "".join(
             seg.get("data", {}).get("text", "")
@@ -79,22 +25,8 @@ class _FakePluginSystem:
             return (True, "插件回复")
         return (False, None)
 
-    async def dispatch_observed(self, bot_id, event, raw):
-        return (False, None)
-
-    async def collect_perception(self, bot_id, event, raw):
-        return ""
-
-    async def dispatch_request(self, bot_id, event, raw):
-        return False
-
-    async def dispatch_meta(self, bot_id, event, raw):
-        return None
-
 
 class _RecordingWS:
-    """记录 send 调用的 WSServer 桩; 带 bot_manager 让 gate 的 @mention 生效。"""
-
     def __init__(self):
         self.sent = []
         self._bot_manager = _FakeBotManager()
@@ -107,8 +39,6 @@ class _RecordingWS:
 
 
 class _FakeBotManager:
-    """最小 bot 管理器桩: get() 返回 bot_001 → QQ 1000 的实例。"""
-
     def note_group_message(self, bot_id, group_id):
         return None
 
@@ -120,8 +50,6 @@ class _FakeBotManager:
 
 
 class _RecordingLLM:
-    """LLM 桩: 被调用即计数, yield 一段回复。"""
-
     def __init__(self):
         self.call_count = 0
 
@@ -144,8 +72,6 @@ def _group_event(group_id, text, message_id=1, extra_segs=None):
 
 
 class _FakeCtxMgr:
-    """上下文桩: append 记录调用。"""
-
     def __init__(self):
         self.appended = []
 
@@ -156,16 +82,14 @@ class _FakeCtxMgr:
         self.appended.append((bot_id, chat_type, chat_id, msgs))
 
 
-def _handler(config, ws, llm, ctx):
+def _handler(plugins, ws, llm, ctx):
     h = MessageHandler.__new__(MessageHandler)
-    h._global_config = config
-    plugins = _FakePluginSystem()
-    h._interceptors = [plugins]
+    h._global_config = GlobalConfig()
     h._plugins = plugins
+    h._interceptors = [_FakeCommandInterceptor()]
     h._llm = llm
     h._ctx_mgr = ctx
     h._ws = ws
-    # __new__ 绕过构造后, 手工绑齐管线用到的最小属性集
     h._group_recent_count = 0
     h._perception_text = {}
     h._group_recent_msgs = {}
@@ -179,95 +103,136 @@ def _handler(config, ws, llm, ctx):
     h._db = None
     h._image_cache = None
     h._command_handler = None
-    h._forward_min_len = 600      # 短回复不走合并转发
+    h._forward_min_len = 600
     h._forward_chunk_chars = 1000
     return h
 
 
-async def test_excluded_group_silences_llm():
-    """排除群内 @bot 消息: gate 放行 → 拦截点命中 → LLM 不调用、上下文不写。"""
-    config = GlobalConfig(llm_excluded_groups=[1127440436])
-    ctx = _FakeCtxMgr()
-    llm = _RecordingLLM()
-    ws = _RecordingWS()
-    h = _handler(config, ws, llm, ctx)
-
-    ev = _group_event(1127440436, "你好", extra_segs=[{"type": "at", "data": {"qq": "1000"}}])
-    await h._handle_message("bot_001", ev, {})
-
-    assert llm.call_count == 0, "排除群内 LLM 不应被调用"
-    assert ctx.appended == [], "排陔回复不应写上下文"
-    assert ws.sent == [], "不应发送任何消息"
-    print("PASS test_excluded_group_silences_llm")
-
-
-async def test_excluded_group_ping_silent():
-    """排除群内 ping 不回 PONG。"""
-    config = GlobalConfig(llm_excluded_groups=[1127440436])
-    ctx = _FakeCtxMgr()
-    llm = _RecordingLLM()
-    ws = _RecordingWS()
-    h = _handler(config, ws, llm, ctx)
-
-    ev = _group_event(1127440436, "ping")
-    await h._handle_message("bot_001", ev, {})
-
-    assert ws.sent == [], "排除群内 ping 不应回 PONG"
-    assert llm.call_count == 0
-    print("PASS test_excluded_group_ping_silent")
+async def test_excluded_group_silences_llm(tmp_path: Path) -> None:
+    plugins = await load_group_control(tmp_path, llm="1127440436")
+    try:
+        ctx, llm, ws = _FakeCtxMgr(), _RecordingLLM(), _RecordingWS()
+        h = _handler(plugins, ws, llm, ctx)
+        ev = _group_event(1127440436, "你好", extra_segs=[{"type": "at", "data": {"qq": "1000"}}])
+        await h._handle_message("bot_001", ev, {})
+        assert llm.call_count == 0
+        assert ctx.appended == []
+        assert ws.sent == []
+        assert h._group_llm_excluded(1127440436) is True
+        assert h._group_llm_excluded("1127440436") is True
+        assert h._group_llm_excluded(123) is False
+    finally:
+        await plugins.shutdown_plugins()
 
 
-async def test_non_excluded_group_uses_llm():
-    """未列入名单的群 @bot: 照常走 LLM 并写上下文。"""
-    config = GlobalConfig(llm_excluded_groups=[1127440436])
-    ctx = _FakeCtxMgr()
-    llm = _RecordingLLM()
-    ws = _RecordingWS()
-    h = _handler(config, ws, llm, ctx)
-
-    calls = []
-
-    async def _stub_stream(bot_id, event, context, raw):
-        calls.append((bot_id, event.group_id))
-        await h._send_reply(bot_id, event, "桩回复")
-        return "桩回复"
-
-    h._stream_llm_reply = _stub_stream
-
-    ev = _group_event(777, "你好", extra_segs=[{"type": "at", "data": {"qq": "1000"}}])
-    await h._handle_message("bot_001", ev, {})
-
-    assert len(calls) == 1, "未排除群照常进入 LLM 链路"
-    assert len(ctx.appended) == 1, "完成轮次应写上下文"
-    assert ws.sent, "应有回复发往群"
-    print("PASS test_non_excluded_group_uses_llm")
+async def test_excluded_group_ping_silent(tmp_path: Path) -> None:
+    plugins = await load_group_control(tmp_path, llm="1127440436")
+    try:
+        ctx, llm, ws = _FakeCtxMgr(), _RecordingLLM(), _RecordingWS()
+        h = _handler(plugins, ws, llm, ctx)
+        await h._handle_message("bot_001", _group_event(1127440436, "ping"), {})
+        assert ws.sent == []
+        assert llm.call_count == 0
+    finally:
+        await plugins.shutdown_plugins()
 
 
-async def test_excluded_group_plugin_command_still_works():
-    """排除群内插件命令: 拦截器链正常消费, 不受 LLM 排除影响。"""
-    config = GlobalConfig(llm_excluded_groups=[1127440436])
-    ctx = _FakeCtxMgr()
-    llm = _RecordingLLM()
-    ws = _RecordingWS()
-    h = _handler(config, ws, llm, ctx)
+async def test_non_excluded_group_uses_llm(tmp_path: Path) -> None:
+    plugins = await load_group_control(tmp_path, llm="1127440436")
+    try:
+        ctx, llm, ws = _FakeCtxMgr(), _RecordingLLM(), _RecordingWS()
+        h = _handler(plugins, ws, llm, ctx)
+        calls = []
 
-    ev = _group_event(1127440436, "/插件命令")
-    await h._handle_message("bot_001", ev, {})
+        async def _stub_stream(bot_id, event, context, raw):
+            calls.append((bot_id, event.group_id))
+            await h._send_reply(bot_id, event, "桩回复")
+            return "桩回复"
 
-    assert llm.call_count == 0, "插件命令消费后不走 LLM"
-    assert ("group", 1127440436, "插件回复") in ws.sent, "插件回复应正常发出"
-    print("PASS test_excluded_group_plugin_command_still_works")
-
-
-async def main() -> None:
-    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    for t in tests:
-        if asyncio.iscoroutinefunction(t):
-            await t()
-        else:
-            t()
-    print("\nALL LLM EXCLUDED GROUPS TESTS PASSED")
+        h._stream_llm_reply = _stub_stream
+        ev = _group_event(777, "你好", extra_segs=[{"type": "at", "data": {"qq": "1000"}}])
+        await h._handle_message("bot_001", ev, {})
+        assert len(calls) == 1
+        assert len(ctx.appended) == 1
+        assert ws.sent
+    finally:
+        await plugins.shutdown_plugins()
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
+async def test_excluded_group_plugin_command_still_works(tmp_path: Path) -> None:
+    plugins = await load_group_control(tmp_path, llm="1127440436")
+    try:
+        ctx, llm, ws = _FakeCtxMgr(), _RecordingLLM(), _RecordingWS()
+        h = _handler(plugins, ws, llm, ctx)
+        ev = _group_event(1127440436, "/插件命令")
+        await h._handle_message("bot_001", ev, {})
+        assert llm.call_count == 0
+        assert ("group", 1127440436, "插件回复") in ws.sent
+    finally:
+        await plugins.shutdown_plugins()
+
+
+async def test_disabled_group_silences_everything(tmp_path: Path) -> None:
+    plugins = await load_group_control(tmp_path, llm="", disabled="3003")
+    try:
+        ctx, llm, ws = _FakeCtxMgr(), _RecordingLLM(), _RecordingWS()
+        h = _handler(plugins, ws, llm, ctx)
+        ab_calls = []
+
+        class _AB:
+            async def command(self, bot_id, event, args):
+                ab_calls.append(args)
+                return "AB回复"
+
+        h._persona_ab = _AB()
+        for text, segs in (
+            ("/插件命令", None),
+            ("ping", None),
+            ("你好", [{"type": "at", "data": {"qq": "1000"}}]),
+            ("/ab 测试", None),
+            ("随便说点什么", None),
+        ):
+            ev = _group_event(3003, text, extra_segs=segs)
+            await h._handle_message("bot_001", ev, {})
+        assert ab_calls == []
+        assert ws.sent == []
+        assert llm.call_count == 0
+        assert ctx.appended == []
+        assert h._group_disabled(3003) is True
+        assert h._group_disabled("3003") is True
+        assert h._group_disabled(3004) is False
+    finally:
+        await plugins.shutdown_plugins()
+
+
+async def test_plugin_policy_config_hot_update(tmp_path: Path) -> None:
+    plugins = await load_group_control(tmp_path, llm="", disabled="")
+    try:
+        ctx, llm, ws = _FakeCtxMgr(), _RecordingLLM(), _RecordingWS()
+        h = _handler(plugins, ws, llm, ctx)
+        calls = []
+
+        async def _stub_stream(bot_id, event, context, raw):
+            calls.append((bot_id, event.group_id))
+            return "桩回复"
+
+        h._stream_llm_reply = _stub_stream
+        ev = _group_event(900, "你好", extra_segs=[{"type": "at", "data": {"qq": "1000"}}])
+        await h._handle_message("bot_001", ev, {})
+        assert len(calls) == 1
+
+        result = await plugins.commit_plugin_config("group_control", {"llm_excluded_groups": ["900"]})
+        assert result is not None and result["application"] == "applied"
+        await h._handle_message("bot_001", ev, {})
+        assert len(calls) == 1
+
+        result = await plugins.commit_plugin_config("group_control", {
+            "llm_excluded_groups": [], "disabled_groups": "900",
+        })
+        assert result is not None and result["application"] == "applied"
+        sent_before = len(ws.sent)
+        await h._handle_message("bot_001", ev, {})
+        assert len(calls) == 1
+        assert len(ws.sent) == sent_before
+    finally:
+        await plugins.shutdown_plugins()

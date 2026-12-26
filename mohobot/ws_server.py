@@ -40,6 +40,7 @@ _MESSAGE_ACTIONS = {
     "send_private_forward_msg": "private",
 }
 _BLOCKED_GROUP_SEND = object()
+_BLOCKED_PLUGIN_GROUP = object()
 _BLOCKED_DISPATCH = object()
 
 
@@ -106,6 +107,7 @@ class WSServer:
         access_token: str = "",
         data_dir: str = "./data",
         global_config=None,
+        plugin_system=None,
     ):
         self._host = host
         self._port = port
@@ -117,6 +119,8 @@ class WSServer:
         self._data_dir = data_dir
         # Shared live GlobalConfig: read group guards and archive settings per send.
         self._global_config = global_config
+        # Live plugin system for plugin-managed complete-disable groups (read per send).
+        self._plugin_system = plugin_system
         # bot 发言归档: bot 发出的消息以 message_sent 事件写入 history JSONL
         # (群聊写合并文件 data/history/group/{群号}.jsonl, 私聊与收到的消息
         # 同一目录/文件), 供审核面板识别"bot 说过什么"。
@@ -380,12 +384,32 @@ class WSServer:
                 return context.get("group_id")
         return None
 
-    def _blocks_group_send(self, action: str, params: dict[str, Any]) -> bool:
+    def _plugin_group_disabled(self, group_id) -> bool:
+        plugins = getattr(self, "_plugin_system", None)
+        checker = getattr(plugins, "group_disabled", None)
+        if group_id is None or not callable(checker):
+            return False
+        try:
+            return bool(checker(group_id))
+        except Exception as exc:
+            logger.error(f"Plugin group_disabled send guard failed: {exc}")
+            return False
+
+    def _group_send_block_reason(self, action: str, params: dict[str, Any]) -> str | None:
+        target = self._group_send_target(action, params)
+        if target is None:
+            return None
         cfg = getattr(self, "_global_config", None)
-        return is_external_service_group(
-            self._group_send_target(action, params),
-            getattr(cfg, "external_service_groups", ()),
-        )
+        if is_external_service_group(
+            target, getattr(cfg, "external_service_groups", ()) if cfg else (),
+        ):
+            return "external_service_group"
+        if self._plugin_group_disabled(target):
+            return "group_disabled"
+        return None
+
+    def _blocks_group_send(self, action: str, params: dict[str, Any]) -> bool:
+        return self._group_send_block_reason(action, params) is not None
 
     async def _send_guarded(
         self, instance, payload: dict[str, Any], dispatch_guard: Callable[[], bool] | None = None,
@@ -398,8 +422,14 @@ class WSServer:
             nonlocal blocked
             if dispatch_guard is not None and not dispatch_guard():
                 blocked = _BLOCKED_DISPATCH
-            elif self._blocks_group_send(payload["action"], payload["params"]):
-                blocked = _BLOCKED_GROUP_SEND
+            else:
+                reason = self._group_send_block_reason(
+                    payload["action"], payload["params"]
+                )
+                if reason == "external_service_group":
+                    blocked = _BLOCKED_GROUP_SEND
+                elif reason is not None:
+                    blocked = _BLOCKED_PLUGIN_GROUP
             return blocked is None
 
         if not allowed():
@@ -480,7 +510,7 @@ class WSServer:
             result = await self._reply_sender.call(
                 bot_id, lambda: self._send_guarded(instance, payload), label=action
             )
-            if result is _BLOCKED_GROUP_SEND:
+            if result is _BLOCKED_GROUP_SEND or result is _BLOCKED_PLUGIN_GROUP:
                 return None
             return await asyncio.wait_for(future, timeout=timeout)
         except asyncio.TimeoutError:
@@ -538,9 +568,10 @@ class WSServer:
         - outcome(可选 dict): 填充 status/reason, 供需要投递状态的调用方
           (send_message_with_status)使用; 返回值保持旧契约不变(#128)。
         """
-        if self._blocks_group_send(action, params):
+        reason = self._group_send_block_reason(action, params)
+        if reason is not None:
             if outcome is not None:
-                outcome.update(status="blocked", reason="external_service_group")
+                outcome.update(status="blocked", reason=reason)
             return None
         import uuid
         instance = self._bot_manager.get(bot_id)
@@ -592,7 +623,7 @@ class WSServer:
                 ),
                 attempt=attempt,
             )
-            if result is _BLOCKED_GROUP_SEND or result is _BLOCKED_DISPATCH:
+            if result in (_BLOCKED_GROUP_SEND, _BLOCKED_PLUGIN_GROUP, _BLOCKED_DISPATCH):
                 # The caller may already have cancelled while this operation
                 # waited for the socket lock. Release tracking here as well so
                 # its archive handoff cannot later invent a local sent message.
@@ -626,13 +657,16 @@ class WSServer:
                 outcome.update(status="failed", reason=f"send_error: {e}")
             discard_unsent()
             raise
-        if result is _BLOCKED_GROUP_SEND or result is _BLOCKED_DISPATCH:
+        if result in (_BLOCKED_GROUP_SEND, _BLOCKED_PLUGIN_GROUP, _BLOCKED_DISPATCH):
             if outcome is not None:
-                reason = (
-                    "external_service_group" if result is _BLOCKED_GROUP_SEND else
-                    "bot_disabled" if not getattr(getattr(instance, "config", None), "enabled", True) else
-                    "dispatch_guard"
-                )
+                if result is _BLOCKED_GROUP_SEND:
+                    reason = "external_service_group"
+                elif result is _BLOCKED_PLUGIN_GROUP:
+                    reason = "group_disabled"
+                elif not getattr(getattr(instance, "config", None), "enabled", True):
+                    reason = "bot_disabled"
+                else:
+                    reason = "dispatch_guard"
                 outcome.update(status="blocked", reason=reason)
             return None  # Not sent: no reply tracking, timeout, or speech archive.
         if not wait_response:

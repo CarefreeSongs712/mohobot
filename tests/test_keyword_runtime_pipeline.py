@@ -11,6 +11,7 @@ import asyncio
 import copy
 import itertools
 import json
+import shutil
 import sys
 import tempfile
 import time
@@ -43,6 +44,7 @@ from mohobot.services.keyword_runtime import KeywordReplyRuntime
 from mohobot.web_panel.app import WebPanel
 from mohobot.ws_server import WSServer
 from mohobot.utils.cq_code import extract_plain_text
+from tests._group_control import PLUGIN_SRC
 
 
 class _Socket:
@@ -78,6 +80,14 @@ class _Plugins:
         self.replies = {}
         self.observed_reply = None
         self._plugins = []
+        self.llm_excluded = set()
+        self.disabled = set()
+
+    def group_llm_excluded(self, group_id):
+        return group_id in self.llm_excluded
+
+    def group_disabled(self, group_id):
+        return group_id in self.disabled
 
     async def collect_perception(self, bot_id, event, raw):
         self.trace.append(("perception", bot_id))
@@ -334,7 +344,7 @@ async def test_plugins_builtin_commands_and_ab_keep_priority_over_keywords():
 
 async def test_ping_and_group_exclusion_boundaries_remain_in_original_order():
     async with _pipeline() as h:
-        h.config.llm_excluded_groups = [500]
+        h.plugins.llm_excluded = {500}
         h.publish(keyword_replies={"hello": "排除群关键词", "ping": "关键词PING"})
         await h.dispatch(_at(111, "hello"), private=False)
         await h.dispatch("ping", private=False)
@@ -346,7 +356,7 @@ async def test_ping_and_group_exclusion_boundaries_remain_in_original_order():
         await h.dispatch("ping", private=False)
         await h.dispatch(_at(111, "hello"), private=False)
         assert len(h.sent) == before_ping, "LLM 排除群仍静默拦截 PONG 和聊天"
-        h.config.llm_excluded_groups = []
+        h.plugins.llm_excluded = set()
         await h.dispatch("ping", private=False)
         assert h.sent[-1][1]["params"]["message"] == "PONG"
         h.publish(keyword_replies_enabled=True)
@@ -459,6 +469,7 @@ async def test_main_shares_runtime_with_panel_and_reloads_event_api_configuratio
     with tempfile.TemporaryDirectory(prefix="keyword-wiring-") as directory:
         root = Path(directory)
         config = GlobalConfig(data_dir=str(root / "data"), plugins_dir=str(root / "plugins"))
+        shutil.copytree(PLUGIN_SRC, root / "plugins" / "group_control")
         config.log_dir = str(root / "logs")
         config.interceptor.keyword_file = str(root / "unused-keywords.json")
         config.database.enabled = False
@@ -566,7 +577,10 @@ async def test_main_shares_runtime_with_panel_and_reloads_event_api_configuratio
                         before = len(sent)
                         await save(enabled=False)
                         # An excluded group makes fallthrough observable without a model call.
-                        app._config.llm_excluded_groups = [500]
+                        excluded = await app._plugin_system.commit_plugin_config(
+                            "group_control", {"llm_excluded_groups": [500]},
+                        )
+                        assert excluded is not None and excluded["application"] == "applied"
                         group = dict(raw, message_type="group", group_id=500, message_id=102,
                                      message=_at(111, "hello"))
                         await _dispatch_transport(ws, app._task_supervisor, event_peer, group)
