@@ -20,18 +20,18 @@
 | `admins` | 全局管理员 QQ（封禁、管理命令、插件共用） |
 | `ignore_auto_reply` | 私聊自动回复过滤（见 §3） |
 | `external_service_groups` | 外部服务独占群（全局配置） |
-| `group_control` 插件 | `llm_excluded_groups` 只排除 LLM 聊天；`disabled_groups` 完全禁用群内 Bot（插件管理页配置，逗号分隔群号，保存即生效） |
+| `group_control` 外置插件 | 从插件市场安装；`llm_excluded_groups` 只排除 LLM 聊天，`disabled_groups` 完全禁用群内 Bot（插件管理页配置，逗号分隔群号，保存即生效） |
 | `snitch_admin_group` | 告警/管理群（snitch 与 bot 离线告警共用） |
 | `tts` / `emotion` / `ban` / `knowledge` / `news` / `music_knowledge` | 可选功能，默认多较保守 |
 
-### 群控插件（group_control）
+### 群控插件（group_control，外置）
 
-「插件管理」页找到 `group_control`，点击「配置」可编辑两项逗号分隔的群号名单：
+从插件市场安装 `group_control` 插件（独立仓库 `CarefreeSongs712/mohobot-plugin-group_control`）；在「插件管理」页找到 `group_control` 点击「配置」可编辑两项逗号分隔的群号名单：
 
 - `llm_excluded_groups`：LLM 排除群。群内不做 LLM 聊天回复（@/引用/ping 均静默），插件命令/内置命令等拦截器仍可用。
 - `disabled_groups`：完全禁用 Bot 的群。消息仍先归档到 history，但不再处理该群任何消息/通知/申请等事件，也不执行插件、命令或 LLM；同时传输层禁止向该群发送消息（含插件、工具与后台任务），查询与私聊不受影响。
 
-插件要求宿主 `mohobot_version >=0.2.0`（提供同步群控策略钩子的版本）；旧宿主会被兼容性检查拒绝。旧的全局配置 `llm_excluded_groups` 已移除；升级后请在插件配置中重新填写原排除群号。插件被禁用时两项名单均不生效。
+插件要求宿主 `mohobot_version >=0.2.1`（提供同步群控策略钩子且不再内置同名插件的版本）；旧宿主会被兼容性检查拒绝。宿主自 `0.2.0` 起移除了旧的全局配置 `llm_excluded_groups`；升级后请在插件配置中重新填写原排除群号。插件被禁用时两项名单均不生效。
 
 ### 热生效与重启
 

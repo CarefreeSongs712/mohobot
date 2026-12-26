@@ -4,7 +4,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-PLUGIN_SRC = Path(__file__).resolve().parent.parent / "plugins" / "group_control"
+PLUGIN_SRC = Path(__file__).resolve().parent / "fixtures" / "group_control"
 
 
 async def load_group_control(

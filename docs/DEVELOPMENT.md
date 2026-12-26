@@ -492,7 +492,7 @@ connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_conversations_new_col 
 | `music_knowledge: dict` | 无类型字典，不经 WebUI |
 | 顶层标量 | `touch_replies`, `log_dir`, `data_dir`, `plugins_dir`, `context_summary_*` 系列, `group_recent_msgs_count`, `ignore_auto_reply`, `usage_excluded_models`, `external_service_groups`, `snitch_admin_group` |
 
-> LLM 排除群与完全禁用群已移至 `group_control` 插件配置（`data/plugins_config/group_control.json`）；`GlobalConfig` / `/api/config` / 全局配置面板不再包含 `llm_excluded_groups`。 宿主自 `0.2.0` 起提供同步群控策略钩子，`group_control` 插件清单要求 `mohobot_version >=0.2.0`。
+> LLM 排除群与完全禁用群已移至外置 `group_control` 插件配置（`data/plugins_config/group_control.json`）；`GlobalConfig` / `/api/config` / 全局配置面板不再包含 `llm_excluded_groups`。宿主自 `0.2.0` 起提供同步群控策略钩子；`0.2.0` 自带的临时内置副本已在 `0.2.1` 移除，插件市场安装的 `group_control` 清单要求 `mohobot_version >=0.2.1`。
 
 OOC 治理分两层: `reply.ooc_guard_enabled` 在发送口(含 TTS 文案)删除冷门文字系统乱码、丢弃内心独白段、整条回复级判定英文漂移(中文回复中的英文报错/代码/URL 引用放行, 用户明确要求外语/翻译时豁免); `strip_english_fillers` 清理句首英文填充词。命中记 `[ooc-guard]` 日志。LLM 语言约束(始终简体中文, 翻译请求放宽)由 `_persona_with_language` 拼在人设之后、环境信息之前。
 
@@ -584,7 +584,7 @@ OOC 治理分两层: `reply.ooc_guard_enabled` 在发送口(含 TTS 文案)删�
 | `on_shutdown` | `(self)` 无参，sync/async 均可 | 忽略 | 关闭时（逆序） |
 | `on_tick` | `(self)` 无参，sync/async 均可 | 忽略 | 周期任务（需配合 `interval_sec`） |
 
-`group_llm_excluded` / `group_disabled` 必须是同步函数（加载时校验），插件被禁用或未就绪时不生效；多个插件任意一个返回 `True` 即生效。`group_disabled` 命中后：群消息先归档到 history 再跳过全部下游（通知/申请/meta 同样跳过），WSServer 的群发送保护在入队、`dispatch_guard` 与实际 dispatch 前都会重查，返回 `blocked/group_disabled`（查询和私聊不拦）。`group_control` 内置插件同时提供两项配置并每次读取最新 `plugin_config`，保存即热生效。
+`group_llm_excluded` / `group_disabled` 必须是同步函数（加载时校验），插件被禁用或未就绪时不生效；多个插件任意一个返回 `True` 即生效。`group_disabled` 命中后：群消息先归档到 history 再跳过全部下游（通知/申请/meta 同样跳过），WSServer 的群发送保护在入队、`dispatch_guard` 与实际 dispatch 前都会重查，返回 `blocked/group_disabled`（查询和私聊不拦）。外置 `group_control` 插件（插件市场安装）同时提供两项配置并每次读取最新 `plugin_config`，保存即热生效；宿主不内置该插件。
 
 `handled=True` 的含义：**管线停止**，`response` 由框架发送（经 `_send_reply`，带长文本自动合并转发与工具泄漏防御）。插件自己发图就返回 `(True, None)`。
 
