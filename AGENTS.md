@@ -28,7 +28,7 @@
 - [main.py](main.py) 是装配入口；startup 与 run_forever 必须处于同一个 event loop。
 - 消息先归档；外部服务独占群在归档后退出。消息封禁预检查必须在感知/观察/合并回复/LLM 之前。
 - 保持 `/ab` 提前消费、私聊自动回复过滤、群 gate、多 bot 去重等顺序；拦截器链仍为封禁 → 插件 → 内置命令 → 关键词。
-- `llm_excluded_groups` 只拦聊天链（含 ping），命令仍可用；`external_service_groups` 在入站归档后拦整个群事件下游，并在传输层发送前/实际 dispatch 时二次禁止向独占群发消息（不拦查询和私聊）。保留这些保护，不让后台任务/工具绕过，不能混淆两种过滤。
+- 群控由 `group_control` 插件配置：`llm_excluded_groups` 只拦聊天链（含 ping），命令仍可用；`disabled_groups` 在入站归档后拦整个群事件下游，并在传输层发送前/实际 dispatch 时二次禁止向禁用群发消息（不拦查询和私聊）。`external_service_groups` 仍是全局配置的独占群保护。保留这些保护，不让后台任务/工具绕过，不能混淆过滤。
 - 消息发送使用 [ws_server.py](mohobot/ws_server.py) 的 `send_group_msg/send_private_msg/send_image/send_group_forward_msg`，保留队列限速、echo 追踪和出站归档，不直接绕过传输层。
 - 后台任务优先注册 [task_supervisor.py](mohobot/services/task_supervisor.py)，指定 name/owner；shutdown、插件重载均须取消任务并关闭网络会话/写入器。
 - 面板内重启是进程内重新装配，不能当作 Python 代码发布后的进程重启。

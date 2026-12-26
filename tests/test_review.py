@@ -31,6 +31,10 @@ from review.loader import (  # noqa: E402
 )
 from review.store import ReviewStore  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _review_cache import SCHEMA_VERSION, cache_files, cache_version  # noqa: E402
+
 
 # ── 会话键与身份 ──────────────────────────────────────────────
 
@@ -277,8 +281,11 @@ def test_loader_dedup_repushed_same_mid():
         assert sessions["bot_001/private/10001"]["total"] == 4
         # 逐条增量追加的重推同样被去重
         data2 = MohobotData(root, cache_path=root / "c.json")
-        assert data2.filtered_rows("bot_001/private/10001") == rows
-        data2.flush_cache()
+        try:
+            assert data2.filtered_rows("bot_001/private/10001") == rows
+            data2.flush_cache()
+        finally:
+            data2.close()
 
 
 def test_loader_search_content():
@@ -457,39 +464,57 @@ def test_loader_incremental_append_and_rewrite():
 
 
 def test_loader_sidecar_cache_persistence():
-    """sidecar 持久化: 重启(新实例)直接加载缓存, 不再冷解析; 损坏缓存安全降级。"""
+    """缓存持久化: 重启(新实例)按文件恢复, 不再冷解析; 损坏或旧格式的缓存安全降级。"""
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         _build_fake_data(root)
-        cache = root / "sidecar" / "loader_cache.json"
+        cache = root / "cache" / "loader_cache.db"
         sk = "bot_001/private/10001"
 
         # 第一次: 正常解析 + flush 落盘
         data1 = MohobotData(root, cache_path=cache)
-        rows1 = data1.filtered_rows(sk)
-        assert len(rows1) == 4
-        data1.flush_cache()
-        assert cache.exists()
-        payload = json.loads(cache.read_text(encoding="utf-8"))
-        assert payload["version"] == MohobotData._CACHE_VERSION
-        assert any("history" in k for k in payload["files"])
+        try:
+            rows1 = data1.filtered_rows(sk)
+            assert len(rows1) == 4
+            data1.flush_cache()
+            assert cache.exists()
+            assert cache_version(cache) == SCHEMA_VERSION
+            assert any("history" in k for k in cache_files(cache))
+        finally:
+            data1.close()
 
         # 第二次(模拟重启): 新实例直接加载缓存, 结果一致
         data2 = MohobotData(root, cache_path=cache)
-        rows2 = data2.filtered_rows(sk)
-        assert len(rows2) == len(rows1)
-        assert [r["mid"] for r in rows2] == [r["mid"] for r in rows1]
-        # group 合并会话也来自缓存(含 bot_mids 与 bot 归属, 过滤仍生效)
-        grow = data2.filtered_rows("_merged/group/20002")
-        assert len(grow) == 6
-        data2.flush_cache()
+        try:
+            rows2 = data2.filtered_rows(sk)
+            assert len(rows2) == len(rows1)
+            assert [r["mid"] for r in rows2] == [r["mid"] for r in rows1]
+            # group 合并会话也来自缓存(含 bot_mids 与 bot 归属, 过滤仍生效)
+            grow = data2.filtered_rows("_merged/group/20002")
+            assert len(grow) == 6
+            data2.flush_cache()
+        finally:
+            data2.close()
 
         # 损坏的缓存 → 忽略并从磁盘重新解析, 结果不变
         cache.write_text("{corrupted", encoding="utf-8")
         data3 = MohobotData(root, cache_path=cache)
-        assert len(data3.filtered_rows(sk)) == len(rows1)
-        data3.flush_cache()
-        assert json.loads(cache.read_text(encoding="utf-8"))["version"] == MohobotData._CACHE_VERSION
+        try:
+            assert len(data3.filtered_rows(sk)) == len(rows1)
+            data3.flush_cache()
+            assert cache_version(cache) == SCHEMA_VERSION
+        finally:
+            data3.close()
+
+        # 升级前遗留的单文件 JSON sidecar 不是 SQLite 库: 同样作废重建
+        cache.write_text(json.dumps({"version": 13, "files": {}}), encoding="utf-8")
+        data4 = MohobotData(root, cache_path=cache)
+        try:
+            assert [r["mid"] for r in data4.filtered_rows(sk)] == [r["mid"] for r in rows1]
+            data4.flush_cache()
+            assert cache_version(cache) == SCHEMA_VERSION
+        finally:
+            data4.close()
 
 
 # ── 审核存储(身份换成 message_id, 语义不变) ──────────────────

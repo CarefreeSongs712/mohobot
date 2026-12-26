@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib
 import time
+from collections import OrderedDict
 from typing import Any
 
 from loguru import logger
@@ -64,9 +65,11 @@ TIAN_GAN = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"
 DI_ZHI = ["子", "丑", "寅", "卯", "辰", "巳", "午", "未", "申", "酉", "戌", "亥"]
 SHENG_XIAO = ["鼠", "牛", "虎", "兔", "龙", "蛇", "马", "羊", "猴", "鸡", "狗", "猪"]
 
-# 群名缓存: {group_id: (name, fetch_ts)} — 10 分钟 TTL
-_GROUP_NAME_CACHE: dict[str, tuple[str, float]] = {}
+# 成功/负缓存共用容量上限; TTL 与清理间隔均使用 monotonic 时钟。
 _GROUP_NAME_TTL = 600
+_GROUP_NAME_NEGATIVE_TTL = 60
+_GROUP_NAME_CACHE_LIMIT = 4096
+_GROUP_NAME_PRUNE_INTERVAL = 60
 
 
 class Plugin:
@@ -88,11 +91,43 @@ class Plugin:
 
     def __init__(self):
         self.plugin_config: dict = dict(self._DEFAULTS)
+        self._group_name_cache: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        self._group_name_last_prune: float | None = None
+        self._group_name_generation = 0
+        self._group_name_retired = False
+        self._platform_was_enabled = True
         _load_calendar_deps()
 
     @classmethod
     def inject_ws_server(cls, ws_server) -> None:
         cls._ws_server = ws_server
+
+    def _clear_group_name_cache(self) -> None:
+        self._group_name_cache.clear()
+        self._group_name_last_prune = None
+        self._group_name_generation += 1
+
+    def _platform_enabled(self) -> bool:
+        enabled = bool(self._cfg("enable_platform", True))
+        # 兼容直接替换/修改 plugin_config; 正常热更新通过同步钩子立即失效。
+        if enabled != self._platform_was_enabled:
+            self._platform_was_enabled = enabled
+            self._clear_group_name_cache()
+        return enabled and not self._group_name_retired
+
+    def on_config_update(self, config: dict | None = None) -> None:
+        if config is not None:
+            self.plugin_config = config
+        self._platform_enabled()
+
+    async def on_startup(self) -> None:
+        # 重载失败时框架会重新激活同一个旧实例; 以新代缓存恢复服务。
+        self._clear_group_name_cache()
+        self._group_name_retired = False
+
+    async def on_shutdown(self) -> None:
+        self._group_name_retired = True
+        self._clear_group_name_cache()
 
     def _cfg(self, key: str, default):
         cfg = getattr(self, "plugin_config", None) or {}
@@ -217,7 +252,7 @@ class Plugin:
     # ── 群聊环境 ─────────────────────────────────────────────
 
     async def _platform_info(self, bot_id: str, event: Any) -> str:
-        if not self._cfg("enable_platform", True):
+        if not self._platform_enabled():
             return ""
         from mohobot.models.onebot import GroupMessageEvent, PrivateMessageEvent
 
@@ -242,29 +277,48 @@ class Plugin:
         return ", ".join(parts)
 
     async def _group_name(self, bot_id: str, group_id) -> str | None:
-        """获取群名(带 10 分钟缓存); 获取失败返回 None。"""
+        """获取群名(成功缓存 600s, 失败 60s, 最多 4096 项)。"""
+        if not self._platform_enabled():
+            return None
         gid = str(group_id)
-        cached = _GROUP_NAME_CACHE.get(gid)
-        now = time.time()
-        if cached and cached[1] > now:
-            return cached[0]
+        cache = self._group_name_cache
+        now = time.monotonic()
+        cached = cache.get(gid)
+        if cached is not None and cached[1] <= now:
+            del cache[gid]
+            cached = None
+        # 冷条目只在到期后的下次访问批量清理, 不逐消息扫描全表。
+        if (self._group_name_last_prune is None
+                or now - self._group_name_last_prune >= _GROUP_NAME_PRUNE_INTERVAL):
+            for key, (_, expires_at) in list(cache.items()):
+                if expires_at <= now:
+                    del cache[key]
+            self._group_name_last_prune = now
+        if cached is not None:
+            cache.move_to_end(gid)
+            return cached[0] or None
         ws = self._ws_server
         if ws is None:
             return None
+        generation = self._group_name_generation
+        name = ""
         try:
             resp = await ws.send_to_bot(
                 bot_id, "get_group_info", {"group_id": gid},
                 wait_response=True, timeout=5.0,
             )
-            name = ""
             if resp and resp.get("status") == "ok" and resp.get("retcode") == 0:
                 info = resp.get("data") or {}
                 name = str(info.get("group_name") or "").strip()
-            # 失败也缓存空值 60s, 避免每次消息都打 API
-            ttl = _GROUP_NAME_TTL if name else 60
-            _GROUP_NAME_CACHE[gid] = (name, now + ttl)
-            return name or None
         except Exception as e:
             logger.debug(f"获取群名失败: {e}")
-            _GROUP_NAME_CACHE[gid] = ("", now + 60)
-            return None
+        # 网络等待期间可发生关闭/重启用; 旧代响应不能回填新缓存。
+        if (not self._platform_enabled()
+                or generation != self._group_name_generation):
+            return name or None
+        ttl = _GROUP_NAME_TTL if name else _GROUP_NAME_NEGATIVE_TTL
+        cache[gid] = (name, time.monotonic() + ttl)
+        cache.move_to_end(gid)
+        while len(cache) > _GROUP_NAME_CACHE_LIMIT:
+            cache.popitem(last=False)
+        return name or None

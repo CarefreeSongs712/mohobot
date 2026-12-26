@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -71,35 +72,23 @@ async def test_proactive_skips_banned_user():
         generated.append(args)
         return "主动消息"
 
-    engine = ProactiveEngine(
-        state_path=Path("/tmp/unused-proactive-state.json"),
-        config={"enable": True},
-        get_ref=lambda name: _BanStore() if name == "ban_store" else None,
-    )
-    engine._read_sessions = _read_state(state)  # type: ignore[assignment]
-    engine._mutate_state = _mutate_state(state)  # type: ignore[assignment]
-    engine._generate = _fake_generate  # type: ignore[attr-defined]
+    with tempfile.TemporaryDirectory() as td:
+        engine = ProactiveEngine(
+            state_path=Path(td) / "state.json",
+            config={"enable": True},
+            get_ref=lambda name: _BanStore() if name == "ban_store" else None,
+        )
+        await engine._mutate_state(lambda target: target.update(state))
+        engine._generate = _fake_generate  # type: ignore[attr-defined]
 
-    # 走真实入口: 封禁用户必须被守卫拦下, 不进入生成阶段
-    await engine._run_session("bot_001:123", {"enable": True}, 0.0)
-    assert generated == [], "被封禁用户不得生成主动消息"
-    assert "bot_001:123" not in state["sessions"], "被封禁会话应被清理"
+        # 走真实入口和事务存储: 封禁用户必须被守卫拦下, 不进入生成阶段
+        await engine._run_session("bot_001:123", {"enable": True}, 0.0)
+        assert generated == [], "被封禁用户不得生成主动消息"
+        assert await engine._read_session("bot_001:123") is None, "被封禁会话应被清理"
 
-    # 未封禁用户: 允许继续(生成函数被调用或至少不因守卫提前返回)
-    assert await engine._is_banned_key("bot_001:456") is False
-
-
-def _read_state(state: dict):
-    async def _inner():
-        return dict(state.get("sessions") or {})
-    return _inner
-
-
-def _mutate_state(state: dict):
-    async def _inner(fn):
-        fn(state)
-        return None
-    return _inner
+        # 未封禁用户: 允许继续(生成函数被调用或至少不因守卫提前返回)
+        assert await engine._is_banned_key("bot_001:456") is False
+        await engine.close()
 
 
 async def test_proactive_without_ban_store_continues():

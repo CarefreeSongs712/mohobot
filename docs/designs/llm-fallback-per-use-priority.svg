@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="900" viewBox="0 0 1400 900" role="img" aria-labelledby="title desc">
+  <title id="title">Mohobot 按使用场景配置 LLM fallback 优先级草图</title>
+  <desc id="desc">展示全局 fallback 配置与未来按使用场景配置的优先级解析、能力边界和失败处理。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L10,3 L0,6 Z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-blue" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L10,3 L0,6 Z" fill="#2563eb"/>
+    </marker>
+    <style>
+      .bg { fill:#f8fafc; }
+      .title { font:700 28px sans-serif; fill:#0f172a; }
+      .subtitle { font:400 15px sans-serif; fill:#475569; }
+      .h2 { font:700 18px sans-serif; fill:#0f172a; }
+      .label { font:600 14px sans-serif; fill:#0f172a; }
+      .body { font:400 13px sans-serif; fill:#334155; }
+      .small { font:400 12px sans-serif; fill:#475569; }
+      .muted { font:400 12px sans-serif; fill:#64748b; }
+      .box { fill:#fff; stroke:#cbd5e1; stroke-width:1.5; rx:12; }
+      .blue { fill:#eff6ff; stroke:#93c5fd; stroke-width:1.5; rx:12; }
+      .green { fill:#f0fdf4; stroke:#86efac; stroke-width:1.5; rx:12; }
+      .amber { fill:#fffbeb; stroke:#fcd34d; stroke-width:1.5; rx:12; }
+      .rose { fill:#fff1f2; stroke:#fda4af; stroke-width:1.5; rx:12; }
+      .line { stroke:#64748b; stroke-width:1.8; fill:none; marker-end:url(#arrow); }
+      .line-blue { stroke:#2563eb; stroke-width:2; fill:none; marker-end:url(#arrow-blue); }
+      .dash { stroke:#94a3b8; stroke-width:1.5; stroke-dasharray:6 5; fill:none; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1400" height="900"/>
+  <text class="title" x="56" y="54">LLM fallback：按使用场景配置优先级（提案草图）</text>
+  <text class="subtitle" x="56" y="82">当前 PR 只实现左侧全局策略；右侧 per-use 优先级表仅用于后续评审，刻意不改变现有配置与运行时行为。</text>
+
+  <!-- Current implementation -->
+  <rect class="blue" x="56" y="120" width="390" height="650"/>
+  <text class="h2" x="80" y="157">A. 当前 PR：全局 fallback</text>
+  <text class="small" x="80" y="181">配置入口：llm.fallback + providers</text>
+
+  <rect class="box" x="80" y="207" width="342" height="110"/>
+  <text class="label" x="102" y="234">全局策略</text>
+  <text class="body" x="102" y="259">enabled：开启 / 关闭</text>
+  <text class="body" x="102" y="281">cooldown_seconds：按 provider + model + endpoint identity 冷却</text>
+  <text class="muted" x="102" y="303">默认开启，默认 90 秒；0 表示不冷却</text>
+
+  <path class="line-blue" d="M251 318 L251 357"/>
+  <rect class="green" x="80" y="357" width="342" height="126"/>
+  <text class="label" x="102" y="384">Chat 请求候选</text>
+  <text class="body" x="102" y="410">1. 当前 bot / 全局 provider</text>
+  <text class="body" x="102" y="432">2. providers 中有 default_model 的节点</text>
+  <text class="muted" x="102" y="458">只对 timeout / connection / 429 / 5xx 切换</text>
+
+  <path class="line-blue" d="M251 484 L251 523"/>
+  <rect class="amber" x="80" y="523" width="342" height="126"/>
+  <text class="label" x="102" y="550">严格边界</text>
+  <text class="body" x="102" y="576">Vision：不跨 provider</text>
+  <text class="body" x="102" y="598">Direct image：失败后只在原节点 describe</text>
+  <text class="body" x="102" y="620">Tool follow-up：固定成功的 provider / model</text>
+
+  <rect class="rose" x="80" y="671" width="342" height="74"/>
+  <text class="label" x="102" y="698">流式保护</text>
+  <text class="body" x="102" y="721">仅在首个可见 delta 前切换；之后不重播。</text>
+
+  <!-- Proposed per-use -->
+  <rect class="box" x="490" y="120" width="854" height="650"/>
+  <text class="h2" x="518" y="157">B. 后续提案：按使用场景的优先级表</text>
+  <text class="small" x="518" y="181">仅设计，不在本次 PR 实现；默认值应与当前全局行为完全兼容。</text>
+
+  <rect class="blue" x="518" y="207" width="252" height="186"/>
+  <text class="label" x="540" y="234">使用场景选择器</text>
+  <text class="body" x="540" y="262">Chat（流式 / 非流式）</text>
+  <text class="body" x="540" y="286">Summary / complete_text</text>
+  <text class="body" x="540" y="310">Emotion</text>
+  <text class="body" x="540" y="334">Vision</text>
+  <text class="muted" x="540" y="364">每行可启用 fallback、设置冷却</text>
+
+  <path class="line-blue" d="M770 300 L818 300"/>
+  <rect class="green" x="818" y="207" width="252" height="186"/>
+  <text class="label" x="840" y="234">优先级列表（拖拽）</text>
+  <text class="body" x="840" y="263">① provider / model</text>
+  <text class="body" x="840" y="289">② provider / model</text>
+  <text class="body" x="840" y="315">③ provider / model</text>
+  <text class="body" x="840" y="341">＋ 添加候选</text>
+  <text class="muted" x="840" y="369">候选必须显式声明用途能力</text>
+
+  <path class="line-blue" d="M1070 300 L1118 300"/>
+  <rect class="amber" x="1118" y="207" width="198" height="186"/>
+  <text class="label" x="1140" y="234">解析顺序</text>
+  <text class="body" x="1140" y="263">Bot 覆盖</text>
+  <text class="body" x="1140" y="289">↓</text>
+  <text class="body" x="1140" y="315">场景配置</text>
+  <text class="body" x="1140" y="341">↓</text>
+  <text class="body" x="1140" y="367">全局默认</text>
+
+  <rect class="box" x="518" y="432" width="796" height="145"/>
+  <text class="label" x="540" y="459">建议的数据形状（示意）</text>
+  <text class="body" x="540" y="487">llm.fallback.scenarios.chat = [{ provider: "snowluma", model: "..." }, ...]</text>
+  <text class="body" x="540" y="512">llm.fallback.scenarios.emotion = [{ provider: "...", model: "..." }]</text>
+  <text class="body" x="540" y="537">每个场景：enabled、cooldown_seconds、候选顺序、能力标签</text>
+  <text class="muted" x="540" y="561">不允许用“任意 providers”推断 vision / emotion 能力，避免错误路由。</text>
+
+  <rect class="rose" x="518" y="610" width="796" height="126"/>
+  <text class="label" x="540" y="638">必须保留的安全与一致性约束</text>
+  <text class="body" x="540" y="664">• 有可见流式输出后禁止重播；工具跟进固定在成功目标。</text>
+  <text class="body" x="540" y="688">• 诊断只返回 allowlist category/status，不暴露上游响应体。</text>
+  <text class="body" x="540" y="712">• 保存时校验 provider/model 存在、能力匹配，并支持旧配置无损迁移。</text>
+
+  <!-- footer -->
+  <path class="dash" d="M56 810 L1344 810"/>
+  <text class="small" x="56" y="842">评审问题：是否需要 per-use 候选表？能力标签由用户显式填写，还是由 provider 类型/模型清单推断？</text>
+  <text class="small" x="56" y="867">状态：草图；不代表已实现的 UI 或配置 schema。</text>
+</svg>

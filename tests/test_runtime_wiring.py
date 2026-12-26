@@ -98,7 +98,6 @@ async def test_web_config_changes_live_components():
                                          base_url="http://test",
                                          headers={"Authorization": "Bearer test"}) as client:
                 response = await client.put("/api/config", json={"data": {
-                    "llm_excluded_groups": [1002],
                     "external_service_groups": [482999198, 1059744894],
                     "ignore_auto_reply": False,
                     "group_recent_msgs_count": 0,
@@ -112,7 +111,7 @@ async def test_web_config_changes_live_components():
                 assert all(reference is cfg for reference in cfg_refs)
                 assert cfg.reply is reply_ref
                 handler = app._message_handler
-                assert handler._group_llm_excluded(1002)
+                assert not handler._group_llm_excluded(1002)
                 assert not handler._ignore_auto_reply_enabled()
                 assert handler._group_recent_count == 0
                 assert handler._seg_max_len == 100 and not handler._stream
@@ -134,7 +133,7 @@ async def test_web_config_changes_live_components():
                 assert response.status_code == 200, response.text
                 assert cfg.tts.tts_prompt_template == "new tts prompt"
                 disk = GlobalConfig.load(path)
-                assert disk.llm_excluded_groups == [1002]
+                assert "llm_excluded_groups" not in disk.to_dict()
                 assert disk.llm.chat_model == "new-model"
         finally:
             await panel.stop()

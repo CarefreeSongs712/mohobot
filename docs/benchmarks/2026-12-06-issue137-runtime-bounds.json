@@ -1,0 +1,536 @@
+{
+  "benchmark": "issue137-proactive-private-message",
+  "environment": {
+    "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+    "executable": "/media/wsli/系统与程序1/mohobot/.venv/bin/python",
+    "sqlite": "3.45.1",
+    "platform": "Linux-6.8.0-134-generic-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "logical_cpus": 16,
+    "head": "555db55c4e2776e55e08feb3808a0d7c05d04c39",
+    "dirty": true,
+    "source_sha256": {
+      "plugins/proactive_chat/proactive_chat_core/engine.py": "9d6096c93917eb43c26b96469d8a2e8d11fd937076cd2aa9ef1a73afe72907bf",
+      "plugins/proactive_chat/proactive_chat_core/state_store.py": "7497ba3e2290aaae566f97f833a4f0d25d812ea19836762bcf01dadcc5727802",
+      "plugins/proactive_chat/proactive_chat_core/schedule.py": "d9e5355cc96d0c5e6699f01bac5892a34b3911dcc80f8a980295d8ac8583b593",
+      "mohobot/file_store.py": "16aa27f1a49e256ad33cd675685e690850cc47fd8e881d15708a3cadf3c247f2"
+    },
+    "temporary_filesystem_device": 66311,
+    "source_changed_during_run": false
+  },
+  "baseline": {
+    "commit": "555db55c4e2776e55e08feb3808a0d7c05d04c39",
+    "engine_sha256": "ad1c0a11d0f25aac8cb82efeb91174d2f8ab243b10446a353e54921a9312238d",
+    "dependency_scope": "Only engine source is historical; dependencies use current checkout"
+  },
+  "parameters": {
+    "sessions": [
+      1000,
+      5000,
+      10000
+    ],
+    "concurrency": 8,
+    "warmup_waves_per_case": 2,
+    "measured_waves_per_case": 10,
+    "updates_per_case": 80,
+    "heartbeat_interval_ms": 1.0,
+    "structural_probe_updates_per_case": 8,
+    "case_order": "Ascending requested scales, baseline then current"
+  },
+  "measurement_notes": [
+    "Latency measures each awaited on_private_message, including lock/worker waits, in waves of eight; p95 uses nearest rank.",
+    "Heartbeat reports nonnegative lateness beyond the requested sleep interval; no catch-up ticks; hardware/load dependent.",
+    "Seeding, startup/import, warmups, correctness reads, structural tracing, diagnostic connections, shutdown and cleanup are outside timed/I/O samples.",
+    "Linux /proc/self/io deltas cover this process including worker threads during measured waves; snapshots themselves add small read accounting; no subprocess runs within this boundary.",
+    "rchar/wchar are syscall-accounted bytes, including cache hits and any process output; read_bytes/write_bytes are kernel-accounted storage I/O, affected by page cache, filesystem and deferred writeback; these are not production or physical-device metrics.",
+    "No benchmark fsync or checkpoint is forced; implementation commits, opens/closes and resulting implicit checkpoints within updates are included. SQLite durability settings differ from legacy JSON.",
+    "SQL/JSON evidence comes from a separate extra eight-update wave; payload rows decoded and SQL total_changes are logical work, not physical page reads or rows visited by the SQLite VM.",
+    "Only the first eight seeded sessions are repeatedly updated, spanning four bots and two users each; all other seeded sessions are verified unchanged.",
+    "No network/configuration/bot assembly is used. This measures message observation persistence, not LLM generation, delivery or production throughput."
+  ],
+  "results": [
+    {
+      "update_latency": {
+        "samples": 80,
+        "median_ms": 58.21892300446052,
+        "p95_ms": 119.24169099074788,
+        "max_ms": 154.586238990305
+      },
+      "heartbeat_delay": {
+        "samples": 286,
+        "median_ms": 1.411295001162216,
+        "p95_ms": 10.400621016742662,
+        "max_ms": 17.54536002408713
+      },
+      "elapsed_seconds": 1.1404569980222732,
+      "updates_per_second": 70.14731825814759,
+      "process_io_delta_bytes": {
+        "rchar": 24858201,
+        "wchar": 24858080,
+        "read_bytes": 73728,
+        "write_bytes": 24903680
+      },
+      "process_io_bytes_per_update": {
+        "rchar": 310727.5125,
+        "wchar": 310726.0,
+        "read_bytes": 921.6,
+        "write_bytes": 311296.0
+      },
+      "structural_probe": {
+        "updates": 8,
+        "json": {
+          "decode_calls": 8,
+          "decode_session_objects": 8000,
+          "decode_utf8_bytes": 2485808,
+          "decode_max_sessions_per_call": 1000,
+          "encode_calls": 8,
+          "encode_session_objects": 8000,
+          "encode_utf8_bytes": 2485808,
+          "encode_max_sessions_per_call": 1000
+        },
+        "sql": {
+          "legacy_global_json_update_calls": 8
+        },
+        "sql_per_update": {
+          "legacy_global_json_update_calls": 1.0
+        },
+        "json_per_update": {
+          "decode_calls": 1.0,
+          "decode_session_objects": 1000.0,
+          "decode_utf8_bytes": 310726.0,
+          "encode_calls": 1.0,
+          "encode_session_objects": 1000.0,
+          "encode_utf8_bytes": 310726.0
+        },
+        "target_only_assertions_passed": null
+      },
+      "implementation": "baseline",
+      "sessions": 1000,
+      "correctness_passed": true,
+      "legacy_json_unchanged": false
+    },
+    {
+      "update_latency": {
+        "samples": 80,
+        "median_ms": 23.334355500992388,
+        "p95_ms": 109.21104901353829,
+        "max_ms": 110.24471800192259
+      },
+      "heartbeat_delay": {
+        "samples": 914,
+        "median_ms": 0.13348300126381218,
+        "p95_ms": 0.5483540007844567,
+        "max_ms": 1.1247560032643378
+      },
+      "elapsed_seconds": 1.0735382479906548,
+      "updates_per_second": 74.51993457125191,
+      "process_io_delta_bytes": {
+        "rchar": 4845502,
+        "wchar": 1112080,
+        "read_bytes": 0,
+        "write_bytes": 1802240
+      },
+      "process_io_bytes_per_update": {
+        "rchar": 60568.775,
+        "wchar": 13901.0,
+        "read_bytes": 0.0,
+        "write_bytes": 22528.0
+      },
+      "structural_probe": {
+        "updates": 8,
+        "json": {
+          "decode_calls": 8,
+          "decode_session_objects": 8,
+          "decode_utf8_bytes": 1536,
+          "decode_max_sessions_per_call": 1,
+          "encode_calls": 8,
+          "encode_session_objects": 8,
+          "encode_utf8_bytes": 1536,
+          "encode_max_sessions_per_call": 1
+        },
+        "sql": {
+          "connections": 8,
+          "statements": 48,
+          "verb_begin": 8,
+          "verb_select": 16,
+          "session_select_statements": 8,
+          "session_payload_rows_decoded": 8,
+          "verb_update": 8,
+          "verb_insert": 8,
+          "session_write_statements": 8,
+          "session_rows_changed": 8,
+          "verb_commit": 8,
+          "total_changes_including_metadata": 16
+        },
+        "sql_per_update": {
+          "connections": 1.0,
+          "statements": 6.0,
+          "verb_begin": 1.0,
+          "verb_select": 2.0,
+          "session_select_statements": 1.0,
+          "session_payload_rows_decoded": 1.0,
+          "verb_update": 1.0,
+          "verb_insert": 1.0,
+          "session_write_statements": 1.0,
+          "session_rows_changed": 1.0,
+          "verb_commit": 1.0,
+          "total_changes_including_metadata": 2.0
+        },
+        "json_per_update": {
+          "decode_calls": 1.0,
+          "decode_session_objects": 1.0,
+          "decode_utf8_bytes": 192.0,
+          "encode_calls": 1.0,
+          "encode_session_objects": 1.0,
+          "encode_utf8_bytes": 192.0
+        },
+        "target_only_assertions_passed": true
+      },
+      "sqlite": {
+        "settings_on_separate_diagnostic_connection": {
+          "journal_mode": "wal",
+          "synchronous": 2,
+          "page_size": 4096,
+          "wal_autocheckpoint": 1000
+        },
+        "due_query_plans": {
+          "next_trigger_time": [
+            "SEARCH sessions USING INDEX sessions_next_trigger (next_trigger_time>? AND next_trigger_time<?)",
+            "USE TEMP B-TREE FOR RIGHT PART OF ORDER BY"
+          ],
+          "auto_trigger_at": [
+            "SEARCH sessions USING INDEX sessions_auto_trigger (auto_trigger_at>? AND auto_trigger_at<?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+          ]
+        },
+        "connection_policy": "Implementation opens/closes each operation; no benchmark keeper connection"
+      },
+      "implementation": "current",
+      "sessions": 1000,
+      "correctness_passed": true,
+      "legacy_json_unchanged": true
+    },
+    {
+      "update_latency": {
+        "samples": 80,
+        "median_ms": 208.48080949508585,
+        "p95_ms": 372.0935150049627,
+        "max_ms": 401.25265999813564
+      },
+      "heartbeat_delay": {
+        "samples": 414,
+        "median_ms": 0.7746085175313056,
+        "p95_ms": 32.58534902124666,
+        "max_ms": 48.03362800157629
+      },
+      "elapsed_seconds": 3.664838739990955,
+      "updates_per_second": 21.829064162369512,
+      "process_io_delta_bytes": {
+        "rchar": 124378213,
+        "wchar": 124378080,
+        "read_bytes": 90112,
+        "write_bytes": 124518400
+      },
+      "process_io_bytes_per_update": {
+        "rchar": 1554727.6625,
+        "wchar": 1554726.0,
+        "read_bytes": 1126.4,
+        "write_bytes": 1556480.0
+      },
+      "structural_probe": {
+        "updates": 8,
+        "json": {
+          "decode_calls": 8,
+          "decode_session_objects": 40000,
+          "decode_utf8_bytes": 12437808,
+          "decode_max_sessions_per_call": 5000,
+          "encode_calls": 8,
+          "encode_session_objects": 40000,
+          "encode_utf8_bytes": 12437808,
+          "encode_max_sessions_per_call": 5000
+        },
+        "sql": {
+          "legacy_global_json_update_calls": 8
+        },
+        "sql_per_update": {
+          "legacy_global_json_update_calls": 1.0
+        },
+        "json_per_update": {
+          "decode_calls": 1.0,
+          "decode_session_objects": 5000.0,
+          "decode_utf8_bytes": 1554726.0,
+          "encode_calls": 1.0,
+          "encode_session_objects": 5000.0,
+          "encode_utf8_bytes": 1554726.0
+        },
+        "target_only_assertions_passed": null
+      },
+      "implementation": "baseline",
+      "sessions": 5000,
+      "correctness_passed": true,
+      "legacy_json_unchanged": false
+    },
+    {
+      "update_latency": {
+        "samples": 80,
+        "median_ms": 23.388584508211352,
+        "p95_ms": 109.07112699351273,
+        "max_ms": 112.35536201274954
+      },
+      "heartbeat_delay": {
+        "samples": 819,
+        "median_ms": 0.15005198656581342,
+        "p95_ms": 0.6949820090085268,
+        "max_ms": 1.5272640157490969
+      },
+      "elapsed_seconds": 0.9860684990126174,
+      "updates_per_second": 81.1302663862669,
+      "process_io_delta_bytes": {
+        "rchar": 4681667,
+        "wchar": 1112080,
+        "read_bytes": 0,
+        "write_bytes": 1802240
+      },
+      "process_io_bytes_per_update": {
+        "rchar": 58520.8375,
+        "wchar": 13901.0,
+        "read_bytes": 0.0,
+        "write_bytes": 22528.0
+      },
+      "structural_probe": {
+        "updates": 8,
+        "json": {
+          "decode_calls": 8,
+          "decode_session_objects": 8,
+          "decode_utf8_bytes": 1536,
+          "decode_max_sessions_per_call": 1,
+          "encode_calls": 8,
+          "encode_session_objects": 8,
+          "encode_utf8_bytes": 1536,
+          "encode_max_sessions_per_call": 1
+        },
+        "sql": {
+          "connections": 8,
+          "statements": 48,
+          "verb_begin": 8,
+          "verb_select": 16,
+          "session_select_statements": 8,
+          "session_payload_rows_decoded": 8,
+          "verb_update": 8,
+          "verb_insert": 8,
+          "session_write_statements": 8,
+          "session_rows_changed": 8,
+          "verb_commit": 8,
+          "total_changes_including_metadata": 16
+        },
+        "sql_per_update": {
+          "connections": 1.0,
+          "statements": 6.0,
+          "verb_begin": 1.0,
+          "verb_select": 2.0,
+          "session_select_statements": 1.0,
+          "session_payload_rows_decoded": 1.0,
+          "verb_update": 1.0,
+          "verb_insert": 1.0,
+          "session_write_statements": 1.0,
+          "session_rows_changed": 1.0,
+          "verb_commit": 1.0,
+          "total_changes_including_metadata": 2.0
+        },
+        "json_per_update": {
+          "decode_calls": 1.0,
+          "decode_session_objects": 1.0,
+          "decode_utf8_bytes": 192.0,
+          "encode_calls": 1.0,
+          "encode_session_objects": 1.0,
+          "encode_utf8_bytes": 192.0
+        },
+        "target_only_assertions_passed": true
+      },
+      "sqlite": {
+        "settings_on_separate_diagnostic_connection": {
+          "journal_mode": "wal",
+          "synchronous": 2,
+          "page_size": 4096,
+          "wal_autocheckpoint": 1000
+        },
+        "due_query_plans": {
+          "next_trigger_time": [
+            "SEARCH sessions USING INDEX sessions_next_trigger (next_trigger_time>? AND next_trigger_time<?)",
+            "USE TEMP B-TREE FOR RIGHT PART OF ORDER BY"
+          ],
+          "auto_trigger_at": [
+            "SEARCH sessions USING INDEX sessions_auto_trigger (auto_trigger_at>? AND auto_trigger_at<?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+          ]
+        },
+        "connection_policy": "Implementation opens/closes each operation; no benchmark keeper connection"
+      },
+      "implementation": "current",
+      "sessions": 5000,
+      "correctness_passed": true,
+      "legacy_json_unchanged": true
+    },
+    {
+      "update_latency": {
+        "samples": 80,
+        "median_ms": 379.64973550697323,
+        "p95_ms": 678.8877199869603,
+        "max_ms": 715.6242509954609
+      },
+      "heartbeat_delay": {
+        "samples": 491,
+        "median_ms": 1.321796007687226,
+        "p95_ms": 60.525979002704844,
+        "max_ms": 76.74827301525511
+      },
+      "elapsed_seconds": 6.7620930269768,
+      "updates_per_second": 11.830656526144605,
+      "process_io_delta_bytes": {
+        "rchar": 248778211,
+        "wchar": 248778080,
+        "read_bytes": 98304,
+        "write_bytes": 249036800
+      },
+      "process_io_bytes_per_update": {
+        "rchar": 3109727.6375,
+        "wchar": 3109726.0,
+        "read_bytes": 1228.8,
+        "write_bytes": 3112960.0
+      },
+      "structural_probe": {
+        "updates": 8,
+        "json": {
+          "decode_calls": 8,
+          "decode_session_objects": 80000,
+          "decode_utf8_bytes": 24877808,
+          "decode_max_sessions_per_call": 10000,
+          "encode_calls": 8,
+          "encode_session_objects": 80000,
+          "encode_utf8_bytes": 24877808,
+          "encode_max_sessions_per_call": 10000
+        },
+        "sql": {
+          "legacy_global_json_update_calls": 8
+        },
+        "sql_per_update": {
+          "legacy_global_json_update_calls": 1.0
+        },
+        "json_per_update": {
+          "decode_calls": 1.0,
+          "decode_session_objects": 10000.0,
+          "decode_utf8_bytes": 3109726.0,
+          "encode_calls": 1.0,
+          "encode_session_objects": 10000.0,
+          "encode_utf8_bytes": 3109726.0
+        },
+        "target_only_assertions_passed": null
+      },
+      "implementation": "baseline",
+      "sessions": 10000,
+      "correctness_passed": true,
+      "legacy_json_unchanged": false
+    },
+    {
+      "update_latency": {
+        "samples": 80,
+        "median_ms": 23.441944998921826,
+        "p95_ms": 109.37826201552525,
+        "max_ms": 111.206891015172
+      },
+      "heartbeat_delay": {
+        "samples": 852,
+        "median_ms": 0.1717180130071938,
+        "p95_ms": 0.510414014570415,
+        "max_ms": 1.176896010292694
+      },
+      "elapsed_seconds": 1.0303156220179517,
+      "updates_per_second": 77.64610988166315,
+      "process_io_delta_bytes": {
+        "rchar": 5410755,
+        "wchar": 1112080,
+        "read_bytes": 0,
+        "write_bytes": 1802240
+      },
+      "process_io_bytes_per_update": {
+        "rchar": 67634.4375,
+        "wchar": 13901.0,
+        "read_bytes": 0.0,
+        "write_bytes": 22528.0
+      },
+      "structural_probe": {
+        "updates": 8,
+        "json": {
+          "decode_calls": 8,
+          "decode_session_objects": 8,
+          "decode_utf8_bytes": 1536,
+          "decode_max_sessions_per_call": 1,
+          "encode_calls": 8,
+          "encode_session_objects": 8,
+          "encode_utf8_bytes": 1536,
+          "encode_max_sessions_per_call": 1
+        },
+        "sql": {
+          "connections": 8,
+          "statements": 48,
+          "verb_begin": 8,
+          "verb_select": 16,
+          "session_select_statements": 8,
+          "session_payload_rows_decoded": 8,
+          "verb_update": 8,
+          "verb_insert": 8,
+          "session_write_statements": 8,
+          "session_rows_changed": 8,
+          "verb_commit": 8,
+          "total_changes_including_metadata": 16
+        },
+        "sql_per_update": {
+          "connections": 1.0,
+          "statements": 6.0,
+          "verb_begin": 1.0,
+          "verb_select": 2.0,
+          "session_select_statements": 1.0,
+          "session_payload_rows_decoded": 1.0,
+          "verb_update": 1.0,
+          "verb_insert": 1.0,
+          "session_write_statements": 1.0,
+          "session_rows_changed": 1.0,
+          "verb_commit": 1.0,
+          "total_changes_including_metadata": 2.0
+        },
+        "json_per_update": {
+          "decode_calls": 1.0,
+          "decode_session_objects": 1.0,
+          "decode_utf8_bytes": 192.0,
+          "encode_calls": 1.0,
+          "encode_session_objects": 1.0,
+          "encode_utf8_bytes": 192.0
+        },
+        "target_only_assertions_passed": true
+      },
+      "sqlite": {
+        "settings_on_separate_diagnostic_connection": {
+          "journal_mode": "wal",
+          "synchronous": 2,
+          "page_size": 4096,
+          "wal_autocheckpoint": 1000
+        },
+        "due_query_plans": {
+          "next_trigger_time": [
+            "SEARCH sessions USING INDEX sessions_next_trigger (next_trigger_time>? AND next_trigger_time<?)",
+            "USE TEMP B-TREE FOR RIGHT PART OF ORDER BY"
+          ],
+          "auto_trigger_at": [
+            "SEARCH sessions USING INDEX sessions_auto_trigger (auto_trigger_at>? AND auto_trigger_at<?)",
+            "USE TEMP B-TREE FOR ORDER BY"
+          ]
+        },
+        "connection_policy": "Implementation opens/closes each operation; no benchmark keeper connection"
+      },
+      "implementation": "current",
+      "sessions": 10000,
+      "correctness_passed": true,
+      "legacy_json_unchanged": true
+    }
+  ]
+}

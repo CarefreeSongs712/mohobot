@@ -1,12 +1,22 @@
 """Session input and filesystem boundary regressions; synthetic history only."""
 import json
+import sys
 import tempfile
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _review_cache import (  # noqa: E402
+    cache_entry,
+    cache_files,
+    set_cache_version,
+    write_cache_entry,
+)
 from review.app import create_app
 from review.config import ReviewConfig, ReviewUser
 from review.hash_password import hash_password
@@ -114,23 +124,32 @@ def _cached_history_fixture(root: Path, cache: Path):
             path.write_text(json.dumps(row) + "\n", encoding="utf-8")
             assert len(data.load_entries(sk)) == 1
         data.flush_cache()
-        return sessions, json.loads(cache.read_text(encoding="utf-8"))
+        return sessions, {rel: cache_entry(cache, rel) for rel in sessions.values()}
     finally:
         data.flush_cache()
 
 
 def test_legacy_v10_sidecar_cannot_return_outside_history_rows(tmp_path: Path):
-    root, cache = tmp_path / "data", tmp_path / "sidecar.json"
-    sessions, payload = _cached_history_fixture(root, cache)
+    root, cache = tmp_path / "data", tmp_path / "loader_cache.db"
+    sessions, entries = _cached_history_fixture(root, cache)
     outside = root / "private" / "outside.jsonl"
     _write(outside)
     outside_bytes = outside.read_bytes()
-    item = json.loads(json.dumps(payload["files"][sessions["bot_001/private/10001"]]))
+    item = deepcopy(entries[sessions["bot_001/private/10001"]])
+    item["path"] = "private/outside.jsonl"
     item["rows"][0][_ROW_FIELDS.index("text")] = "fixture-cache-residue"
-    payload["version"] = 10
-    payload["files"]["private/outside.jsonl"] = item
-    cache.write_text(json.dumps(payload), encoding="utf-8")
+    write_cache_entry(cache, item)
 
+    # 当前版本: 落在 history 目录之外的条目被丢弃, 其行不会进入面板
+    probe = MohobotData(root, cache_path=cache)
+    try:
+        assert probe.search_content("fixture-cache-residue") == []
+        assert str(outside) not in probe._file_cache
+        assert set(cache_files(cache)) == set(sessions.values())
+    finally:
+        probe.flush_cache()
+
+    set_cache_version(cache, 10)  # 旧版本缓存: 整库作废, 从 history 重建
     data = MohobotData(root, cache_path=cache, exempt_uids=[222])
     try:
         assert data.search_content("fixture-cache-residue") == []
@@ -145,7 +164,7 @@ def test_legacy_v10_sidecar_cannot_return_outside_history_rows(tmp_path: Path):
         }
         assert data.exempt_pending_counts({}) == {"bot_001/private/10001": 1}
         data.flush_cache()
-        assert set(json.loads(cache.read_text(encoding="utf-8"))["files"]) == set(sessions.values())
+        assert set(cache_files(cache)) == set(sessions.values())
         assert outside.read_bytes() == outside_bytes
     finally:
         data.flush_cache()
@@ -158,11 +177,11 @@ def test_legacy_v10_sidecar_cannot_return_outside_history_rows(tmp_path: Path):
 
 
 def test_current_sidecar_keeps_only_canonical_history_layouts(tmp_path: Path):
-    root, cache = tmp_path / "data", tmp_path / "sidecar.json"
-    sessions, payload = _cached_history_fixture(root, cache)
+    root, cache = tmp_path / "data", tmp_path / "loader_cache.db"
+    sessions, entries = _cached_history_fixture(root, cache)
     expected = {str(root / rel) for rel in sessions.values()}
     history_bytes = {rel: (root / rel).read_bytes() for rel in sessions.values()}
-    template = payload["files"][sessions["bot_001/private/10001"]]
+    template = entries[sessions["bot_001/private/10001"]]
     invalid = [
         "private/outside.jsonl", "history-extra/bot_001/private/10001.jsonl",
         "history/bot_001/unknown/10001.jsonl", "history/group/nested/20002.jsonl",
@@ -172,19 +191,18 @@ def test_current_sidecar_keeps_only_canonical_history_layouts(tmp_path: Path):
         str((root / sessions["bot_001/private/10001"]).resolve()),
     ]
     for rel in invalid:
-        payload["files"][rel] = json.loads(json.dumps(template))
-    cache.write_text(json.dumps(payload), encoding="utf-8")
+        write_cache_entry(cache, {**template, "path": rel})
 
     data = MohobotData(root, cache_path=cache)
     try:
         data._ensure_cache_loaded()
         assert set(data._file_cache) == expected
-        with patch.object(data, "_parse_line", side_effect=AssertionError("valid cache reparsed")), \
-                patch.object(data, "_parse_merged_line", side_effect=AssertionError("valid cache reparsed")):
+        assert set(cache_files(cache)) == set(sessions.values())
+        with patch.object(data, "_parse_line", side_effect=AssertionError("valid cache reparsed")),                 patch.object(data, "_parse_merged_line", side_effect=AssertionError("valid cache reparsed")):
             for sk in sessions:
                 assert len(data.load_entries(sk)) == 1
         data.flush_cache()
-        assert set(json.loads(cache.read_text(encoding="utf-8"))["files"]) == set(sessions.values())
+        assert set(cache_files(cache)) == set(sessions.values())
         assert all((root / rel).read_bytes() == raw for rel, raw in history_bytes.items())
     finally:
         data.flush_cache()

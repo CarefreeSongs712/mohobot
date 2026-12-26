@@ -38,6 +38,16 @@ from mohobot.interceptors.plugin_system import (
 from mohobot.plugin_market.journal import MarketRecoveryError
 from mohobot.plugin_market.service import MarketSourceChanged
 from mohobot.plugins.installer import InstallError
+from mohobot.services.keyword_editor import (
+    KeywordReplyConflictError,
+    KeywordReplyEditorError,
+    build_keyword_reply_editor,
+    validate_keyword_reply_request,
+)
+from mohobot.services.keyword_runtime import (
+    build_keyword_reply_runtime,
+    validate_keyword_reply_activation,
+)
 
 
 async def _settle_data_task(task: asyncio.Task, *, cancel_on_request: bool = False):
@@ -114,6 +124,9 @@ class ConfigUpdateRequest(BaseModel):
 
 class BotConfigUpdateRequest(BaseModel):
     data: dict[str, Any]
+    keyword_reply_entries: Any = None
+    keyword_reply_baseline: Any = None
+    keyword_reply_activation: Any = None
 
 
 class PersonaWriteRequest(BaseModel):
@@ -222,7 +235,9 @@ class WebPanel:
         history_barrier=None,
         plugin_market=None,
         usage_recorder=None,
+        keyword_runtime=None,
     ):
+        self._keyword_runtime = keyword_runtime
         self._usage_recorder = usage_recorder
         self._persona_ab = persona_ab_service
         self._news_service = news_service
@@ -621,12 +636,6 @@ class WebPanel:
                         "ignore_auto_reply"):
                 if key in data:
                     setattr(cfg, key, data[key])
-            # LLM 排除群(整数列表, 清洗为合法群号)
-            if "llm_excluded_groups" in data:
-                cfg.llm_excluded_groups = [
-                    int(g) for g in (data["llm_excluded_groups"] or [])
-                    if str(g).strip().isdigit()
-                ]
             if "external_service_groups" in data:
                 from mohobot.models.config import _int_list
                 cfg.external_service_groups = _int_list(data["external_service_groups"])
@@ -752,33 +761,150 @@ class WebPanel:
         @app.get("/api/bots/{bot_id}/config")
         async def get_bot_config(bot_id: str, request: Request):
             await _require_auth(request)
+            from mohobot.file_store import _get_lock
             from mohobot.models.config import BotConfig
             bot_id = self._safe_id(bot_id, "bot_id")
             config_path = self._data_dir / "bots" / bot_id / "config.json"
-            cfg = BotConfig.load(config_path)
-            result = cfg.to_dict()
+            async with _get_lock(str(config_path.absolute())):
+                try:
+                    if not config_path.is_file():
+                        raise HTTPException(status_code=404, detail="Bot 不存在")
+                    cfg = BotConfig.load(config_path)
+                    raw = json.loads(config_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, TypeError) as exc:
+                    logger.warning(
+                        "Web panel: bot {} config load failed ({})",
+                        bot_id, type(exc).__name__,
+                    )
+                    raise HTTPException(status_code=503, detail={
+                        "message": "Bot 配置加载失败，请检查配置文件后重试",
+                        "field": "config",
+                    }) from exc
+                if cfg.bot_id != bot_id:
+                    raise HTTPException(status_code=400, detail="Bot 配置身份不一致")
+                result = cfg.to_dict()
+                result["keyword_reply_editor"] = build_keyword_reply_editor(
+                    bot_id,
+                    cfg.keyword_replies,
+                    supported=self._persona_service is not None,
+                )
+                stored_enabled = raw.get("keyword_replies_enabled", False)
+                if self._keyword_runtime is not None and self._persona_service is not None:
+                    result["keyword_reply_runtime"] = self._keyword_runtime.view(bot_id, cfg, stored_enabled)
+                else:
+                    result["keyword_reply_runtime"] = build_keyword_reply_runtime(bot_id, cfg, stored_enabled)
             return result
 
         @app.put("/api/bots/{bot_id}/config")
         async def update_bot_config(bot_id: str, request: Request, body: BotConfigUpdateRequest):
             await _require_auth(request)
             from mohobot.models.config import BotConfig
+            from mohobot.persona_service import BotConfigNotFoundError
             bot_id = self._safe_id(bot_id, "bot_id")
+            if "llm_primary_only" in body.data and type(body.data["llm_primary_only"]) is not bool:
+                raise HTTPException(status_code=400, detail="llm_primary_only 必须是布尔值")
+            sent_fields = body.model_fields_set
+            keyword_editor_requested = bool(
+                sent_fields & {"keyword_reply_entries", "keyword_reply_baseline"}
+            )
+            activation_requested = "keyword_reply_activation" in sent_fields
+            try:
+                if "keyword_replies_enabled" in body.data:
+                    raise KeywordReplyEditorError("请通过显式启用协议修改关键词开关", "keyword_reply_activation")
+                if activation_requested:
+                    validate_keyword_reply_activation(body.keyword_reply_activation)
+            except KeywordReplyEditorError as exc:
+                raise HTTPException(status_code=400, detail=exc.detail) from exc
+            if activation_requested and (self._keyword_runtime is None or self._persona_service is None):
+                raise HTTPException(status_code=503, detail={
+                    "message": "当前服务未接入关键词运行时，无法安全修改启用状态",
+                    "field": "keyword_reply_activation",
+                })
+            if keyword_editor_requested:
+                try:
+                    for field in ("keyword_reply_entries", "keyword_reply_baseline"):
+                        if field not in sent_fields:
+                            raise KeywordReplyEditorError("关键词列表和基线必须同时提交", field)
+                    if "keyword_replies" in body.data:
+                        raise KeywordReplyEditorError(
+                            "请勿同时提交旧版关键词配置", "keyword_reply_entries"
+                        )
+                    validate_keyword_reply_request(
+                        body.keyword_reply_entries,
+                        body.keyword_reply_baseline,
+                    )
+                except KeywordReplyEditorError as exc:
+                    raise HTTPException(status_code=400, detail=exc.detail) from exc
+                if self._persona_service is None:
+                    raise HTTPException(status_code=503, detail={
+                        "message": "共享 Bot 配置服务不可用，无法安全保存关键词",
+                        "field": "keyword_reply_entries",
+                    })
+
             if self._persona_service is not None:
                 try:
-                    await self._persona_service.update_bot_config(bot_id, body.data)
+                    if keyword_editor_requested or activation_requested:
+                        options = {}
+                        if keyword_editor_requested:
+                            options.update(keyword_reply_entries=body.keyword_reply_entries,
+                                           keyword_reply_baseline=body.keyword_reply_baseline)
+                        if activation_requested:
+                            options["keyword_reply_activation"] = body.keyword_reply_activation
+                        saved = await self._persona_service.update_bot_config_with_snapshot(
+                            bot_id, body.data, **options,
+                        )
+                        cfg = saved.config
+                    else:
+                        # Keep the legacy two-argument delegation contract.
+                        await self._persona_service.update_bot_config(bot_id, body.data)
+                except KeywordReplyConflictError as exc:
+                    raise HTTPException(status_code=409, detail=exc.detail) from exc
+                except KeywordReplyEditorError as exc:
+                    raise HTTPException(status_code=400, detail=exc.detail) from exc
+                except BotConfigNotFoundError as exc:
+                    raise HTTPException(status_code=404, detail=str(exc)) from exc
                 except ValueError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc))
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
                 logger.info(f"Web panel: bot {bot_id} config updated")
+                if keyword_editor_requested or activation_requested:
+                    result = {
+                        "status": "ok",
+                        "keyword_reply_editor": build_keyword_reply_editor(bot_id, cfg.keyword_replies),
+                    }
+                    # The runtime baseline covers the stored rules as well, so a
+                    # rules-only save must return the refreshed baseline. The
+                    # next activation request then compares against current data
+                    # instead of a baseline the client already replaced.
+                    if self._keyword_runtime is not None:
+                        result["keyword_reply_runtime"] = self._keyword_runtime.view(
+                            bot_id, cfg, saved.stored_keyword_replies_enabled,
+                        )
+                    else:
+                        result["keyword_reply_runtime"] = build_keyword_reply_runtime(
+                            bot_id, cfg, saved.stored_keyword_replies_enabled,
+                        )
+                    return result
                 return {"status": "ok"}
             # 兼容未注入服务的旧调用；正式入口始终经共享服务写配置。
             config_path = self._data_dir / "bots" / bot_id / "config.json"
             cfg = BotConfig.load(config_path)
+            if isinstance(cfg, BotConfig):
+                if not cfg.bot_id:
+                    raise HTTPException(status_code=404, detail="Bot 不存在")
+                if cfg.bot_id != bot_id:
+                    raise HTTPException(status_code=400, detail="Bot 配置身份不一致")
             data = body.data
-            for k, v in data.items():
-                if hasattr(cfg, k):
-                    setattr(cfg, k, v)
-            cfg.save(config_path)
+            allowed = set(BotConfig.__dataclass_fields__) - {
+                "bot_id", "persona", "keyword_replies_enabled",
+            }
+            for key, value in data.items():
+                if key in allowed:
+                    setattr(cfg, key, value)
+            if isinstance(cfg, BotConfig):
+                cfg.save(config_path, preserve_keyword_replies_enabled=True)
+            else:
+                # Keep compatibility with lightweight legacy test doubles/callers.
+                cfg.save(config_path)
 
             # Apply to live instance if connected
             if self._bot_manager:
@@ -1012,14 +1138,47 @@ class WebPanel:
                 "chat_provider": cfg.llm.chat_provider,
                 "vision_provider": cfg.llm.vision_provider,
                 "emotion_provider": cfg.llm.emotion_provider,
+                "fallback": cfg.llm.fallback.to_dict(),
             }
 
         @app.put("/api/providers")
         async def update_providers(request: Request, body: ConfigUpdateRequest):
             await _require_auth(request)
-            from mohobot.models.config import GlobalConfig, _normalize_providers
+            from mohobot.models.config import (
+                GlobalConfig, _normalize_providers, _normalize_llm_fallback,
+                _normalize_llm_fallback_scenarios, validate_llm_fallback_references,
+            )
             cfg = GlobalConfig.load(self._config_path)
             data = body.data or {}
+            check_references = "providers" in data
+            if "fallback" in data:
+                incoming = data["fallback"]
+                if not isinstance(incoming, dict):
+                    raise HTTPException(status_code=400, detail="fallback 必须是对象")
+                current = cfg.llm.fallback.to_dict()
+                if "scenarios" in incoming:
+                    try:
+                        current["scenarios"] = _normalize_llm_fallback_scenarios(incoming["scenarios"], strict=True)
+                    except ValueError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                    check_references = True
+                if "enabled" in incoming:
+                    enabled = incoming["enabled"]
+                    if type(enabled) is not bool:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="fallback.enabled 必须是布尔值",
+                        )
+                    current["enabled"] = enabled
+                if "cooldown_seconds" in incoming:
+                    cooldown = incoming["cooldown_seconds"]
+                    if type(cooldown) is not int or not 0 <= cooldown <= 86400:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="fallback.cooldown_seconds 必须是 0–86400 的整数",
+                        )
+                    current["cooldown_seconds"] = cooldown
+                cfg.llm.fallback = _normalize_llm_fallback(current)
             if "providers" in data:
                 incoming = data.get("providers")
                 if not isinstance(incoming, list):
@@ -1035,12 +1194,19 @@ class WebPanel:
                     old = current.get(str(item.get("id") or "")) or {}
                     if key in ("", self._MASK):
                         item["api_key"] = str(old.get("api_key") or "")
-                    # 前端行编辑器不维护 models; 未提交时保留原值,
-                    # 否则每次保存都会把 models 清空。
-                    if not item.get("models") and old.get("models"):
+                    # Legacy clients may omit models or send [] because their editor
+                    # did not expose the catalogue; preserve those values. New panel
+                    # payloads mark the field explicit so an intentional [] clears it.
+                    if item.get("models_explicit") is not True and not item.get("models") and old.get("models"):
                         item["models"] = list(old.get("models") or [])
+                    item.pop("models_explicit", None)
                     merged.append(item)
                 cfg.llm.providers = _normalize_providers(merged)
+            if check_references:
+                try:
+                    validate_llm_fallback_references(cfg.llm.fallback.scenarios, cfg.llm.providers)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
             for role in ("chat", "vision", "emotion"):
                 field = f"{role}_provider"
                 if field in data:

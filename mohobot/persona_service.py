@@ -12,14 +12,38 @@ import os
 import re
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Iterable
 
 from mohobot.file_store import _get_lock
 from mohobot.models.config import BotConfig
+from mohobot.services.keyword_editor import (
+    KeywordReplyEditorError,
+    validate_keyword_reply_baseline,
+    validate_keyword_reply_entries,
+)
+from mohobot.services.keyword_runtime import (
+    validate_active_keyword_replies,
+    validate_keyword_reply_activation,
+    validate_keyword_runtime_baseline,
+)
 
 DEFAULT_PERSONA_ID = "persona_001"
 DEFAULT_PERSONA_CONTENT = "你是 Mohobot，一个有用的 AI 助手。"
+_KEYWORD_REPLY_UNSET = object()
+
+
+@dataclass(frozen=True)
+class BotConfigUpdateSnapshot:
+    """Config and raw keyword switch from one completed save transaction."""
+
+    config: BotConfig
+    stored_keyword_replies_enabled: object
+
+
+class BotConfigNotFoundError(ValueError):
+    """The requested bot config does not exist."""
 
 
 class PersonaNotFoundError(ValueError):
@@ -161,7 +185,7 @@ class PersonaService:
                     stream.flush()
                     os.fsync(stream.fileno())
             cfg.persona = ""
-            cfg.save(path)
+            cfg.save(path, preserve_keyword_replies_enabled=True)
             instance = self._bot_manager.get(bot_id)
             if instance is not None:
                 instance.config = cfg
@@ -304,7 +328,7 @@ class PersonaService:
         bot_id = self._safe_component(bot_id, "bot_id")
         path = self._bot_manager._bot_config_path(bot_id)
         if not path.is_file():
-            raise ValueError("bot不存在")
+            raise BotConfigNotFoundError("bot不存在")
         cfg = self._bot_manager.load_bot_config(bot_id)
         if cfg.bot_id != bot_id:
             raise ValueError("bot配置身份不一致")
@@ -319,32 +343,152 @@ class PersonaService:
             session_id = self._safe_component(session_id, "session_id")
         return cfg, user_id, session_id
 
-    async def update_bot_config(self, bot_id: str, data: dict) -> BotConfig:
+    async def update_bot_config(
+        self,
+        bot_id: str,
+        data: dict,
+        *,
+        keyword_reply_entries=_KEYWORD_REPLY_UNSET,
+        keyword_reply_baseline=_KEYWORD_REPLY_UNSET,
+        keyword_reply_activation=_KEYWORD_REPLY_UNSET,
+    ) -> BotConfig:
+        snapshot = await self.update_bot_config_with_snapshot(
+            bot_id, data,
+            keyword_reply_entries=keyword_reply_entries,
+            keyword_reply_baseline=keyword_reply_baseline,
+            keyword_reply_activation=keyword_reply_activation,
+        )
+        return snapshot.config
+
+    async def update_bot_config_with_snapshot(
+        self,
+        bot_id: str,
+        data: dict,
+        *,
+        keyword_reply_entries=_KEYWORD_REPLY_UNSET,
+        keyword_reply_baseline=_KEYWORD_REPLY_UNSET,
+        keyword_reply_activation=_KEYWORD_REPLY_UNSET,
+    ) -> BotConfigUpdateSnapshot:
+        """Save and return the raw switch without a second, racy disk read."""
         async with self.lock:
-            cfg = self._bot(bot_id)
             if not isinstance(data, dict):
                 raise ValueError("bot配置必须是对象")
+            if "keyword_replies_enabled" in data:
+                raise KeywordReplyEditorError("请通过显式启用协议修改关键词开关", "keyword_reply_activation")
+            activation_requested = keyword_reply_activation is not _KEYWORD_REPLY_UNSET
+            if activation_requested:
+                validate_keyword_reply_activation(keyword_reply_activation)
             if "persona" in data:
                 raise ValueError("旧persona文本不可修改，请使用persona_id")
             if "bot_id" in data and data["bot_id"] != bot_id:
                 raise ValueError("bot_id不可修改")
-            allowed = set(cfg.to_dict()) - {"persona", "bot_id"}
-            self._require_persona(data.get("persona_id", cfg.persona_id or DEFAULT_PERSONA_ID))
+
+            keyword_editor_requested = (
+                keyword_reply_entries is not _KEYWORD_REPLY_UNSET
+                or keyword_reply_baseline is not _KEYWORD_REPLY_UNSET
+            )
+            if keyword_editor_requested and "keyword_replies" in data:
+                raise KeywordReplyEditorError(
+                    "请勿同时提交旧版关键词配置",
+                    "keyword_reply_entries",
+                )
+
+            bot_id = self._safe_component(bot_id, "bot_id")
             path = self._bot_manager._bot_config_path(bot_id)
             async with _get_lock(str(path.absolute())):
-                # Reload after acquiring the path lock, retaining unknown-key ignore.
+                # Reload both the typed config and raw root fields under the same
+                # file lock used by the atomic replace below.
                 cfg = self._bot(bot_id)
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("bot配置必须是JSON对象")
+                if raw.get("bot_id", "") != bot_id:
+                    raise ValueError("bot配置身份不一致")
+
+                current_keyword_replies = raw.get(
+                    "keyword_replies", cfg.keyword_replies
+                )
+                current_enabled = raw.get("keyword_replies_enabled", False)
+                replacement_enabled = cfg.keyword_replies_enabled
+                if activation_requested:
+                    replacement_enabled = validate_keyword_runtime_baseline(
+                        bot_id, current_keyword_replies, current_enabled,
+                        keyword_reply_activation,
+                    )
+                replacement_keywords = None
+                if keyword_editor_requested:
+                    validate_keyword_reply_baseline(
+                        bot_id,
+                        current_keyword_replies,
+                        keyword_reply_baseline,
+                    )
+                    replacement_keywords = validate_keyword_reply_entries(
+                        keyword_reply_entries,
+                        current_keyword_replies,
+                    )
+
+                before = cfg.to_dict()
+                allowed = set(before) - {"persona", "bot_id"}
                 for key, value in data.items():
                     if key in allowed:
                         setattr(cfg, key, value)
                 cfg.persona_id = cfg.persona_id or DEFAULT_PERSONA_ID
                 self._require_persona(cfg.persona_id)
-                cfg.save(path)
+                if keyword_editor_requested:
+                    cfg.keyword_replies = replacement_keywords
+                if activation_requested:
+                    cfg.keyword_replies_enabled = replacement_enabled
+                if cfg.keyword_replies_enabled is True and (
+                    activation_requested or keyword_editor_requested or "keyword_replies" in data
+                ):
+                    validate_active_keyword_replies(cfg.keyword_replies)
+
+                after = cfg.to_dict()
+                before_keywords = before.get("keyword_replies")
+                after_keywords = after.get("keyword_replies")
+                keyword_order_changed = (
+                    isinstance(before_keywords, dict)
+                    and isinstance(after_keywords, dict)
+                    and list(before_keywords.items()) != list(after_keywords.items())
+                )
+                activation_changed = activation_requested and (
+                    type(current_enabled) is not bool
+                    or current_enabled != replacement_enabled
+                )
+                has_changes = before != after or keyword_order_changed or activation_changed
+
+                if has_changes:
+                    # Preserve unknown root fields. Ordinary config saves do not
+                    # rewrite the keyword snapshot, including malformed legacy data.
+                    persisted = {**raw, **after}
+                    if not keyword_editor_requested and "keyword_replies" not in data:
+                        if "keyword_replies" in raw:
+                            persisted["keyword_replies"] = raw["keyword_replies"]
+                        else:
+                            persisted.pop("keyword_replies", None)
+                    if not activation_requested:
+                        if "keyword_replies_enabled" in raw:
+                            persisted["keyword_replies_enabled"] = raw["keyword_replies_enabled"]
+                        else:
+                            persisted.pop("keyword_replies_enabled", None)
+                    _atomic_json(path, persisted)
+
+                # Publish only after validation and a successful replace (or a
+                # validated no-op); failed filesystem operations leave live state
+                # untouched.
                 instance = self._bot_manager.get(bot_id)
                 if instance is not None:
                     instance.config = cfg
-            self.invalidate_references()
-            return cfg
+                snapshot = BotConfigUpdateSnapshot(
+                    config=cfg,
+                    stored_keyword_replies_enabled=copy.deepcopy(
+                        replacement_enabled if activation_requested else current_enabled
+                    ),
+                )
+
+            if has_changes:
+                self.invalidate_references()
+            return snapshot
 
     def resolve_bot(self, bot_config: BotConfig) -> dict:
         return self.resolve(bot_config)
