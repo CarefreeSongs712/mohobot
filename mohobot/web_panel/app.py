@@ -1708,6 +1708,17 @@ class WebPanel:
 
         # ── 5. Conversations (对话数据) ──────────────────────
 
+        def _validate_context_route(
+            bot_id: str, chat_type: str, chat_id: str, session_id: str | None = None,
+        ) -> None:
+            self._safe_id(bot_id, "bot_id")
+            if chat_type not in ("private", "group"):
+                raise HTTPException(status_code=400, detail="chat_type 无效")
+            if not re.fullmatch(r"[0-9]+", chat_id):
+                raise HTTPException(status_code=400, detail="chat_id 无效")
+            if session_id is not None:
+                self._safe_id(session_id, "session_id")
+
         @app.get("/api/contexts")
         async def list_chats(request: Request):
             await _require_auth(request)
@@ -1725,6 +1736,7 @@ class WebPanel:
             bot_id: str, chat_type: str, chat_id: str, request: Request,
         ):
             await _require_auth(request)
+            _validate_context_route(bot_id, chat_type, chat_id)
             if not self._context_manager:
                 return {"sessions": []}
             sessions = await self._context_manager.list_sessions(bot_id, chat_type, chat_id)
@@ -1736,6 +1748,7 @@ class WebPanel:
             bot_id: str, chat_type: str, chat_id: str, session_id: str, request: Request,
         ):
             await _require_auth(request)
+            _validate_context_route(bot_id, chat_type, chat_id, session_id)
             if not self._context_manager:
                 return None
             session = await self._context_manager.get_session(
@@ -1770,6 +1783,7 @@ class WebPanel:
             body: SessionCreateRequest,
         ):
             await _require_auth(request)
+            _validate_context_route(bot_id, chat_type, chat_id)
             if not self._context_manager:
                 raise HTTPException(status_code=500, detail="会话管理器不可用")
             sid = await self._context_manager.create_session(
@@ -1782,6 +1796,7 @@ class WebPanel:
             bot_id: str, chat_type: str, chat_id: str, session_id: str, request: Request,
         ):
             await _require_auth(request)
+            _validate_context_route(bot_id, chat_type, chat_id, session_id)
             if not self._context_manager:
                 raise HTTPException(status_code=500, detail="会话管理器不可用")
             try:
@@ -1802,6 +1817,7 @@ class WebPanel:
             bot_id: str, chat_type: str, chat_id: str, session_id: str, request: Request,
         ):
             await _require_auth(request)
+            _validate_context_route(bot_id, chat_type, chat_id, session_id)
             if not self._context_manager:
                 raise HTTPException(status_code=500, detail="会话管理器不可用")
             ok = await self._context_manager.reset_session(
@@ -1817,6 +1833,7 @@ class WebPanel:
             request: Request, body: MessageUpdateRequest,
         ):
             await _require_auth(request)
+            _validate_context_route(bot_id, chat_type, chat_id, session_id)
             if not self._context_manager:
                 raise HTTPException(status_code=500, detail="会话管理器不可用")
             ok = await self._context_manager.update_message(

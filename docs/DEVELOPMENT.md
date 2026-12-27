@@ -375,6 +375,8 @@ data/contexts/{bot_id}/
 
 群聊固定 `main.json`；私聊一个用户可有多个会话，由 `session_index.json` 索引。
 
+**路径参数契约**：`bot_id` 与 `session_id` 只能包含 ASCII 字母、数字、`_`、`-`（1–128 字符）；`chat_type` 只能是 `private`/`group`；`chat_id` 只能是十进制数字。面板路由和 `ContextManager` 在生成锁或文件路径前都执行同一类校验，非法值直接拒绝，不能借助 `..`、分隔符或任意目录名访问 contexts。
+
 context 文件是**扁平 JSON 数组**，元素形如：
 
 ```json

@@ -458,48 +458,48 @@ async def test_clear_and_reset_advance_generation(tmp_path):
     cm = ContextManager(data_dir=str(tmp_path / "data"))
 
     # 私聊 clear
-    cap = await cm.capture_session("bot_x", "private", "u1")
+    cap = await cm.capture_session("bot_x", "private", "1001")
     assert await cm.append_context(
-        "bot_x", "private", "u1", [{"role": "user", "content": "a"}],
+        "bot_x", "private", "1001", [{"role": "user", "content": "a"}],
         session_id=cap["id"], generation=cap["generation"]) is True
-    await cm.clear_context("bot_x", "private", "u1")
+    await cm.clear_context("bot_x", "private", "1001")
     assert await cm.append_context(
-        "bot_x", "private", "u1", [{"role": "user", "content": "stale"}],
+        "bot_x", "private", "1001", [{"role": "user", "content": "stale"}],
         session_id=cap["id"], generation=cap["generation"]) is False
-    assert await cm.load_context("bot_x", "private", "u1") == []
-    cap2 = await cm.capture_session("bot_x", "private", "u1")
+    assert await cm.load_context("bot_x", "private", "1001") == []
+    cap2 = await cm.capture_session("bot_x", "private", "1001")
     assert cap2["generation"] != cap["generation"]
 
     # 私聊 reset
     assert await cm.append_context(
-        "bot_x", "private", "u1", [{"role": "user", "content": "b"}],
+        "bot_x", "private", "1001", [{"role": "user", "content": "b"}],
         session_id=cap2["id"], generation=cap2["generation"]) is True
-    cap_before_reset = await cm.capture_session("bot_x", "private", "u1")
-    assert await cm.reset_session("bot_x", "private", "u1", cap_before_reset["id"]) is True
+    cap_before_reset = await cm.capture_session("bot_x", "private", "1001")
+    assert await cm.reset_session("bot_x", "private", "1001", cap_before_reset["id"]) is True
     assert await cm.append_context(
-        "bot_x", "private", "u1", [{"role": "user", "content": "stale"}],
+        "bot_x", "private", "1001", [{"role": "user", "content": "stale"}],
         session_id=cap_before_reset["id"],
         generation=cap_before_reset["generation"]) is False
-    cap3 = await cm.capture_session("bot_x", "private", "u1")
+    cap3 = await cm.capture_session("bot_x", "private", "1001")
     assert cap3["generation"] != cap_before_reset["generation"]
 
     # 群聊 clear / reset
-    gcap = await cm.capture_session("bot_x", "group", "g1")
+    gcap = await cm.capture_session("bot_x", "group", "2001")
     assert gcap["generation"] == "group-main"
     assert await cm.append_context(
-        "bot_x", "group", "g1", [{"role": "user", "content": "g"}],
+        "bot_x", "group", "2001", [{"role": "user", "content": "g"}],
         session_id=gcap["id"], generation=gcap["generation"]) is True
-    await cm.clear_context("bot_x", "group", "g1")
+    await cm.clear_context("bot_x", "group", "2001")
     assert await cm.append_context(
-        "bot_x", "group", "g1", [{"role": "user", "content": "stale"}],
+        "bot_x", "group", "2001", [{"role": "user", "content": "stale"}],
         session_id=gcap["id"], generation=gcap["generation"]) is False
-    gcap2 = await cm.capture_session("bot_x", "group", "g1")
+    gcap2 = await cm.capture_session("bot_x", "group", "2001")
     assert gcap2["generation"] not in ("group-main", gcap["generation"])
-    assert await cm.reset_session("bot_x", "group", "g1", "main") is True
+    assert await cm.reset_session("bot_x", "group", "2001", "main") is True
     assert await cm.append_context(
-        "bot_x", "group", "g1", [{"role": "user", "content": "stale"}],
+        "bot_x", "group", "2001", [{"role": "user", "content": "stale"}],
         session_id=gcap2["id"], generation=gcap2["generation"]) is False
-    gcap3 = await cm.capture_session("bot_x", "group", "g1")
+    gcap3 = await cm.capture_session("bot_x", "group", "2001")
     assert gcap3["generation"] != gcap2["generation"]
 
 
@@ -558,9 +558,9 @@ async def test_delete_session_unlink_failure_rolls_back(tmp_path):
 
     data_dir = tmp_path / "data"
     cm = ContextManager(data_dir=str(data_dir))
-    await cm.create_session("bot_x", "private", "u1", "第一")
-    sid = await cm.create_session("bot_x", "private", "u1", "第二")
-    chat_dir = data_dir / "contexts" / "bot_x" / "private" / "u1"
+    await cm.create_session("bot_x", "private", "1001", "第一")
+    sid = await cm.create_session("bot_x", "private", "1001", "第二")
+    chat_dir = data_dir / "contexts" / "bot_x" / "private" / "1001"
     session_path = chat_dir / f"{sid}.json"
     index_path = chat_dir / "session_index.json"
     kept = [{"role": "user", "content": "keep"}]
@@ -577,7 +577,7 @@ async def test_delete_session_unlink_failure_rolls_back(tmp_path):
 
     with _patch_attr(Path, "unlink", failing_unlink):
         with pytest.raises(OSError) as excinfo:
-            await cm.delete_session("bot_x", "private", "u1", sid)
+            await cm.delete_session("bot_x", "private", "1001", sid)
     assert "重试" in str(excinfo.value)
     assert calls["failed"] == 1
     index = json.loads(index_path.read_text(encoding="utf-8"))
@@ -586,7 +586,7 @@ async def test_delete_session_unlink_failure_rolls_back(tmp_path):
     assert json.loads(session_path.read_text(encoding="utf-8")) == kept
     assert not [p for p in chat_dir.iterdir() if ".deleting-" in p.name]
 
-    assert await cm.delete_session("bot_x", "private", "u1", sid) is True
+    assert await cm.delete_session("bot_x", "private", "1001", sid) is True
     index = json.loads(index_path.read_text(encoding="utf-8"))
     assert sid not in [s["id"] for s in index["sessions"]]
     assert not session_path.exists()
@@ -597,8 +597,8 @@ async def test_delete_endpoint_returns_409_and_retry_succeeds(tmp_path):
 
     data_dir = tmp_path / "data"
     cm = ContextManager(data_dir=str(data_dir))
-    await cm.create_session("bot_x", "private", "u1", "第一")
-    sid = await cm.create_session("bot_x", "private", "u1", "第二")
+    await cm.create_session("bot_x", "private", "1001", "第一")
+    sid = await cm.create_session("bot_x", "private", "1001", "第二")
     panel, _ = _build_panel(tmp_path, context_manager=cm)
 
     real_unlink = Path.unlink
@@ -612,14 +612,14 @@ async def test_delete_endpoint_returns_409_and_retry_succeeds(tmp_path):
         auth = await _login(client)
         with _patch_attr(Path, "unlink", failing_unlink):
             r = await client.delete(
-                f"/api/contexts/bot_x/private/u1/session/{sid}", headers=auth)
+                f"/api/contexts/bot_x/private/1001/session/{sid}", headers=auth)
         assert r.status_code == 409, r.text
         assert "重试" in r.json()["detail"]
         r = await client.delete(
-            f"/api/contexts/bot_x/private/u1/session/{sid}", headers=auth)
+            f"/api/contexts/bot_x/private/1001/session/{sid}", headers=auth)
         assert r.status_code == 200, r.text
         index = json.loads(
-            (data_dir / "contexts/bot_x/private/u1/session_index.json").read_text(
+            (data_dir / "contexts/bot_x/private/1001/session_index.json").read_text(
                 encoding="utf-8"))
         assert sid not in [s["id"] for s in index["sessions"]]
 

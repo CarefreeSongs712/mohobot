@@ -29,9 +29,33 @@ from loguru import logger
 from mohobot.file_store import _get_lock, json_read, json_update, json_write
 
 
+_SAFE_CONTEXT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+_CHAT_ID_RE = re.compile(r"[0-9]+\Z")
+
+
+def _validate_context_id(value: str, label: str) -> str:
+    if not isinstance(value, str) or not _SAFE_CONTEXT_ID.fullmatch(value):
+        raise ValueError(f"{label} 无效")
+    return value
+
+
+def _validate_context_ids(bot_id, chat_type, chat_id) -> None:
+    """Reject path-bearing IDs before locks or filesystem paths are derived."""
+    _validate_context_id(bot_id, "bot_id")
+    if chat_type not in ("private", "group"):
+        raise ValueError("chat_type 无效")
+    if not isinstance(chat_id, str) or not _CHAT_ID_RE.fullmatch(chat_id):
+        raise ValueError("chat_id 无效")
+
+
+def _validate_session_id(session_id: str) -> str:
+    return _validate_context_id(session_id, "session_id")
+
+
 def _chat_locked(method):
     @wraps(method)
     async def locked(self, bot_id, chat_type, chat_id, *args, **kwargs):
+        _validate_context_ids(bot_id, chat_type, chat_id)
         async with self.maintenance_lock, self.chat_lock(bot_id, chat_type, chat_id):
             return await method(self, bot_id, chat_type, chat_id, *args, **kwargs)
     return locked
@@ -136,15 +160,24 @@ class ContextManager:
         """周期时间压缩间隔(分钟, 后台任务每周期读取, 热生效)。"""
         return self._sweep_interval_minutes
 
+    def _context_root(self, bot_id: str) -> Path:
+        _validate_context_id(bot_id, "bot_id")
+        return Path(self._data_dir) / "contexts" / bot_id
+
     def _context_base(self, bot_id: str, chat_type: str) -> Path:
-        return Path(self._data_dir) / "contexts" / bot_id / chat_type
+        if chat_type not in ("private", "group"):
+            raise ValueError("chat_type 无效")
+        return self._context_root(bot_id) / chat_type
 
     def _session_index_path(self, bot_id: str, chat_type: str, chat_id: str) -> Path:
+        _validate_context_ids(bot_id, chat_type, chat_id)
         return self._context_base(bot_id, chat_type) / chat_id / "session_index.json"
 
     def _session_file_path(
         self, bot_id: str, chat_type: str, chat_id: str, session_id: str
     ) -> Path:
+        _validate_context_ids(bot_id, chat_type, chat_id)
+        _validate_session_id(session_id)
         return self._context_base(bot_id, chat_type) / chat_id / f"{session_id}.json"
 
     def chat_lock(self, bot_id: str, chat_type: str, chat_id: str):
@@ -178,7 +211,7 @@ class ContextManager:
         seen = set()
         for session in data["sessions"]:
             if (not isinstance(session, dict) or not isinstance(session.get("id"), str)
-                    or not re.fullmatch(r"[A-Za-z0-9_-]+", session["id"])):
+                    or not _SAFE_CONTEXT_ID.fullmatch(session["id"])):
                 raise ValueError("会话索引含非法会话")
             if session["id"] in seen:
                 raise ValueError("会话索引含重复ID")
@@ -228,6 +261,7 @@ class ContextManager:
         除了磁盘上仍存在的群聊目录, 还要覆盖只在内存中捕获过、目录已被清理的
         会话: 用 (bot_id, "") 作为该 bot 的默认 generation 兜底。
         """
+        _validate_context_id(bot_id, "bot_id")
         default = uuid.uuid4().hex
         self._group_generations[(bot_id, "")] = default
         for key in list(self._group_generations):
@@ -241,6 +275,9 @@ class ContextManager:
                 self._group_generations[(bot_id, chat_dir.name)] = uuid.uuid4().hex
 
     async def _metadata_unlocked(self, bot_id, chat_type, chat_id, session_id=None, generation=None, *, create=False):
+        _validate_context_ids(bot_id, chat_type, chat_id)
+        if session_id is not None:
+            _validate_session_id(session_id)
         if chat_type == "group":
             current_generation = self._group_generation(bot_id, chat_id)
             if session_id not in (None, "main"):
@@ -266,11 +303,14 @@ class ContextManager:
         return {key: metadata[key] for key in ("id", "generation", "persona_id")}
 
     async def get_private_session_metadata(self, bot_id: str, user_id: str, session_id: str) -> dict | None:
+        _validate_context_ids(bot_id, "private", user_id)
+        self._session_file_path(bot_id, "private", user_id, session_id)
         async with self.maintenance_lock, self.chat_lock(bot_id, "private", user_id):
             return await self._metadata_unlocked(bot_id, "private", user_id, session_id)
 
     @_chat_locked
     async def set_session_persona(self, bot_id: str, chat_type: str, chat_id: str, session_id: str, persona_id: str, *, expected_generation=None, require_active=False, deadline=None, clock=None) -> dict:
+        _validate_session_id(session_id)
         if chat_type != "private":
             raise ValueError("只有私聊会话允许覆盖人设")
         index = await self._read_index_unlocked(bot_id, chat_type, chat_id)
@@ -318,6 +358,8 @@ class ContextManager:
         read credential: deleted session IDs can be reused. Revalidate under
         the chat lock before reading, just as the append path does.
         """
+        if session_id is not None:
+            _validate_session_id(session_id)
         if validated_session is not None:
             metadata = dict(validated_session)
             if session_id is not None and metadata.get("id") != session_id:
@@ -352,9 +394,11 @@ class ContextManager:
         before write-back, so a stale snapshot cannot resurrect or corrupt a
         cleared/reset/deleted session (issue #137).
         """
+        snapshot = validated_session or {}
+        target_session_id = session_id if session_id is not None else snapshot.get("id")
+        if target_session_id is not None:
+            _validate_session_id(target_session_id)
         async with self.maintenance_lock, self.chat_lock(bot_id, chat_type, chat_id):
-            snapshot = validated_session or {}
-            target_session_id = session_id if session_id is not None else snapshot.get("id")
             target_generation = generation if generation is not None else snapshot.get("generation")
             metadata = await self._metadata_unlocked(
                 bot_id, chat_type, chat_id, target_session_id, target_generation,
@@ -689,6 +733,7 @@ class ContextManager:
         self, bot_id: str, chat_type: str, chat_id: str, session_id: str
     ) -> bool:
         """Switch to an existing session. Returns True on success."""
+        _validate_session_id(session_id)
         if chat_type == "group":
             return session_id == "main"
 
@@ -708,6 +753,7 @@ class ContextManager:
         self, bot_id: str, chat_type: str, chat_id: str, session_id: str
     ) -> bool:
         """Delete a session. Cannot delete the last session or 'sess_main'."""
+        _validate_session_id(session_id)
         if chat_type == "group":
             return False
 
@@ -777,7 +823,7 @@ class ContextManager:
 
     async def list_chats(self, bot_id: str) -> list[dict[str, Any]]:
         """List all chats (private users + groups) for a bot, with session counts."""
-        base = self._context_base(bot_id, "")
+        base = self._context_root(bot_id)
         if not base.exists():
             return []
         result: list[dict[str, Any]] = []
@@ -789,6 +835,11 @@ class ContextManager:
                 if not chat_dir.is_dir():
                     continue
                 chat_id = chat_dir.name
+                if not _CHAT_ID_RE.fullmatch(chat_id):
+                    logger.warning(
+                        f"跳过非法历史上下文目录: {chat_type}:{chat_id}"
+                    )
+                    continue
                 sessions = await self.list_sessions(bot_id, chat_type, chat_id)
                 result.append({
                     "chat_type": chat_type,
@@ -802,6 +853,8 @@ class ContextManager:
         self, bot_id: str, chat_type: str, chat_id: str, session_id: str | None = None
     ) -> dict[str, Any] | None:
         """Get a session's messages plus metadata. session_id=None → active session."""
+        if session_id is not None:
+            _validate_session_id(session_id)
         if chat_type == "group":
             session_id = "main"
         else:
@@ -839,6 +892,7 @@ class ContextManager:
         session_id: str, index: int, content: str, role: str | None = None,
     ) -> bool:
         """Edit a single message in a session. Returns True on success."""
+        _validate_session_id(session_id)
         if await self._metadata_unlocked(bot_id, chat_type, chat_id, session_id) is None:
             return False
         path = self._session_file_path(bot_id, chat_type, chat_id, session_id)
@@ -859,6 +913,7 @@ class ContextManager:
 
         与 clear_context 一样推进 generation: 被重置会话的在途回复不得写回。
         """
+        _validate_session_id(session_id)
         if await self._metadata_unlocked(bot_id, chat_type, chat_id, session_id) is None:
             return False
         path = self._session_file_path(bot_id, chat_type, chat_id, session_id)

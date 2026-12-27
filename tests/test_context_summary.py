@@ -72,14 +72,14 @@ async def test_trim_40_remove_15_with_summary():
             )
             # 39 轮: 不触发
             for i in range(39):
-                await mgr.append_context("bot_001", "group", "g1", mk_round(i))
-            path = Path(td) / "contexts/bot_001/group/g1/main.json"
+                await mgr.append_context("bot_001", "group", "2001", mk_round(i))
+            path = Path(td) / "contexts/bot_001/group/2001/main.json"
             ctx = await json_read(path)
             assert len(ctx) == 78 and count_rounds(ctx) == 39
             assert summarizer.calls == []  # 未触发总结
 
             # 第 40 轮: 触发压缩(39→40)
-            await mgr.append_context("bot_001", "group", "g1", mk_round(39))
+            await mgr.append_context("bot_001", "group", "2001", mk_round(39))
             ctx = await json_read(path)
 
             # 总结块在最前
@@ -111,8 +111,8 @@ async def test_summary_failure_falls_back_to_trim():
                 trim_at_rounds=4, trim_remove_rounds=2,
             )
             for i in range(4):
-                await mgr.append_context("bot_001", "group", "g1", mk_round(i))
-            path = Path(td) / "contexts/bot_001/group/g1/main.json"
+                await mgr.append_context("bot_001", "group", "2001", mk_round(i))
+            path = Path(td) / "contexts/bot_001/group/2001/main.json"
             ctx = await json_read(path)
             assert all(e.get("role") != "summary" for e in ctx)
             assert len(ctx) == 4  # 2 轮(4 条)被直接裁剪, 剩第 3-4 轮
@@ -132,13 +132,13 @@ async def test_summary_block_joins_next_compaction():
             )
             # 4 轮 → 压缩1: 总结块+2轮
             for i in range(4):
-                await mgr.append_context("bot_001", "group", "g1", mk_round(i))
-            path = Path(td) / "contexts/bot_001/group/g1/main.json"
+                await mgr.append_context("bot_001", "group", "2001", mk_round(i))
+            path = Path(td) / "contexts/bot_001/group/2001/main.json"
             ctx = await json_read(path)
             assert ctx[0]["role"] == "summary" and count_rounds(ctx) == 3
 
             # 再 1 轮(总计 3+1=4 ≥ 4) → 压缩2: 总结块(1轮)+第3轮(1轮) 被再总结
-            await mgr.append_context("bot_001", "group", "g1", mk_round(4))
+            await mgr.append_context("bot_001", "group", "2001", mk_round(4))
             ctx = await json_read(path)
             assert count_rounds(ctx) == 3  # 新总结块 + 第 5 轮 + 第 4 轮
             assert ctx[0]["role"] == "summary" and ctx[0]["content"] == "新总结"
@@ -163,12 +163,12 @@ async def test_compact_skips_if_head_changed():
                 trim_at_rounds=4, trim_remove_rounds=2,
             )
             for i in range(4):
-                await mgr.append_context("bot_001", "group", "g1", mk_round(i))
-            path = Path(td) / "contexts/bot_001/group/g1/main.json"
+                await mgr.append_context("bot_001", "group", "2001", mk_round(i))
+            path = Path(td) / "contexts/bot_001/group/2001/main.json"
             ctx = await json_read(path)
 
             # 模拟: 另一个协程在总结期间改写了文件(清空)
-            await mgr.clear_context("bot_001", "group", "g1")
+            await mgr.clear_context("bot_001", "group", "2001")
             # 用旧 context 触发 _compact → 头部不匹配 → 跳过, 不丢数据
             await mgr._compact(path, ctx)
             final = await json_read(path)
@@ -187,8 +187,8 @@ async def test_summary_disabled_trims_only():
                 trim_at_rounds=4, trim_remove_rounds=2,
             )
             for i in range(4):
-                await mgr.append_context("bot_001", "group", "g1", mk_round(i))
-            path = Path(td) / "contexts/bot_001/group/g1/main.json"
+                await mgr.append_context("bot_001", "group", "2001", mk_round(i))
+            path = Path(td) / "contexts/bot_001/group/2001/main.json"
             ctx = await json_read(path)
             assert summarizer.calls == []      # 未调用 AI
             assert len(ctx) == 4               # 直接裁剪 2 轮
@@ -209,10 +209,10 @@ async def test_round_trigger_union_with_old_prefix():
             now = int(time.time())
             old = now - 5 * 3600  # 5h 前(默认 age=3h → 旧对话)
             for i in range(6):
-                await mgr.append_context("bot_001", "group", "g1", mk_round(i, old + i))
+                await mgr.append_context("bot_001", "group", "2001", mk_round(i, old + i))
             for i in range(6, 12):
-                await mgr.append_context("bot_001", "group", "g1", mk_round(i, now + i))
-            path = Path(td) / "contexts/bot_001/group/g1/main.json"
+                await mgr.append_context("bot_001", "group", "2001", mk_round(i, now + i))
+            path = Path(td) / "contexts/bot_001/group/2001/main.json"
             ctx = await json_read(path)
             # 满 12 轮触发: 旧前缀(6 轮=12 条)比最早 4 轮(8 条)长 → 6 轮全被收走
             assert ctx[0]["role"] == "summary"
@@ -237,9 +237,9 @@ async def test_sweep_first_compression_all_old():
             mgr = ContextManager(data_dir=td, summarizer=summarizer)
             old = int(time.time()) - 4 * 3600  # 4h 前
             for i in range(5):
-                await mgr.append_context("bot_001", "group", "g1", mk_round(i, old + i))
-            done = await mgr.sweep_context("bot_001", "group", "g1")
-            path = Path(td) / "contexts/bot_001/group/g1/main.json"
+                await mgr.append_context("bot_001", "group", "2001", mk_round(i, old + i))
+            done = await mgr.sweep_context("bot_001", "group", "2001")
+            path = Path(td) / "contexts/bot_001/group/2001/main.json"
             ctx = await json_read(path)
             assert done is True
             assert len(summarizer.calls) == 1
@@ -255,9 +255,9 @@ async def test_sweep_skips_when_nothing_old():
             summarizer = FakeSummarizer()
             mgr = ContextManager(data_dir=td, summarizer=summarizer)
             for i in range(3):
-                await mgr.append_context("bot_001", "group", "g1", mk_round(i))
-            done = await mgr.sweep_context("bot_001", "group", "g1")
-            path = Path(td) / "contexts/bot_001/group/g1/main.json"
+                await mgr.append_context("bot_001", "group", "2001", mk_round(i))
+            done = await mgr.sweep_context("bot_001", "group", "2001")
+            path = Path(td) / "contexts/bot_001/group/2001/main.json"
             ctx = await json_read(path)
             assert done is False
             assert summarizer.calls == []
@@ -273,24 +273,24 @@ async def test_sweep_day_gate_after_first_compression():
             mgr = ContextManager(data_dir=td, summarizer=summarizer)
             old = int(time.time()) - 30 * 3600  # 30h 前
             for i in range(3):
-                await mgr.append_context("bot_001", "group", "g1", mk_round(i, old + i))
+                await mgr.append_context("bot_001", "group", "2001", mk_round(i, old + i))
             # 第一次: 从未压缩过 → 立即压
-            assert await mgr.sweep_context("bot_001", "group", "g1") is True
+            assert await mgr.sweep_context("bot_001", "group", "2001") is True
             assert len(summarizer.calls) == 1
 
             # 又有 4h 前的新内容(距上次压缩不足 1 天, 总轮数 < 40) → day-gate 拦截
             older = int(time.time()) - 4 * 3600
-            await mgr.append_context("bot_001", "group", "g1", mk_round(10, older))
-            await mgr.append_context("bot_001", "group", "g1", mk_round(11, older + 1))
-            assert await mgr.sweep_context("bot_001", "group", "g1") is False
+            await mgr.append_context("bot_001", "group", "2001", mk_round(10, older))
+            await mgr.append_context("bot_001", "group", "2001", mk_round(11, older + 1))
+            assert await mgr.sweep_context("bot_001", "group", "2001") is False
             assert len(summarizer.calls) == 1  # 未触发总结
 
             # 回拨上次压缩时间戳到 25h 前(模拟已隔一天) → 再次压缩
-            path = Path(td) / "contexts/bot_001/group/g1/main.json"
+            path = Path(td) / "contexts/bot_001/group/2001/main.json"
             ctx = await json_read(path)
             ctx[0]["timestamp"] = int(time.time()) - 25 * 3600
             await json_write(path, ctx)
-            assert await mgr.sweep_context("bot_001", "group", "g1") is True
+            assert await mgr.sweep_context("bot_001", "group", "2001") is True
             assert len(summarizer.calls) == 2
             # 第二次总结把旧总结块也一并再总结
             second_head = summarizer.calls[1]
@@ -308,9 +308,9 @@ async def test_sweep_summarize_failure_keeps_data():
             mgr = ContextManager(data_dir=td, summarizer=broken)
             old = int(time.time()) - 4 * 3600
             for i in range(3):
-                await mgr.append_context("bot_001", "group", "g1", mk_round(i, old + i))
-            done = await mgr.sweep_context("bot_001", "group", "g1")
-            path = Path(td) / "contexts/bot_001/group/g1/main.json"
+                await mgr.append_context("bot_001", "group", "2001", mk_round(i, old + i))
+            done = await mgr.sweep_context("bot_001", "group", "2001")
+            path = Path(td) / "contexts/bot_001/group/2001/main.json"
             ctx = await json_read(path)
             assert done is False
             assert len(ctx) == 6  # 数据原样保留
@@ -325,26 +325,26 @@ async def test_sweep_all_sessions_scope():
             summarizer = FakeSummarizer()
             mgr = ContextManager(data_dir=td, summarizer=summarizer)
             old = int(time.time()) - 5 * 3600
-            # 群聊 g1: 旧对话
-            await mgr.append_context("bot_001", "group", "g1", mk_round(0, old))
-            # 私聊 u1 默认会话 sess_main: 旧对话(非活动)
-            await mgr.append_context("bot_001", "private", "u1", mk_round(1, old))
-            # 私聊 u1 新建会话并切换为活动 → 旧对话
-            await mgr.create_session("bot_001", "private", "u1", "历史")
-            await mgr.append_context("bot_001", "private", "u1", mk_round(2, old))
+            # 群聊 2001: 旧对话
+            await mgr.append_context("bot_001", "group", "2001", mk_round(0, old))
+            # 私聊 1001 默认会话 sess_main: 旧对话(非活动)
+            await mgr.append_context("bot_001", "private", "1001", mk_round(1, old))
+            # 私聊 1001 新建会话并切换为活动 → 旧对话
+            await mgr.create_session("bot_001", "private", "1001", "历史")
+            await mgr.append_context("bot_001", "private", "1001", mk_round(2, old))
 
             done = await mgr.sweep_all_sessions()
-            assert done == 2  # 群 g1 + 私聊活动会话(sess_002)
+            assert done == 2  # 群 2001 + 私聊活动会话(sess_002)
 
             base = Path(td) / "contexts/bot_001"
-            group_ctx = await json_read(base / "group/g1/main.json")
+            group_ctx = await json_read(base / "group/2001/main.json")
             assert group_ctx[0]["role"] == "summary"
-            sess_main = await json_read(base / "private/u1/sess_main.json")
+            sess_main = await json_read(base / "private/1001/sess_main.json")
             assert all(e.get("role") != "summary" for e in sess_main)  # 非活动不动
-            idx = await json_read(base / "private/u1/session_index.json")
+            idx = await json_read(base / "private/1001/session_index.json")
             active = idx.get("active")
             assert active != "sess_main"  # 活动会话是新创建的
-            active_ctx = await json_read(base / "private/u1" / f"{active}.json")
+            active_ctx = await json_read(base / "private/1001" / f"{active}.json")
             assert active_ctx[0]["role"] == "summary"
     await run()
 
@@ -359,9 +359,9 @@ async def test_sweep_disabled_does_nothing():
             )
             old = int(time.time()) - 4 * 3600
             for i in range(3):
-                await mgr.append_context("bot_001", "group", "g1", mk_round(i, old + i))
-            done = await mgr.sweep_context("bot_001", "group", "g1")
-            path = Path(td) / "contexts/bot_001/group/g1/main.json"
+                await mgr.append_context("bot_001", "group", "2001", mk_round(i, old + i))
+            done = await mgr.sweep_context("bot_001", "group", "2001")
+            path = Path(td) / "contexts/bot_001/group/2001/main.json"
             ctx = await json_read(path)
             assert done is False
             assert summarizer.calls == []
