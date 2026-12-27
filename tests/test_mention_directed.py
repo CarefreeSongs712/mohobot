@@ -1,10 +1,11 @@
 """群聊 @ 定向指令测试:
 
-规则: 群消息里 @ 了具体 bot 时, 指令只由被 @ 的 bot 执行。
-- @ 一只: 只有它执行, 其余静默(不抽签、不走插件观察钩子、不进 LLM)
+规则: 群消息开头 @ 了具体 QQ(包括其他框架的 bot 或普通成员)时, 指令只由被 @ 的 bot 执行。
+- @ 一只: 只有它执行, 其余静默(不抽签、插件观察钩子保留副作用但不消费、不进 LLM)
 - @ 多只: 被 @ 的每只都执行
 - @全体: 不算点名任何 bot, 维持原有抽签语义
 - 没有 @: 维持原有抽签语义(全局指令抽一只 / 普通指令全执行)
+- 指令正文里的 @ 参数(如 /ban @某人)不当作定向
 
 运行: python tests/test_mention_directed.py
 """
@@ -175,6 +176,20 @@ def test_extract_at_targets():
     assert extract_at_targets(None) == []
     assert extract_at_targets("[CQ:at,qq=]") == [], "空 qq 忽略"
     print("[1] extract_at_targets 解析 OK")
+
+
+def test_leading_at_targets():
+    """开头 @ 目标: 引用/图片/空白后可出现; 正文之后的 @ 视为参数。"""
+    reply = {"type": "reply", "data": {"id": "123"}}
+    image = {"type": "image", "data": {"file": "x.png"}}
+    msg = [reply, image, _at(111), _txt("  "), _at(222), _txt(" /help")]
+    ev = _event(msg, self_id=111)
+    assert MessageHandler._leading_at_targets(ev) == ["111", "222"]
+    ev_arg = _event([_txt("/ban "), _at(88888), _txt(" 1h")], self_id=111)
+    assert MessageHandler._leading_at_targets(ev_arg) == []
+    ev_all = _event([{"type": "at", "data": {"qq": "all"}}, _txt(" /help")], self_id=111)
+    assert MessageHandler._leading_at_targets(ev_all) == []
+    print("[12] 开头 @ 目标解析 OK")
 
 
 def test_bot_ids_for_qqs():
@@ -372,8 +387,8 @@ async def test_at_bot_bypasses_merged_reply():
         print("[8] @ 定向绕过合并回复 OK")
 
 
-async def test_mention_unknown_qq_does_not_restrict():
-    """@ 了非 bot 的 QQ 时, 不视为定向: 仍按原有抽签语义处理。"""
+async def test_mention_external_qq_restricts_command():
+    """@ 了 Mohobot 之外的 QQ(其他框架 bot/成员)时, 所有本框架 bot 都静默。"""
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         bm = _make_bot_manager(tmp)
@@ -391,13 +406,72 @@ async def test_mention_unknown_qq_does_not_restrict():
                     "message_type": "group", "message_id": 700 + i,
                     "group_id": GROUP_ID, "user_id": 9999, "message": msg,
                 })
-            # @ 的不是任何 bot → 不作定向限制, 走抽签(此处固定为 bot_001)
-            assert plugins.intercepted == ["bot_001"], (
-                f"@ 非 bot 应按抽签处理, 实际: {plugins.intercepted}"
+            assert plugins.intercepted == [], (
+                f"@ 外部 QQ 时本框架 bot 不应执行命令, 实际: {plugins.intercepted}"
             )
+            assert ws.sent == []
+            assert llm.calls == []
+            # 观察钩子仍运行保留活跃记录等副作用
+            assert sorted(plugins.observed) == ["bot_001", "bot_002"]
         finally:
             await handler.close()
-        print("[9] @ 非 bot QQ 不触发定向 OK")
+        print("[9] @ 外部 QQ 定向跳过命令 OK")
+
+
+async def test_external_mention_blocks_merged_and_observer_reply():
+    """开头 @ 外部 QQ 时, 合并回复/观察钩子消费/普通指令都不执行。"""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        bm = _make_bot_manager(tmp)
+        bm.pick_bot_for_group = lambda gid, mid=None: "bot_001"
+        ws, plugins, llm = _WS(bm), _Plugins(), _LLM()
+        plugins.observed_reply = "observer reply"
+        handler = _make_handler(tmp, ws, plugins, llm)
+        msg = [_at(88888), _txt(" 赞我")]
+        try:
+            for i, (bot_id, qq) in enumerate(
+                (("bot_001", 111), ("bot_002", 222))
+            ):
+                event = _event(msg, self_id=qq, mid=800 + i)
+                await handler.handle_event(bot_id, event, {
+                    "time": 1700000000, "self_id": qq, "post_type": "message",
+                    "message_type": "group", "message_id": 800 + i,
+                    "group_id": GROUP_ID, "user_id": 9999, "message": msg,
+                })
+            assert plugins.observed == ["bot_001", "bot_002"]
+            assert plugins.intercepted == []
+            assert ws.sent == []
+            assert ws.forwards == []
+            assert llm.calls == []
+        finally:
+            await handler.close()
+        print("[10] @ 外部 QQ 不触发合并回复/观察消费/普通指令 OK")
+
+
+async def test_command_argument_at_not_treated_as_directed():
+    """指令正文里的 @ 是参数(如 /ban @某人), 不把整条指令定向到该 QQ。"""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        bm = _make_bot_manager(tmp)
+        bm.pick_bot_for_group = lambda gid, mid=None: "bot_001"
+        ws, plugins, llm = _WS(bm), _Plugins(), _LLM()
+        handler = _make_handler(tmp, ws, plugins, llm)
+        msg = [_txt("/help "), _at(88888)]
+        try:
+            for i, (bot_id, qq) in enumerate(
+                (("bot_001", 111), ("bot_002", 222))
+            ):
+                event = _event(msg, self_id=qq, mid=900 + i)
+                await handler.handle_event(bot_id, event, {
+                    "time": 1700000000, "self_id": qq, "post_type": "message",
+                    "message_type": "group", "message_id": 900 + i,
+                    "group_id": GROUP_ID, "user_id": 9999, "message": msg,
+                })
+            assert plugins.intercepted == ["bot_001"], plugins.intercepted
+            assert ws.sent, "被抽中的 bot 应正常回复 /help"
+        finally:
+            await handler.close()
+        print("[11] 指令参数里的 @ 不当作定向 OK")
 
 
 if __name__ == "__main__":
