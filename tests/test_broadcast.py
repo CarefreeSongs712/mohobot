@@ -57,6 +57,35 @@ class FakeWS:
         self.sent.append(("group", bid, int(gid), text))
 
 
+class StatusWS(FakeWS):
+    """Fake delivery-status API used to cover real WSServer semantics."""
+
+    def __init__(self, bot_groups, bot_friends, statuses=None, query_responses=None):
+        super().__init__(bot_groups, bot_friends)
+        self.statuses = statuses or {}
+        self.query_responses = query_responses or {}
+        self.status_attempts = []
+
+    async def send_to_bot(self, bid, action, params, wait_response=False, timeout=None):
+        key = (bid, action)
+        if key in self.query_responses:
+            response = self.query_responses[key]
+            if isinstance(response, Exception):
+                raise response
+            return response
+        return await super().send_to_bot(bid, action, params, wait_response, timeout)
+
+    async def send_message_with_status(
+        self, bid, kind, target_id, text, *, source="auto", ack_timeout=5.0,
+    ):
+        key = (kind, bid, int(target_id))
+        self.status_attempts.append(key)
+        status = self.statuses.get(key, "sent")
+        if status == "sent":
+            self.sent.append((kind, bid, int(target_id), text))
+        return SimpleNamespace(status=status)
+
+
 def _make_event():
     from mohobot.models.onebot import PrivateMessageEvent, Sender
     return PrivateMessageEvent(
@@ -139,8 +168,193 @@ async def test_fail_fallback() -> None:
     assert ("bot_002", 1) in group_sends and ("bot_001", 1) not in group_sends, group_sends
     assert group_sends.count(("bot_002", 1)) == 1
     summary = ws.sent[-1][3]
-    assert "失败 0 条" in summary, summary
+    assert "发送失败 0 条" in summary, summary
     print("[3] 发送失败自动回退 OK")
+
+
+async def test_status_send_only_sent_counts_success_and_failed_blocked_fallback() -> None:
+    """只有 sent 计成功；blocked/failed 才回退。"""
+    Plugin = _load_plugin()
+    base = _make_ws()
+    ws = StatusWS(
+        base.bot_groups,
+        base.bot_friends,
+        statuses={
+            ("group", "bot_001", 1): "blocked",
+            ("group", "bot_001", 2): "failed",
+            ("group", "bot_002", 2): "failed",
+        },
+    )
+    ws.bot_groups["bot_002"] = [
+        {"group_id": 1, "group_name": "g1"},
+        {"group_id": 2, "group_name": "g2"},
+        {"group_id": 3, "group_name": "g3"},
+    ]
+    Plugin._ws_server = ws
+    plugin = Plugin()
+    plugin.plugin_config["send_interval"] = 0
+
+    await plugin._run_broadcast(
+        bot_id="bot_001", event=_make_event(),
+        content="状态广播", target_bot="", scope="群聊",
+    )
+
+    assert ("group", "bot_001", 1) in ws.status_attempts
+    assert ("group", "bot_002", 1) in ws.status_attempts
+    assert ("group", "bot_001", 2) in ws.status_attempts
+    assert ("group", "bot_002", 2) in ws.status_attempts
+    summary = ws.sent[-1][3]
+    assert "群聊 2 条" in summary, summary
+    assert "发送失败 1 条" in summary, summary
+    assert "结果未确认 0 条" in summary, summary
+
+
+async def test_status_unknown_is_separate_and_never_retried() -> None:
+    """unknown 可能已派发：单列未确认，不得换 bot 重发。"""
+    Plugin = _load_plugin()
+    base = _make_ws()
+    ws = StatusWS(
+        base.bot_groups,
+        base.bot_friends,
+        statuses={("group", "bot_001", 1): "unknown"},
+    )
+    Plugin._ws_server = ws
+    plugin = Plugin()
+    plugin.plugin_config["send_interval"] = 0
+
+    await plugin._run_broadcast(
+        bot_id="bot_001", event=_make_event(),
+        content="未知广播", target_bot="", scope="群聊",
+    )
+
+    assert ("group", "bot_001", 1) in ws.status_attempts
+    assert ("group", "bot_002", 1) not in ws.status_attempts, ws.status_attempts
+    summary = ws.sent[-1][3]
+    assert "结果未确认 1 条" in summary, summary
+    assert "群聊 2 条" in summary, summary
+    assert "发送失败 0 条" in summary, summary
+
+
+async def test_query_accepts_string_zero_retcode_and_optional_status() -> None:
+    """OneBot-compatible string retcodes must not turn successful queries into failures."""
+    for response in (
+        {"status": "ok", "retcode": "0", "data": [{"group_id": 7}]},
+        {"status": "success", "retcode": "+0", "data": [{"group_id": 8}]},
+        {"retcode": 0, "data": [{"group_id": 9}]},
+    ):
+        Plugin = _load_plugin()
+        base = _make_ws()
+        ws = StatusWS(
+            base.bot_groups,
+            base.bot_friends,
+            query_responses={("bot_001", "get_group_list"): response},
+        )
+        Plugin._ws_server = ws
+        plugin = Plugin()
+        plugin.plugin_config["send_interval"] = 0
+
+        await plugin._run_broadcast(
+            bot_id="bot_001", event=_make_event(),
+            content="回执兼容", target_bot="bot_001", scope="群聊",
+        )
+
+        summary = ws.sent[-1][3]
+        assert "群聊 1 条" in summary, (response, summary)
+        assert "查询失败 0 次" in summary, (response, summary)
+        expected = ("group", "bot_001", response["data"][0]["group_id"])
+        assert any(sent[:3] == expected for sent in ws.sent), (response, ws.sent)
+
+
+async def test_offline_configured_bot_reports_query_failures_separately() -> None:
+    """离线配置目标仍可确认，但查询失败需单独汇报。"""
+    Plugin = _load_plugin()
+    base = _make_ws()
+    ws = StatusWS(
+        base.bot_groups,
+        base.bot_friends,
+        query_responses={
+            ("bot_002", "get_friend_list"): None,
+            ("bot_002", "get_group_list"): {
+                "status": "failed", "retcode": 100, "data": [],
+            },
+        },
+    )
+    ws._bot_manager.list_bot_configs = lambda: [
+        SimpleNamespace(bot_id="bot_001", enabled=True),
+        SimpleNamespace(bot_id="bot_002", enabled=True),
+    ]
+    Plugin._ws_server = ws
+    plugin = Plugin()
+    plugin.plugin_config["send_interval"] = 0
+    plugin._pending = {"content": "离线广播", "expire": time.time() + 600}
+
+    handled, reply = await plugin._confirm("bot_001", _make_event(), "bot_002", "全部")
+    assert handled and "已开始广播" in (reply or "")
+    task = plugin._running_task
+    assert task is not None
+    await task
+    assert plugin._pending is None
+    assert plugin._running is False
+    summary = ws.sent[-1][3]
+    assert "查询失败 2 次" in summary, summary
+    assert "群聊 0 条" in summary and "私聊 0 条" in summary, summary
+    assert "发送失败 0 条" in summary, summary
+
+
+async def test_disabled_explicit_target_is_rejected_and_pending_kept() -> None:
+    """显式指定的停用 Bot 应拒绝并保留 pending。"""
+    plugin, queued = _confirmation_fixture()
+    pending = plugin._pending
+    plugin._ws_server._bot_manager.list_bot_configs = lambda: [
+        SimpleNamespace(bot_id="bot_001", enabled=True),
+        SimpleNamespace(bot_id="bot_002", enabled=False),
+    ]
+
+    handled, reply = await plugin._confirm("bot_001", _make_event(), "bot_002", "群聊")
+
+    assert handled is True
+    assert "未启用" in (reply or "")
+    assert plugin._pending is pending
+    assert queued == []
+    plugin._run_broadcast.assert_not_called()
+    assert plugin._running is False
+
+
+async def test_cancel_before_coroutine_entry_resets_running_guard() -> None:
+    """任务首次获得执行机会前取消时，也要清除 running 标记。"""
+    Plugin = _load_plugin()
+    ws = _make_ws()
+    ws._bot_manager.list_bot_configs = lambda: [SimpleNamespace(bot_id="bot_002", enabled=True)]
+    Plugin.inject_ws_server(ws)
+    Plugin.inject_task_supervisor(None)
+    plugin = Plugin()
+    entered = asyncio.Event()
+
+    async def never_entered_body(**_kwargs):
+        entered.set()
+
+    plugin._run_broadcast = never_entered_body
+    plugin._pending = {"content": "取消测试", "expire": time.time() + 600}
+    handled, reply = await plugin._confirm("bot_001", _make_event(), "bot_002", "群聊")
+    assert handled and "已开始广播" in (reply or "")
+    task = plugin._running_task
+    assert task is not None and plugin._running is True
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    await asyncio.sleep(0)
+    assert entered.is_set() is False
+    assert plugin._running is False
+    assert plugin._running_task is None
+
+    plugin._pending = {"content": "重试内容", "expire": time.time() + 600}
+    handled, reply = await plugin._confirm("bot_001", _make_event(), "bot_002", "群聊")
+    assert handled and "已开始广播" in (reply or "")
+    retry_task = plugin._running_task
+    assert retry_task is not None
+    await retry_task
 
 
 async def test_confirm_keeps_pending_while_running() -> None:
@@ -281,6 +495,12 @@ async def main() -> None:
     await test_all_bots_dedup()
     await test_single_bot_no_dedup()
     await test_fail_fallback()
+    await test_status_send_only_sent_counts_success_and_failed_blocked_fallback()
+    await test_status_unknown_is_separate_and_never_retried()
+    await test_query_accepts_string_zero_retcode_and_optional_status()
+    await test_offline_configured_bot_reports_query_failures_separately()
+    await test_disabled_explicit_target_is_rejected_and_pending_kept()
+    await test_cancel_before_coroutine_entry_resets_running_guard()
     await test_confirm_keeps_pending_while_running()
     await test_invalid_confirmation_preserves_preview_for_retry()
     await test_confirm_config_lookup_error_preserves_pending_without_task()

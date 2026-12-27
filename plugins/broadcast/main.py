@@ -8,9 +8,9 @@
 
 广播对象: 指定 bot 的全部好友/全部群; 缺省(或"全体")为全体 bot。
 全体广播自动去重: 同一个群即使进了多个 bot 也只发一条(由 bot_id 最小者发送,
-发送失败自动回退到该群的其他 bot); 同一好友在多个 bot 的好友列表中也只收一条。
+仅明确 failed/blocked 时回退; unknown 不重发); 同一好友在多个 bot 的好友列表中也只收一条。
 指定单个 bot 广播时不做去重(该 bot 的全部好友/群各发一条)。
-预览确认后异步后台广播, 完成后向发起会话汇报成功/失败统计。
+预览确认后异步后台广播, 完成后向发起会话汇报已发送/发送失败/未确认/查询失败统计。
 """
 
 from __future__ import annotations
@@ -62,6 +62,7 @@ class Plugin:
         self._pending: dict | None = None
         # 运行中的广播任务计数(防并发)
         self._running = False
+        self._running_task: Any = None
 
     @classmethod
     def inject_ws_server(cls, ws_server) -> None:
@@ -196,14 +197,18 @@ class Plugin:
                 return (True, "❌ 指定的 Bot 未配置，请核对 bot_id 后重试。")
             try:
                 bot_configs = list_bot_configs()
-                bot_is_configured = any(
-                    getattr(config, "bot_id", None) == target_bot for config in bot_configs
+                config = next(
+                    (item for item in bot_configs
+                     if getattr(item, "bot_id", None) == target_bot),
+                    None,
                 )
             except Exception as e:
                 logger.warning(f"广播确认读取 Bot 配置失败: {e}")
                 return (True, "❌ 暂时无法读取 Bot 配置，请稍后重试。")
-            if not bot_is_configured:
+            if config is None:
                 return (True, "❌ 指定的 Bot 未配置，请核对 bot_id 后重试。")
+            if getattr(config, "enabled", True) is False:
+                return (True, "❌ 指定的 Bot 未启用，请先启用后重试。")
         pending = self._pending
         if pending is None:
             return (True, "当前没有待确认的广播, 请先 /广播预览 <内容>。")
@@ -224,18 +229,27 @@ class Plugin:
         )
         try:
             if self._task_supervisor is not None:
-                self._task_supervisor.create_task(
+                task = self._task_supervisor.create_task(
                     task_coro, name=f"broadcast:{bot_id}", owner="plugins"
                 )
             else:
-                asyncio.create_task(task_coro)
+                task = asyncio.create_task(task_coro)
         except Exception as e:
             task_coro.close()
             logger.warning(f"广播确认任务注册失败，保留待确认内容: {e}")
             return (True, "❌ 广播任务未能启动，请稍后重试；待确认内容已保留。")
         self._pending = None
         self._running = True
+        self._running_task = task
+        if task is not None and hasattr(task, "add_done_callback"):
+            task.add_done_callback(self._broadcast_task_done)
         return (True, "🚀 已开始广播, 完成后会汇报统计。")
+
+    def _broadcast_task_done(self, task: Any) -> None:
+        """Reset the guard even when cancellation happens before coroutine entry."""
+        if task is self._running_task:
+            self._running_task = None
+            self._running = False
 
     # ── 广播执行 ────────────────────────────────────────────
 
@@ -260,16 +274,53 @@ class Plugin:
 
     async def _send_once(
         self, owner_bots: list[str], send: Any, target_id: Any,
-        content: str,
-    ) -> bool:
-        """按 bot 优先级发送, 首选失败自动回退到下一个 bot。"""
+        content: str, kind: str,
+    ) -> str:
+        """按 bot 优先级发送，返回 sent / failed / unknown。
+
+        真实传输层只在明确 ``sent`` 时计成功；只有 ``failed`` / ``blocked``
+        能证明当前 Bot 未投递，才允许回退到下一负责 Bot。``unknown`` 表示
+        可能已经派发，必须停止回退以避免重复发送。
+        """
+        status_sender = getattr(self._ws_server, "send_message_with_status", None)
         for bid in owner_bots:
+            if callable(status_sender):
+                try:
+                    result = await status_sender(
+                        bid, kind, target_id, content, source="auto", ack_timeout=5.0,
+                    )
+                except Exception as e:
+                    # send_message_with_status 自身已把确定的发送异常转换为 failed；
+                    # 若状态 API 仍向外抛异常，无法证明消息未派发，按 unknown 处理。
+                    logger.warning(f"广播发送状态异常({bid} → {target_id}): {e}")
+                    return "unknown"
+                status = str(getattr(result, "status", "unknown") or "unknown").lower()
+                if status == "sent":
+                    return "sent"
+                if status in ("failed", "blocked"):
+                    logger.warning(f"广播发送未成功({bid} → {target_id}): {status}")
+                    continue
+                logger.warning(f"广播发送结果未确认，不重发({bid} → {target_id}): {status}")
+                return "unknown"
+
+            # 兼容旧测试/第三方替身：没有状态 API 时保留既有异常式契约；
+            # 若替身显式返回投递状态，则仍遵守 failed/blocked 才回退、unknown 不重发。
             try:
-                await send(bid, target_id, content)
-                return True
+                result = await send(bid, target_id, content)
             except Exception as e:
                 logger.warning(f"广播发送失败({bid} → {target_id}): {e}")
-        return False
+                continue
+            if isinstance(result, dict):
+                raw_status = result.get("delivery_status") or result.get("status")
+                status = str(raw_status).lower() if raw_status is not None else ""
+                if status in ("failed", "blocked"):
+                    continue
+                if status == "unknown":
+                    return "unknown"
+                if status and status not in ("ok", "success", "sent", "0"):
+                    return "unknown"
+            return "sent"
+        return "failed"
 
     async def _run_broadcast(
         self, *, bot_id: str, event: Any,
@@ -287,22 +338,47 @@ class Plugin:
             all_mode = not target_bot and len(bots) > 1  # 全体广播: 跨 bot 去重
 
             interval = float(self._cfg("send_interval", 0.5))
-            sent = failed = dedup_skipped = 0
+            sent = send_failed = query_failed = unknown = dedup_skipped = 0
             group_sent = private_sent = 0
 
             async def _do_scope(kind: str) -> None:
-                nonlocal sent, failed, dedup_skipped, group_sent, private_sent
+                nonlocal sent, send_failed, query_failed, unknown, dedup_skipped
+                nonlocal group_sent, private_sent
                 action = "get_friend_list" if kind == "private" else "get_group_list"
                 id_key = "user_id" if kind == "private" else "group_id"
-                # 1) 采集各 bot 的目标列表
+                # 1) 采集各 bot 的目标列表。None/非成功回执不是“空列表”：
+                # 它表示 Bot 不可达或查询失败，必须体现在汇报的失败数中。
                 per_bot: dict[str, list[dict]] = {}
                 for bid in bots:
                     try:
                         resp = await ws.send_to_bot(
                             bid, action, {}, wait_response=True, timeout=10.0,
                         )
-                        per_bot[bid] = (resp or {}).get("data") or []
+                        if not isinstance(resp, dict):
+                            raise RuntimeError("未收到 Bot 查询回执")
+                        retcode = resp.get("retcode")
+                        status = resp.get("status")
+                        if isinstance(retcode, bool):
+                            valid_retcode = False
+                        elif retcode is None:
+                            valid_retcode = True
+                        elif isinstance(retcode, (int, str)):
+                            try:
+                                valid_retcode = int(retcode) == 0
+                            except ValueError:
+                                valid_retcode = False
+                        else:
+                            valid_retcode = False
+                        if not valid_retcode or status not in (None, "ok", "success"):
+                            raise RuntimeError(
+                                f"Bot 查询失败(status={status!r}, retcode={retcode!r})"
+                            )
+                        items = resp.get("data")
+                        if not isinstance(items, list):
+                            raise RuntimeError("Bot 查询回执缺少目标列表")
+                        per_bot[bid] = items
                     except Exception as e:
+                        query_failed += 1
                         logger.warning(f"广播-{action}失败({bid}): {e}")
                         per_bot[bid] = []
                 if all_mode:
@@ -322,14 +398,17 @@ class Plugin:
                 send = ws.send_private_msg if kind == "private" else ws.send_group_msg
                 for key, owner_bots in owner_map.items():
                     target_id = raw_targets[key].get(id_key)
-                    if await self._send_once(owner_bots, send, target_id, content):
+                    outcome = await self._send_once(owner_bots, send, target_id, content, kind)
+                    if outcome == "sent":
                         sent += 1
                         if kind == "private":
                             private_sent += 1
                         else:
                             group_sent += 1
+                    elif outcome == "unknown":
+                        unknown += 1
                     else:
-                        failed += 1
+                        send_failed += 1
                     await asyncio.sleep(interval)
 
             if scope in ("私聊", "全部"):
@@ -340,7 +419,7 @@ class Plugin:
             range_text = f"bot={target_bot}" if target_bot else f"全体({len(bots)} bot, 去重)"
             summary = (
                 f"📢 广播完成: 群聊 {group_sent} 条, 私聊 {private_sent} 条, "
-                f"失败 {failed} 条"
+                f"发送失败 {send_failed} 条, 结果未确认 {unknown} 条, 查询失败 {query_failed} 次"
                 + (f", 去重跳过 {dedup_skipped} 条重复" if all_mode and dedup_skipped else "")
                 + f"\n范围: {range_text} 类型={scope}"
             )
