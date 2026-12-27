@@ -45,6 +45,11 @@ def _escape(text: str) -> str:
     return text
 
 
+def _escape_text(text: str) -> str:
+    """Escape only the characters reserved in CQ plain-text segments."""
+    return text.replace("&", "&amp;").replace("[", "&#91;").replace("]", "&#93;")
+
+
 def parse_cq_code(message_str: str) -> list[dict[str, Any]]:
     """Parse a CQ-code string into a list of message segment dicts.
 
@@ -86,6 +91,14 @@ def parse_cq_code(message_str: str) -> list[dict[str, Any]]:
     return segments
 
 
+def _normalize_reply_id(value: Any) -> str:
+    """Return a valid signed ASCII integer reply id, or an empty string."""
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return ""
+    reply_id = str(value).strip()
+    return reply_id if re.fullmatch(r"-?[0-9]+", reply_id) else ""
+
+
 def build_cq_code(segments: list[dict[str, Any]]) -> str:
     """Build a CQ-code string from a list of message segment dicts.
 
@@ -98,11 +111,20 @@ def build_cq_code(segments: list[dict[str, Any]]) -> str:
         data = seg.get("data", {})
 
         if seg_type == "text":
-            parts.append(data.get("text", ""))
+            parts.append(_escape_text(str(data.get("text", ""))))
         elif seg_type == "reply":
-            # Reply is often prepended, format as CQ code
-            params = ",".join(f"{k}={_escape(str(v))}" for k, v in data.items() if v is not None)
-            parts.append(f"[CQ:reply,{params}]")
+            # Keep builder and extractor on the same signed-integer reply-id contract.
+            reply_id = _normalize_reply_id(data.get("id"))
+            if not reply_id:
+                continue
+            params = []
+            for key, value in data.items():
+                if value is None:
+                    continue
+                if key == "id":
+                    value = reply_id
+                params.append(f"{key}={_escape(str(value))}")
+            parts.append(f"[CQ:reply,{','.join(params)}]")
         else:
             params = ",".join(f"{k}={_escape(str(v))}" for k, v in data.items() if v is not None)
             if params:
@@ -142,11 +164,8 @@ def extract_reply_id(message: Any) -> str:
     """Return the first valid signed integer reply id, or an empty string."""
     for seg in message_segments(message):
         if seg["type"] == "reply":
-            value = seg["data"].get("id")
-            if not isinstance(value, (str, int)) or isinstance(value, bool):
-                continue
-            rid = str(value).strip()
-            if re.fullmatch(r"-?[0-9]+", rid):
+            rid = _normalize_reply_id(seg["data"].get("id"))
+            if rid:
                 return rid
     return ""
 

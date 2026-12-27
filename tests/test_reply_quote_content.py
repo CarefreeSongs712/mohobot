@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mohobot.message_handler import MessageHandler
+from mohobot.utils.cq_code import build_cq_code, parse_cq_code
 
 # 用户 bug 报告里的真实 NapCat 图片段形状(动画表情, 带 summary)
 IMG_STICKER = {
@@ -229,6 +230,27 @@ async def test_mixed_segments_keep_photo_marker_and_rendering_order():
         describe.assert_awaited_once_with(
             "bot_001", first, describe_missing=describe_missing,
         )
+
+
+def test_build_cq_code_escapes_plain_text_and_validates_reply_id():
+    segments = [
+        {"type": "text", "data": {"text": "A&B [CQ:at,qq=1] ]"}},
+        {"type": "reply", "data": {"id": "123"}},
+        {"type": "text", "data": {"text": "尾巴&[]"}},
+    ]
+    encoded = build_cq_code(segments)
+    assert encoded == (
+        "A&amp;B &#91;CQ:at,qq=1&#93; &#93;"
+        "[CQ:reply,id=123]尾巴&amp;&#91;&#93;"
+    )
+    assert parse_cq_code(encoded) == segments
+
+    for invalid_id in (True, False, 1.5, {}, [], None, "abc", "  "):
+        assert build_cq_code([{"type": "reply", "data": {"id": invalid_id}}]) == ""
+    assert build_cq_code([{
+        "type": "reply", "data": {"id": -42, "seq": 7},
+    }]) == "[CQ:reply,id=-42,seq=7]"
+
 
 
 def test_extract_reply_id():
