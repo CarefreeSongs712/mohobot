@@ -6,10 +6,34 @@ GroupMessageEvent / PrivateMessageEvent(消息段数组)。
 
 from __future__ import annotations
 
+import unicodedata
 from typing import Any
 
 from mohobot.models.onebot import GroupMessageEvent, PrivateMessageEvent
 from mohobot.utils.cq_code import extract_plain_text
+
+
+_MAX_DISPLAY_NAME_LEN = 64
+_SAFE_DISPLAY_PUNCTUATION = frozenset(".,!?;:()[]-_·—…，。！？、；：（）【】《》「」『』")
+_FORBIDDEN_DISPLAY_CHARS = frozenset("<>&'\"\\")
+
+
+def sanitize_display_name(value: object, fallback: object = "") -> str:
+    """用 Unicode 类别与有限标点白名单约束渲染展示文本。"""
+    def _clean(raw: object) -> str:
+        text = str(raw or "")
+        chars = []
+        for ch in text:
+            if ch in _FORBIDDEN_DISPLAY_CHARS:
+                continue
+            category = unicodedata.category(ch)
+            if category[0] in {"L", "M", "N", "S"} or ch in _SAFE_DISPLAY_PUNCTUATION:
+                chars.append(ch)
+            elif category == "Zs":
+                chars.append(" ")
+        return "".join(chars)[:_MAX_DISPLAY_NAME_LEN].strip()
+
+    return _clean(value) or _clean(fallback)
 
 
 def is_private_chat(event) -> bool:
@@ -99,12 +123,13 @@ async def get_group_info(ws_server, bot_id: str, group_id: str) -> dict:
 
 def resolve_member_name(members: list[dict], user_id: str, fallback: str) -> str:
     """群成员列表 → 名字(群名片优先, 再昵称; 空白名片视为无)。"""
+    safe_fallback = sanitize_display_name(fallback, user_id)
     for m in members:
         if str(m.get("user_id")) == str(user_id):
-            card = str(m.get("card") or "").strip()
-            nickname = str(m.get("nickname") or "").strip()
-            return card or nickname or fallback
-    return fallback
+            card = sanitize_display_name(m.get("card"), "")
+            nickname = sanitize_display_name(m.get("nickname"), "")
+            return card or nickname or safe_fallback
+    return safe_fallback
 
 
 async def resolve_name(ws_server, bot_id: str, group_id: str, user_id: str, fallback: str) -> str:
@@ -112,20 +137,24 @@ async def resolve_name(ws_server, bot_id: str, group_id: str, user_id: str, fall
 
     群成员列表获取失败时用于兜底, 保证不显示纯数字。
     """
+    safe_fallback = sanitize_display_name(fallback, user_id)
     try:
-        return await ws_server.get_nickname(bot_id, user_id, group_id)
+        return sanitize_display_name(
+            await ws_server.get_nickname(bot_id, user_id, group_id),
+            safe_fallback,
+        )
     except Exception:
-        return fallback
+        return safe_fallback
 
 
 def build_user_map(members: list[dict]) -> dict[str, str]:
     """群成员列表 → {qq: 名字}(群名片优先, 空白名片回退昵称)。"""
     result: dict[str, str] = {}
     for m in members:
-        card = str(m.get("card") or "").strip()
-        nickname = str(m.get("nickname") or "").strip()
         uid = str(m.get("user_id"))
-        result[uid] = card or nickname or uid
+        card = sanitize_display_name(m.get("card"), "")
+        nickname = sanitize_display_name(m.get("nickname"), "")
+        result[uid] = card or nickname or sanitize_display_name(uid, "用户")
     return result
 
 

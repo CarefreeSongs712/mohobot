@@ -576,6 +576,178 @@ async def test_keyword_trigger_chosen_bot_only() -> None:
     print("[15] 关键词触发选中 bot OK")
 
 
+def test_renderer_resource_url_allowlist() -> None:
+    """渲染器只允许本地 scheme 与固定 HTTPS 头像源。"""
+    from wifepicker_core.renderer import _is_allowed_resource_url
+
+    for url in (
+        "about:blank",
+        "data:text/plain,ok",
+        "blob:https://example.invalid/id",
+        "https://q4.qlogo.cn/headimg_dl?dst_uin=1001&spec=100",
+        "https://q4.qlogo.cn:443/headimg_dl?dst_uin=1001",
+    ):
+        assert _is_allowed_resource_url(url), url
+
+    for url in (
+        "http://q4.qlogo.cn/headimg_dl?dst_uin=1001",
+        "https://q4.qlogo.cn:444/headimg_dl?dst_uin=1001",
+        "https://@q4.qlogo.cn/headimg_dl?dst_uin=1001",
+        "https://user@q4.qlogo.cn/headimg_dl?dst_uin=1001",
+        "https://user:pass@q4.qlogo.cn/headimg_dl?dst_uin=1001",
+        "https://q4.qlogo.cn.evil.example/headimg_dl?dst_uin=1001",
+        "https://evil.example/?next=q4.qlogo.cn",
+        "javascript:alert(1)",
+        "file:///tmp/local.html",
+    ):
+        assert not _is_allowed_resource_url(url), url
+    print("[16] renderer URL 白名单 OK")
+
+
+async def test_renderer_timeouts_and_page_cleanup() -> None:
+    """不依赖 Playwright 验证路由、显式超时与整体超时后的页面关闭。"""
+    from wifepicker_core import renderer as renderer_mod
+
+    class FakePage:
+        def __init__(self, *, stall=False, wait_js_timeout=False):
+            self.stall = stall
+            self.wait_js_timeout = wait_js_timeout
+            self.closed = False
+            self.route_args = None
+            self.set_content_kwargs = None
+            self.wait_for_function_kwargs = None
+            self.screenshot_kwargs = None
+
+        async def route(self, pattern, handler):
+            self.route_args = (pattern, handler)
+
+        async def set_content(self, html, **kwargs):
+            self.set_content_kwargs = kwargs
+            if self.stall:
+                await asyncio.sleep(0.05)
+
+        async def wait_for_timeout(self, timeout):
+            return None
+
+        async def wait_for_function(self, expression, **kwargs):
+            self.wait_for_function_kwargs = kwargs
+            if self.wait_js_timeout:
+                raise TimeoutError("wait js timeout")
+
+        async def screenshot(self, **kwargs):
+            self.screenshot_kwargs = kwargs
+
+        async def close(self):
+            self.closed = True
+
+    class FakeBrowser:
+        def __init__(self, page):
+            self.page = page
+
+        async def new_page(self, **kwargs):
+            return self.page
+
+    original_get_browser = renderer_mod._get_browser
+    original_render_timeout = renderer_mod.RENDER_TIMEOUT_S
+    try:
+        page = FakePage()
+        async def get_browser_ok():
+            return FakeBrowser(page)
+        renderer_mod._get_browser = get_browser_ok
+        ok = await renderer_mod.render_png("<html></html>", "/tmp/unused.png", width=10, height=20, wait_ms=0)
+        assert ok is True
+        assert page.route_args == ("**/*", renderer_mod._route_request)
+        assert page.set_content_kwargs["timeout"] == renderer_mod.NAVIGATION_TIMEOUT_MS
+        assert page.screenshot_kwargs["timeout"] == renderer_mod.SCREENSHOT_TIMEOUT_MS
+        assert page.closed is True
+
+        wait_page = FakePage(wait_js_timeout=True)
+        async def get_browser_wait_timeout():
+            return FakeBrowser(wait_page)
+        renderer_mod._get_browser = get_browser_wait_timeout
+        wait_failed = await renderer_mod.render_png(
+            "<html></html>", "/tmp/unused.png", width=10, height=20,
+            wait_js="window.ready === true", wait_js_timeout_ms=1234,
+        )
+        assert wait_failed is False
+        assert wait_page.wait_for_function_kwargs["timeout"] == 1234
+        assert wait_page.screenshot_kwargs is None
+        assert wait_page.closed is True
+
+        stalled_page = FakePage(stall=True)
+        async def get_browser_stalled():
+            return FakeBrowser(stalled_page)
+        renderer_mod._get_browser = get_browser_stalled
+        renderer_mod.RENDER_TIMEOUT_S = 0.01
+        timed_out = await renderer_mod.render_png("<html></html>", "/tmp/unused.png", width=10, height=20)
+        assert timed_out is False
+        assert stalled_page.closed is True
+    finally:
+        renderer_mod._get_browser = original_get_browser
+        renderer_mod.RENDER_TIMEOUT_S = original_render_timeout
+    print("[17] renderer 显式/整体超时 + 页面清理 OK")
+
+
+def test_display_name_sanitizer() -> None:
+    """昵称/群名二次清洗限制长度并移除控制/格式与标记字符。"""
+    from wifepicker_core.utils import (
+        build_user_map,
+        resolve_member_name,
+        sanitize_display_name,
+    )
+
+    assert sanitize_display_name(" 天依✨ ") == "天依✨"
+    assert sanitize_display_name("A\x00B\nC\u202eD<script>&\"'\\") == "ABCDscript"
+    assert sanitize_display_name("x" * 100) == "x" * 64
+    assert sanitize_display_name("<>&\"'\\\x00", "安全兜底") == "安全兜底"
+
+    members = [
+        {"user_id": 1001, "card": "<管理员>\x00", "nickname": "备用"},
+        {"user_id": 1002, "card": "", "nickname": "N" * 100},
+    ]
+    user_map = build_user_map(members)
+    assert user_map["1001"] == "管理员"
+    assert user_map["1002"] == "N" * 64
+    assert resolve_member_name(members, "1001", "fallback") == "管理员"
+    assert resolve_member_name([], "1003", "<>&") == "1003"
+    print("[18] 显示名长度/字符清洗 OK")
+
+
+def test_templates_escape_untrusted_html() -> None:
+    """昵称/群名经 autoescape 后不能注入 HTML/JS，graph 仅内联 vis JS 可 safe。"""
+    import jinja2
+
+    plugin_dir = Path(__file__).resolve().parent.parent / "plugins" / "wifepicker"
+    malicious = '</script><img src=x onerror="window.pwned=1">'
+    env = jinja2.Environment(autoescape=True)
+
+    ranking_template = (plugin_dir / "template" / "rbq_ranking.html").read_text(encoding="utf-8")
+    ranking_html = env.from_string(ranking_template).render(
+        group_id=GROUP,
+        ranking=[{"uid": "1001", "name": malicious, "count": 1, "rank": 1}],
+        title=malicious,
+    )
+    assert malicious not in ranking_html
+    assert "&lt;/script&gt;" in ranking_html
+    assert "onerror=&#34;window.pwned=1&#34;" in ranking_html
+
+    graph_template = (plugin_dir / "template" / "graph_template.html").read_text(encoding="utf-8")
+    trusted_vis_js = "window.visLoaded = true;"
+    graph_html = env.from_string(graph_template).render(
+        vis_js_content=trusted_vis_js,
+        group_name=malicious,
+        user_map={"1001": malicious},
+        records=[{"user_id": "1001", "wife_id": "1002", "wife_name": malicious, "forced": False}],
+        iterations=1,
+    )
+    assert trusted_vis_js in graph_html
+    assert malicious not in graph_html
+    assert "&lt;/script&gt;" in graph_html
+    assert graph_template.count("| safe") == 1
+    assert "vis_js_content | safe" in graph_template
+    print("[19] 模板 autoescape + safe 边界 OK")
+
+
 async def test_all() -> None:
     await test_load_and_store()
     await test_observe_records_active_and_passthrough()
@@ -592,6 +764,10 @@ async def test_all() -> None:
     await test_jrlp_command_alias()
     await test_global_triggers_declared()
     await test_keyword_trigger_chosen_bot_only()
+    test_renderer_resource_url_allowlist()
+    await test_renderer_timeouts_and_page_cleanup()
+    test_display_name_sanitizer()
+    test_templates_escape_untrusted_html()
     print("\nALL WIFEPICKER TESTS PASSED")
 
 
