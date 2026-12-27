@@ -1879,6 +1879,8 @@ class WebPanel:
         @app.put("/api/settings/password")
         async def change_password(request: Request, body: PasswordChangeRequest):
             await _require_auth(request)
+            if len(body.new_password) < 6:
+                raise HTTPException(status_code=400, detail="新密码至少需要 6 个字符")
 
             if not self._verify_password(body.old_password, self._password_hash):
                 raise HTTPException(status_code=400, detail="原密码错误")
