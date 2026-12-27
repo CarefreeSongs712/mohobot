@@ -7,6 +7,9 @@ concurrent write corruption while allowing parallel access to different files.
 from __future__ import annotations
 
 import json
+import os
+import stat
+import tempfile
 import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -227,6 +230,59 @@ async def json_read(file_path: str | Path, *, create_if_missing: Any = _NO_INITI
         return json.loads(content)
 
 
+def _json_file_signature(path: Path) -> tuple[int, int, int, int, int] | None:
+    """Return a path identity/version token; only ENOENT means missing."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+async def _json_write_if_unchanged_locked(
+    path: Path,
+    data: Any,
+    expected_signature: tuple[int, int, int, int, int] | None,
+    pretty: bool = True,
+) -> tuple[int, int, int, int, int] | None:
+    """Replace JSON only when the caller's version token still matches."""
+    kwargs = {"ensure_ascii": False}
+    if pretty:
+        kwargs["indent"] = 2
+    content = json.dumps(data, **kwargs)
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = 0o600
+    fd, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}-", suffix=".tmp", dir=path.parent,
+    )
+    temporary_path = Path(temporary)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+        os.close(fd)
+        fd = -1
+        if not hasattr(os, "fchmod"):
+            os.chmod(temporary_path, mode)
+        async with aiofiles.open(temporary_path, "w", encoding="utf-8") as f:
+            await f.write(content)
+            await f.flush()
+        if path.is_symlink():
+            raise OSError(f"conditional JSON write refuses symlink: {path}")
+        if _json_file_signature(path) != expected_signature:
+            return None
+        os.replace(temporary_path, path)
+        return _json_file_signature(path)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            temporary_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
 async def json_write(file_path: str | Path, data: Any, pretty: bool = True) -> None:
     """Write data as JSON to a file with lock protection."""
     path = Path(file_path)
@@ -239,6 +295,35 @@ async def json_write(file_path: str | Path, data: Any, pretty: bool = True) -> N
         content = json.dumps(data, **kwargs)
         async with aiofiles.open(path, "w", encoding="utf-8") as f:
             await f.write(content)
+
+
+async def json_write_if_unchanged(
+    file_path: str | Path,
+    data: Any,
+    expected_signature: tuple[int, int, int, int, int] | None,
+    pretty: bool = True,
+) -> tuple[int, int, int, int, int] | None:
+    """Conditionally replace a regular JSON file under its shared path lock.
+
+    This narrow compare-and-replace API is for stores that carry a validated
+    file signature. It refuses symlinks so replacing a link cannot silently
+    change its meaning. Returns the new signature, or None when the file version
+    changed before replacement. As with the lock registry, coordination is
+    process-local; callers that need cross-process transactions need a stronger
+    storage primitive.
+    """
+    path = Path(file_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = _get_lock(str(path.absolute()))
+    async with lock:
+        try:
+            if path.is_symlink():
+                raise OSError(f"conditional JSON write refuses symlink: {path}")
+        except OSError:
+            raise
+        return await _json_write_if_unchanged_locked(
+            path, data, expected_signature, pretty
+        )
 
 
 async def json_update(

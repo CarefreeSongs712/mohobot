@@ -2357,7 +2357,8 @@ class WebPanel:
             # 恢复封禁数据后刷新拦截器缓存(否则 60s TTL 内用旧名单)
             if "ban" in dir_set and self._ban_store is not None:
                 try:
-                    await self._ban_store.clear_banned()
+                    if not await self._ban_store.clear_banned(allow_missing_files=True):
+                        logger.warning("恢复后清理封禁缓存失败，名单可能需要手动检查")
                 except Exception as e:
                     logger.warning(f"恢复后刷新封禁缓存失败: {e}")
 
@@ -2406,8 +2407,30 @@ class WebPanel:
                             if bot_list is not None:
                                 candidates &= set(bot_list)
                             cleaned_context_bots = sorted(candidates)
+                        async def cleanup_transaction() -> tuple[int, bool]:
+                            if "ban" in dir_set and self._ban_store is not None:
+                                async def remove_selected_data() -> int:
+                                    return self._cleanup_data(bot_list, dir_set)
+
+                                removed_count, refreshed = await self._ban_store.synchronize_external_update(
+                                    remove_selected_data,
+                                    allow_missing_files=True,
+                                )
+                                return removed_count, refreshed
+                            return self._cleanup_data(bot_list, dir_set), True
+
                         try:
-                            removed = self._cleanup_data(bot_list, dir_set)
+                            cleanup_task = asyncio.create_task(
+                                cleanup_transaction(), name="panel-data:cleanup"
+                            )
+                            removed, ban_refreshed = await _settle_data_task(
+                                cleanup_task, cancel_on_request=True
+                            )
+                            if not ban_refreshed:
+                                raise HTTPException(
+                                    status_code=500,
+                                    detail="封禁文件已清理，但运行时名单刷新失败，请检查封禁存储。",
+                                )
                         finally:
                             bump_generations = getattr(
                                 self._context_manager, "bump_group_generations", None)
@@ -2423,12 +2446,6 @@ class WebPanel:
                         await barrier.thaw()
             if "contexts" in dir_set and self._persona_service is not None:
                 self._persona_service.invalidate_references()
-            # 清理封禁数据后同步刷新拦截器缓存
-            if "ban" in dir_set and self._ban_store is not None:
-                try:
-                    await self._ban_store.clear_banned()
-                except Exception as e:
-                    logger.warning(f"清理后刷新封禁缓存失败: {e}")
             logger.info(f"Web panel: 清理完成 (移除 {removed} 个文件, 范围={sorted(dir_set)})")
             return {"status": "ok", "removed": removed}
 
@@ -2448,6 +2465,7 @@ class WebPanel:
                 "ban_all": data.get("ban_all", []),
                 "pass": data.get("pass", {}),
                 "pass_all": data.get("pass_all", []),
+                "file_status": data.get("file_status", {}),
             }
 
         @app.post("/api/ban/operate")
@@ -2459,13 +2477,14 @@ class WebPanel:
             data = body.data or {}
             action = str(data.get("action", ""))
             uid = str(data.get("uid", "")).strip()
-            session_key = str(data.get("session_key", "")).strip() or None
+            raw_session_key = data.get("session_key")
+            session_key = raw_session_key.strip() if isinstance(raw_session_key, str) else None
             time_str = str(data.get("time", "") or "0").strip()
             reason = str(data.get("reason", "") or "").strip() or None
 
             if not uid:
                 raise HTTPException(status_code=400, detail="uid 不能为空")
-            if action in ("ban", "pass") and not session_key:
+            if action in ("ban", "pass", "dec-ban", "dec-pass") and not session_key:
                 raise HTTPException(status_code=400, detail="会话级操作需要 session_key")
 
             from mohobot.ban.time_utils import timestr_to_int
@@ -2475,7 +2494,8 @@ class WebPanel:
                 raise HTTPException(status_code=400, detail=f"时间格式错误: {time_str!r}")
 
             if action == "reset":
-                await self._ban_store.reset_user(uid)
+                if not await self._ban_store.reset_user(uid):
+                    raise HTTPException(status_code=400, detail="名单损坏或写入失败，重置未完成")
             elif action.startswith("dec-"):
                 target = action[len("dec-"):]
                 ok, err = await self._ban_store.delete(
