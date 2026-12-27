@@ -11,6 +11,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mohobot.models.onebot import GroupMessageEvent, PrivateMessageEvent, Sender
@@ -71,7 +72,10 @@ class BroadcastWS:
         self.private = []
         self.group = []
         self.api_calls = []
-        self._bot_manager = None
+        self._bot_manager = SimpleNamespace(
+            all_bots=[SimpleNamespace(bot_id="bot_001")],
+            list_bot_configs=lambda: [SimpleNamespace(bot_id="bot_001")],
+        )
 
     async def send_private_msg(self, bot_id, user_id, message, source: str = "auto"):
         self.private.append((bot_id, user_id, message))

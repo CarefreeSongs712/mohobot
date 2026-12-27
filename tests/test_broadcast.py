@@ -9,8 +9,10 @@
 import asyncio
 import importlib.util
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -141,26 +143,14 @@ async def test_fail_fallback() -> None:
     print("[3] 发送失败自动回退 OK")
 
 
-async def main() -> None:
-    await test_all_bots_dedup()
-    await test_single_bot_no_dedup()
-    await test_fail_fallback()
-    print("\nALL BROADCAST TESTS PASSED")
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
-
 async def test_confirm_keeps_pending_while_running() -> None:
     """复审 P3: 广播进行中确认不得静默清空新的 pending 预览。"""
-    import time as _time
-
     Plugin = _load_plugin()
     Plugin._ws_server = FakeWS({}, {})
     plugin = Plugin()
     plugin._pending = {
         "content": "内容", "bot_id": "", "scope": "全部",
-        "expire": _time.time() + 600, "by": ("bot_001", "private", "1"),
+        "expire": time.time() + 600, "by": ("bot_001", "private", "1"),
     }
     plugin._running = True
     handled, reply = await plugin._confirm("bot_001", _make_event(), "", "全部")
@@ -170,9 +160,134 @@ async def test_confirm_keeps_pending_while_running() -> None:
     print("[broadcast] running 时保留 pending OK")
 
 
+def _confirmation_fixture():
+    Plugin = _load_plugin()
+    ws = _make_ws()
+    ws._bot_manager.list_bot_configs = lambda: [
+        SimpleNamespace(bot_id="bot_001"), SimpleNamespace(bot_id="bot_002"),
+    ]
+    Plugin.inject_ws_server(ws)
+    Plugin.inject_admin_ids([999])
+    queued = []
+    Plugin.inject_task_supervisor(SimpleNamespace(create_task=lambda coro, **_: queued.append(coro)))
+    plugin = Plugin()
+    plugin._run_broadcast = AsyncMock()
+    plugin._pending = {"content": "测试广播", "expire": time.time() + 600}
+    return plugin, queued
+
+
+async def test_invalid_confirmation_preserves_preview_for_retry() -> None:
+    plugin, queued = _confirmation_fixture()
+    pending = plugin._pending
+    event = _make_event()
+    cases = (
+        ("/广播确认 bot_001 群", "用法"),
+        ("/广播确认 bot_001 group", "用法"),
+        ("/广播确认 bot_001 siyou", "用法"),
+        ("/广播确认 全体 私人", "用法"),
+        ("/广播确认 bot_001 群聊 额外", "用法"),
+        ("/广播确认群聊", "用法"),
+        ("/广播确认 bot_099 群聊", "未配置"),
+        ("/广播确认 bot_099", "未配置"),
+    )
+    for command, expected_reply in cases:
+        event.message = command
+        handled, reply = await plugin.on_message("bot_001", event, {})
+        had_task = bool(queued)
+        for coro in queued:
+            coro.close()
+        queued.clear()
+        assert handled and expected_reply in (reply or ""), (command, reply)
+        assert not had_task, command
+        plugin._run_broadcast.assert_not_called()
+        assert plugin._pending is pending and not plugin._running, command
+
+    event.message = "/广播确认 bot_002 群聊"
+    handled, reply = await plugin.on_message("bot_001", event, {})
+    assert handled and "已开始广播" in (reply or "")
+    assert plugin._pending is None and plugin._running
+    assert len(queued) == 1
+    await queued.pop()
+    plugin._run_broadcast.assert_awaited_once_with(
+        bot_id="bot_001", event=event, content="测试广播", target_bot="bot_002", scope="群聊",
+    )
+
+
+async def test_confirm_config_lookup_error_preserves_pending_without_task() -> None:
+    plugin, queued = _confirmation_fixture()
+    pending = plugin._pending
+    plugin._ws_server._bot_manager.list_bot_configs = lambda: (_ for _ in ()).throw(
+        RuntimeError("config backend unavailable")
+    )
+
+    handled, reply = await plugin._confirm("bot_001", _make_event(), "bot_002", "群聊")
+
+    assert handled is True
+    assert "无法读取 Bot 配置" in (reply or "")
+    assert plugin._pending is pending
+    assert queued == []
+    plugin._run_broadcast.assert_not_called()
+    assert plugin._running is False
+
+
+async def test_confirm_task_registration_failure_preserves_pending() -> None:
+    plugin, queued = _confirmation_fixture()
+    pending = plugin._pending
+    rejected = []
+
+    def reject_task(coro, **_kwargs):
+        rejected.append(coro)
+        raise RuntimeError("supervisor stopping")
+
+    plugin._task_supervisor.create_task = reject_task
+    handled, reply = await plugin._confirm("bot_001", _make_event(), "bot_002", "群聊")
+
+    assert handled is True
+    assert "未能启动" in (reply or "")
+    assert plugin._pending is pending
+    assert queued == []
+    assert len(rejected) == 1
+    assert rejected[0].cr_frame is None  # The rejected coroutine was closed.
+    plugin._run_broadcast.assert_not_awaited()
+    assert plugin._running is False
+
+
+async def test_valid_confirmation_keeps_existing_scope_and_bot_forms() -> None:
+    for suffix, target, scope in (
+        ("", "", "全部"),
+        (" 私聊", "", "私聊"),
+        (" 群聊", "", "群聊"),
+        (" 全部", "", "全部"),
+        (" 全体", "", "全部"),
+        (" 全体 群聊", "", "群聊"),
+        (" 全部 私聊", "", "私聊"),
+        (" bot_002", "bot_002", "全部"),
+        ("\tbot_002  全部", "bot_002", "全部"),
+    ):
+        plugin, queued = _confirmation_fixture()
+        event = _make_event()
+        event.message = "/广播确认" + suffix
+        handled, reply = await plugin.on_message("bot_001", event, {})
+        assert handled and "已开始广播" in (reply or ""), (suffix, reply)
+        assert plugin._pending is None and plugin._running
+        assert len(queued) == 1
+        await queued.pop()
+        plugin._run_broadcast.assert_awaited_once_with(
+            bot_id="bot_001", event=event, content="测试广播", target_bot=target, scope=scope,
+        )
+
+
 async def main() -> None:
     await test_all_bots_dedup()
     await test_single_bot_no_dedup()
     await test_fail_fallback()
     await test_confirm_keeps_pending_while_running()
+    await test_invalid_confirmation_preserves_preview_for_retry()
+    await test_confirm_config_lookup_error_preserves_pending_without_task()
+    await test_confirm_task_registration_failure_preserves_pending()
+    await test_valid_confirmation_keeps_existing_scope_and_bot_forms()
     print("\nALL BROADCAST TESTS PASSED")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -22,6 +22,10 @@ from typing import Any
 from loguru import logger
 
 TRIGGERS = {"/广播预览", "/广播确认", "/广播取消"}
+_CONFIRM_COMMAND = "/广播确认"
+_CONFIRM_USAGE = "用法: /广播确认 [bot_id|全体] [私聊|群聊|全部]，也可只填范围。"
+_SCOPES = ("私聊", "群聊", "全部")
+_ALL_BOTS = ("全体", "全部")
 
 _DEFAULTS = {
     "preview_qq": 3831097597,
@@ -92,7 +96,7 @@ class Plugin:
 
     @staticmethod
     def _chat_of(event) -> tuple[str, str]:
-        from mohobot.models.onebot import GroupMessageEvent, PrivateMessageEvent
+        from mohobot.models.onebot import GroupMessageEvent
         if isinstance(event, GroupMessageEvent):
             return ("group", str(event.group_id))
         return ("private", str(event.user_id))
@@ -114,16 +118,19 @@ class Plugin:
             return await self._preview(bot_id, event, content)
         if text == "/广播预览":
             return (True, "用法: /广播预览 <内容>")
-        if text.startswith("/广播确认"):
-            args = text[len("/广播确认"):].strip().split()
-            target_bot = ""
-            if args and args[0] not in ("全部", "全体"):
-                target_bot = args[0]
-            scope = "全部"
-            if len(args) >= 2 and args[1] in ("私聊", "群聊", "全部"):
-                scope = args[1]
-            elif len(args) == 1 and args[0] in ("私聊", "群聊", "全部"):
-                scope = args[0]
+        if text.startswith(_CONFIRM_COMMAND):
+            command, *args = text.split()
+            if command != _CONFIRM_COMMAND or len(args) > 2:
+                return (True, _CONFIRM_USAGE)
+            if len(args) == 2:
+                target_bot, scope = args
+                if scope not in _SCOPES or target_bot in ("私聊", "群聊"):
+                    return (True, _CONFIRM_USAGE)
+            elif args and args[0] in _SCOPES:
+                target_bot, scope = "", args[0]
+            else:
+                target_bot, scope = (args[0] if args else ""), "全部"
+            if target_bot in _ALL_BOTS:
                 target_bot = ""
             return await self._confirm(bot_id, event, target_bot, scope)
         if text == "/广播取消":
@@ -180,6 +187,23 @@ class Plugin:
         ws = self._ws_server
         if ws is None:
             return (True, "广播服务未配置。")
+        if scope not in _SCOPES:
+            return (True, _CONFIRM_USAGE)
+        if target_bot:
+            manager = getattr(ws, "_bot_manager", None)
+            list_bot_configs = getattr(manager, "list_bot_configs", None)
+            if not callable(list_bot_configs):
+                return (True, "❌ 指定的 Bot 未配置，请核对 bot_id 后重试。")
+            try:
+                bot_configs = list_bot_configs()
+                bot_is_configured = any(
+                    getattr(config, "bot_id", None) == target_bot for config in bot_configs
+                )
+            except Exception as e:
+                logger.warning(f"广播确认读取 Bot 配置失败: {e}")
+                return (True, "❌ 暂时无法读取 Bot 配置，请稍后重试。")
+            if not bot_is_configured:
+                return (True, "❌ 指定的 Bot 未配置，请核对 bot_id 后重试。")
         pending = self._pending
         if pending is None:
             return (True, "当前没有待确认的广播, 请先 /广播预览 <内容>。")
@@ -192,20 +216,25 @@ class Plugin:
             # 保留 pending: 运行中确认不得静默丢弃新的预览内容,
             # 广播结束后用户可直接重试 /广播确认(复审 P3)。
             return (True, "⚠️ 已有广播任务在进行中, 请稍后再试。")
-        self._pending = None
-        self._running = True
-
-        # 后台执行广播, 完成后汇报到发起会话
+        # 后台执行广播, 完成后汇报到发起会话。只有任务成功注册后才消费
+        # pending；停机中的 supervisor 或调度异常不能丢掉待确认内容。
         task_coro = self._run_broadcast(
             bot_id=bot_id, event=event,
             content=content, target_bot=target_bot, scope=scope,
         )
-        if self._task_supervisor is not None:
-            self._task_supervisor.create_task(
-                task_coro, name=f"broadcast:{bot_id}", owner="plugins"
-            )
-        else:
-            asyncio.create_task(task_coro)
+        try:
+            if self._task_supervisor is not None:
+                self._task_supervisor.create_task(
+                    task_coro, name=f"broadcast:{bot_id}", owner="plugins"
+                )
+            else:
+                asyncio.create_task(task_coro)
+        except Exception as e:
+            task_coro.close()
+            logger.warning(f"广播确认任务注册失败，保留待确认内容: {e}")
+            return (True, "❌ 广播任务未能启动，请稍后重试；待确认内容已保留。")
+        self._pending = None
+        self._running = True
         return (True, "🚀 已开始广播, 完成后会汇报统计。")
 
     # ── 广播执行 ────────────────────────────────────────────
