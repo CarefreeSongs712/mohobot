@@ -604,6 +604,86 @@ def test_renderer_resource_url_allowlist() -> None:
     print("[16] renderer URL 白名单 OK")
 
 
+async def test_renderer_redirects_fail_closed() -> None:
+    """远端头像仅获取一跳；任何 3xx 都中止，不能交回 Chromium 跟随。"""
+    from types import SimpleNamespace
+    from wifepicker_core.renderer import _route_request
+
+    class FakeResponse:
+        def __init__(self, status, url):
+            self.status = status
+            self.url = url
+
+    class FakeRoute:
+        def __init__(self, url, status=200, *, response_url=None, fetch_error=None):
+            self.request = SimpleNamespace(url=url)
+            self.status = status
+            self.response_url = response_url or url
+            self.fetch_error = fetch_error
+            self.actions = []
+            self.fetch_kwargs = None
+
+        async def continue_(self):
+            self.actions.append("continue")
+
+        async def abort(self):
+            self.actions.append("abort")
+
+        async def fetch(self, **kwargs):
+            self.actions.append("fetch")
+            self.fetch_kwargs = kwargs
+            if self.fetch_error is not None:
+                raise self.fetch_error
+            return FakeResponse(self.status, self.response_url)
+
+        async def fulfill(self, **kwargs):
+            self.actions.append("fulfill")
+            self.fulfill_kwargs = kwargs
+
+    local = FakeRoute("data:text/plain,ok")
+    await _route_request(local)
+    assert local.actions == ["continue"]
+
+    blocked = FakeRoute("http://q4.qlogo.cn/headimg_dl?dst_uin=1001")
+    await _route_request(blocked)
+    assert blocked.actions == ["abort"]
+
+    ok = FakeRoute("https://q4.qlogo.cn/headimg_dl?dst_uin=1001", status=200)
+    await _route_request(ok)
+    assert ok.actions == ["fetch", "fulfill"]
+    assert ok.fetch_kwargs == {"max_redirects": 0}
+
+    for status in (301, 302, 303, 307, 308):
+        redirected = FakeRoute(
+            "https://q4.qlogo.cn/headimg_dl?dst_uin=1001",
+            status=status,
+        )
+        await _route_request(redirected)
+        assert redirected.actions == ["fetch", "abort"], status
+        assert redirected.fetch_kwargs == {"max_redirects": 0}
+
+    for final_url in (
+        "http://q4.qlogo.cn/headimg_dl?dst_uin=1001",
+        "https://q4.qlogo.cn:444/headimg_dl?dst_uin=1001",
+        "https://evil.example/avatar.png",
+    ):
+        redirected_final = FakeRoute(
+            "https://q4.qlogo.cn/headimg_dl?dst_uin=1001",
+            status=200,
+            response_url=final_url,
+        )
+        await _route_request(redirected_final)
+        assert redirected_final.actions == ["fetch", "abort"], final_url
+
+    failed = FakeRoute(
+        "https://q4.qlogo.cn/headimg_dl?dst_uin=1001",
+        fetch_error=RuntimeError("network failed"),
+    )
+    await _route_request(failed)
+    assert failed.actions == ["fetch", "abort"]
+    print("[17] renderer 远端重定向失败关闭 OK")
+
+
 async def test_renderer_timeouts_and_page_cleanup() -> None:
     """不依赖 Playwright 验证路由、显式超时与整体超时后的页面关闭。"""
     from wifepicker_core import renderer as renderer_mod
@@ -685,32 +765,61 @@ async def test_renderer_timeouts_and_page_cleanup() -> None:
     finally:
         renderer_mod._get_browser = original_get_browser
         renderer_mod.RENDER_TIMEOUT_S = original_render_timeout
-    print("[17] renderer 显式/整体超时 + 页面清理 OK")
+    print("[18] renderer 显式/整体超时 + 页面清理 OK")
 
 
 def test_display_name_sanitizer() -> None:
-    """昵称/群名二次清洗限制长度并移除控制/格式与标记字符。"""
+    """昵称/群名保留普通标点与 ZWJ，仅移除控制/方向字符并限制长度。"""
     from wifepicker_core.utils import (
         build_user_map,
         resolve_member_name,
         sanitize_display_name,
     )
 
+    ordinary_names = (
+        "Tom & Jerry",
+        "O'Brien",
+        "小明@群主",
+        "C# 爱好者",
+        "AC/DC",
+        "100% 甜",
+        "👨‍👩‍👧 家庭",
+        '<管理员 "A&B">',
+    )
+    for name in ordinary_names:
+        assert sanitize_display_name(name) == name
+
     assert sanitize_display_name(" 天依✨ ") == "天依✨"
-    assert sanitize_display_name("A\x00B\nC\u202eD<script>&\"'\\") == "ABCDscript"
+    assert sanitize_display_name("A\x00B\nC\u202eD<script>") == "ABCD<script>"
     assert sanitize_display_name("x" * 100) == "x" * 64
-    assert sanitize_display_name("<>&\"'\\\x00", "安全兜底") == "安全兜底"
+    assert sanitize_display_name("\x00\n\u202e", "安全兜底") == "安全兜底"
 
     members = [
         {"user_id": 1001, "card": "<管理员>\x00", "nickname": "备用"},
         {"user_id": 1002, "card": "", "nickname": "N" * 100},
+        {"user_id": 1003, "card": "", "nickname": "👨‍👩‍👧 O'Brien & C#"},
     ]
     user_map = build_user_map(members)
-    assert user_map["1001"] == "管理员"
+    assert user_map["1001"] == "<管理员>"
     assert user_map["1002"] == "N" * 64
-    assert resolve_member_name(members, "1001", "fallback") == "管理员"
-    assert resolve_member_name([], "1003", "<>&") == "1003"
-    print("[18] 显示名长度/字符清洗 OK")
+    assert user_map["1003"] == "👨‍👩‍👧 O'Brien & C#"
+    assert resolve_member_name(members, "1001", "fallback") == "<管理员>"
+    assert resolve_member_name([], "1004", "<>&") == "<>&"
+
+    from wifepicker_core.core import upsert_user_wife_record
+
+    records = []
+    stored_name = "👨‍👩‍👧 O'Brien & C#"
+    upsert_user_wife_record(
+        records,
+        user_id="2001",
+        wife_id="1003",
+        wife_name=stored_name,
+        timestamp="2026-12-28T00:00:00",
+        daily_limit=1,
+    )
+    assert records[0]["wife_name"] == stored_name
+    print("[19] 显示名语义保留 + 控制字符清洗 + 存储语义 OK")
 
 
 def test_templates_escape_untrusted_html() -> None:
@@ -745,7 +854,7 @@ def test_templates_escape_untrusted_html() -> None:
     assert "&lt;/script&gt;" in graph_html
     assert graph_template.count("| safe") == 1
     assert "vis_js_content | safe" in graph_template
-    print("[19] 模板 autoescape + safe 边界 OK")
+    print("[20] 模板 autoescape + safe 边界 OK")
 
 
 async def test_all() -> None:
@@ -765,6 +874,7 @@ async def test_all() -> None:
     await test_global_triggers_declared()
     await test_keyword_trigger_chosen_bot_only()
     test_renderer_resource_url_allowlist()
+    await test_renderer_redirects_fail_closed()
     await test_renderer_timeouts_and_page_cleanup()
     test_display_name_sanitizer()
     test_templates_escape_untrusted_html()

@@ -52,10 +52,28 @@ def _is_allowed_resource_url(url: str) -> bool:
 
 
 async def _route_request(route) -> None:
-    """只放行本地资源与必要头像，其余请求在浏览器内中止。"""
-    if _is_allowed_resource_url(route.request.url):
-        await route.continue_()
-    else:
+    """只放行本地资源与必要头像，并拒绝头像请求的跨目标重定向。"""
+    url = route.request.url
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() in _ALLOWED_LOCAL_SCHEMES:
+            await route.continue_()
+            return
+        if not _is_allowed_resource_url(url):
+            await route.abort()
+            return
+
+        # route.continue_() 放行后，Chromium 会直接跟随 3xx 且不会再次触发路由。
+        # 远端资源因此只获取一跳；任何重定向都失败关闭，避免跳往其他主机、
+        # 非 443 端口或明文 HTTP。非重定向响应再原样交回页面。
+        response = await route.fetch(max_redirects=0)
+        response_url = getattr(response, "url", "")
+        if 300 <= response.status < 400 or not _is_allowed_resource_url(response_url):
+            await route.abort()
+            return
+        await route.fulfill(response=response)
+    except Exception as e:
+        logger.warning(f"渲染资源请求被中止({url}): {e}")
         await route.abort()
 
 

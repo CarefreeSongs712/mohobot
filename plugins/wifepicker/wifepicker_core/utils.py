@@ -14,23 +14,26 @@ from mohobot.utils.cq_code import extract_plain_text
 
 
 _MAX_DISPLAY_NAME_LEN = 64
-_SAFE_DISPLAY_PUNCTUATION = frozenset(".,!?;:()[]-_·—…，。！？、；：（）【】《》「」『』")
-_FORBIDDEN_DISPLAY_CHARS = frozenset("<>&'\"\\")
+# 双向控制符会改变相邻文字的视觉顺序；移除这些控制符，但保留 ZWJ 等正常
+# 格式字符，避免拆坏 emoji 序列。HTML/JS 安全由模板 autoescape/tojson 负责。
+_BIDI_CONTROL_CHARS = frozenset(
+    "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+)
 
 
 def sanitize_display_name(value: object, fallback: object = "") -> str:
-    """用 Unicode 类别与有限标点白名单约束渲染展示文本。"""
+    """保留正常昵称语义，仅移除控制/方向字符、归一空白并限制长度。"""
     def _clean(raw: object) -> str:
         text = str(raw or "")
         chars = []
         for ch in text:
-            if ch in _FORBIDDEN_DISPLAY_CHARS:
-                continue
             category = unicodedata.category(ch)
-            if category[0] in {"L", "M", "N", "S"} or ch in _SAFE_DISPLAY_PUNCTUATION:
-                chars.append(ch)
-            elif category == "Zs":
+            if category == "Cc" or ch in _BIDI_CONTROL_CHARS:
+                continue
+            if category in {"Zl", "Zp", "Zs"}:
                 chars.append(" ")
+            else:
+                chars.append(ch)
         return "".join(chars)[:_MAX_DISPLAY_NAME_LEN].strip()
 
     return _clean(value) or _clean(fallback)
