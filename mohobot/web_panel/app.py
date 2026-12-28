@@ -1881,6 +1881,10 @@ class WebPanel:
             await _require_auth(request)
             if len(body.new_password) < 6:
                 raise HTTPException(status_code=400, detail="新密码至少需要 6 个字符")
+            try:
+                body.new_password.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise HTTPException(status_code=400, detail="新密码包含无效的 Unicode 字符") from exc
 
             if not self._verify_password(body.old_password, self._password_hash):
                 raise HTTPException(status_code=400, detail="原密码错误")
