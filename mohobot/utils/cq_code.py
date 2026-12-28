@@ -92,11 +92,26 @@ def parse_cq_code(message_str: str) -> list[dict[str, Any]]:
 
 
 def _normalize_reply_id(value: Any) -> str:
-    """Return a valid signed ASCII integer reply id, or an empty string."""
-    if not isinstance(value, (str, int)) or isinstance(value, bool):
+    """Return the canonical int64 decimal reply id, or an empty string."""
+    if isinstance(value, bool):
         return ""
-    reply_id = str(value).strip()
-    return reply_id if re.fullmatch(r"-?[0-9]+", reply_id) else ""
+    if isinstance(value, int):
+        if not -(1 << 63) <= value < (1 << 63):
+            return ""
+        return str(value)
+    if not isinstance(value, str):
+        return ""
+
+    reply_id = value.strip()
+    if not re.fullmatch(r"-?[0-9]+", reply_id):
+        return ""
+    try:
+        number = int(reply_id)
+    except ValueError:
+        return ""
+    if not -(1 << 63) <= number < (1 << 63):
+        return ""
+    return str(number)
 
 
 def build_cq_code(segments: list[dict[str, Any]]) -> str:
