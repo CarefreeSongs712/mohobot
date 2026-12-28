@@ -83,6 +83,15 @@ class BroadcastWS:
     async def send_group_msg(self, bot_id, group_id, message, source: str = "auto"):
         self.group.append((bot_id, group_id, message))
 
+    async def send_message_with_status(
+        self, bot_id, chat_type, chat_id, message, *, source="auto", ack_timeout=5.0,
+    ):
+        from mohobot.ws_server import DeliveryResult
+
+        sender = self.send_group_msg if chat_type == "group" else self.send_private_msg
+        await sender(bot_id, chat_id, message, source=source)
+        return DeliveryResult(status="sent", confirmed=True)
+
     async def send_to_bot(self, bot_id, action, params, wait_response=False, timeout=10.0):
         self.api_calls.append((bot_id, action))
         if action == "get_friend_list":

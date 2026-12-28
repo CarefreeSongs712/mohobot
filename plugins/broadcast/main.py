@@ -21,6 +21,8 @@ from typing import Any
 
 from loguru import logger
 
+from mohobot.ws_server import DeliveryResult
+
 TRIGGERS = {"/广播预览", "/广播确认", "/广播取消"}
 _CONFIRM_COMMAND = "/广播确认"
 _CONFIRM_USAGE = "用法: /广播确认 [bot_id|全体] [私聊|群聊|全部]，也可只填范围。"
@@ -63,6 +65,8 @@ class Plugin:
         # 运行中的广播任务计数(防并发)
         self._running = False
         self._running_task: Any = None
+        self._running_task_dispatched = False
+        self._running_task_pending: dict | None = None
 
     @classmethod
     def inject_ws_server(cls, ws_server) -> None:
@@ -223,10 +227,13 @@ class Plugin:
             return (True, "⚠️ 已有广播任务在进行中, 请稍后再试。")
         # 后台执行广播, 完成后汇报到发起会话。只有任务成功注册后才消费
         # pending；停机中的 supervisor 或调度异常不能丢掉待确认内容。
-        task_coro = self._run_broadcast(
-            bot_id=bot_id, event=event,
-            content=content, target_bot=target_bot, scope=scope,
-        )
+        async def run_confirmed_broadcast() -> None:
+            await self._run_broadcast(
+                bot_id=bot_id, event=event,
+                content=content, target_bot=target_bot, scope=scope,
+            )
+
+        task_coro = run_confirmed_broadcast()
         try:
             if self._task_supervisor is not None:
                 task = self._task_supervisor.create_task(
@@ -238,16 +245,25 @@ class Plugin:
             task_coro.close()
             logger.warning(f"广播确认任务注册失败，保留待确认内容: {e}")
             return (True, "❌ 广播任务未能启动，请稍后重试；待确认内容已保留。")
-        self._pending = None
         self._running = True
         self._running_task = task
+        self._running_task_dispatched = False
+        self._running_task_pending = pending
         if task is not None and hasattr(task, "add_done_callback"):
             task.add_done_callback(self._broadcast_task_done)
+        self._pending = None
         return (True, "🚀 已开始广播, 完成后会汇报统计。")
 
     def _broadcast_task_done(self, task: Any) -> None:
-        """Reset the guard even when cancellation happens before coroutine entry."""
+        """Reset state and restore pending when no broadcast body ever started."""
         if task is self._running_task:
+            pre_dispatch_failed = not self._running_task_dispatched and (
+                task.cancelled() or task.exception() is not None
+            )
+            if pre_dispatch_failed and self._pending is None:
+                self._pending = self._running_task_pending
+            self._running_task_pending = None
+            self._running_task_dispatched = False
             self._running_task = None
             self._running = False
 
@@ -273,8 +289,7 @@ class Plugin:
         return owner_map, raw_targets
 
     async def _send_once(
-        self, owner_bots: list[str], send: Any, target_id: Any,
-        content: str, kind: str,
+        self, owner_bots: list[str], target_id: Any, content: str, kind: str,
     ) -> str:
         """按 bot 优先级发送，返回 sent / failed / unknown。
 
@@ -283,43 +298,41 @@ class Plugin:
         可能已经派发，必须停止回退以避免重复发送。
         """
         status_sender = getattr(self._ws_server, "send_message_with_status", None)
-        for bid in owner_bots:
-            if callable(status_sender):
-                try:
-                    result = await status_sender(
-                        bid, kind, target_id, content, source="auto", ack_timeout=5.0,
-                    )
-                except Exception as e:
-                    # send_message_with_status 自身已把确定的发送异常转换为 failed；
-                    # 若状态 API 仍向外抛异常，无法证明消息未派发，按 unknown 处理。
-                    logger.warning(f"广播发送状态异常({bid} → {target_id}): {e}")
-                    return "unknown"
-                status = str(getattr(result, "status", "unknown") or "unknown").lower()
-                if status == "sent":
-                    return "sent"
-                if status in ("failed", "blocked"):
-                    logger.warning(f"广播发送未成功({bid} → {target_id}): {status}")
-                    continue
-                logger.warning(f"广播发送结果未确认，不重发({bid} → {target_id}): {status}")
-                return "unknown"
+        if not callable(status_sender):
+            logger.error("广播传输层缺少投递状态 API，停止发送以避免误报成功")
+            return "unknown"
 
-            # 兼容旧测试/第三方替身：没有状态 API 时保留既有异常式契约；
-            # 若替身显式返回投递状态，则仍遵守 failed/blocked 才回退、unknown 不重发。
+        for bid in owner_bots:
+            # Until a definitive status arrives, cancellation is ambiguous and
+            # pending must not be restored (the transport may have dispatched).
+            dispatched_before_attempt = self._running_task_dispatched
+            self._running_task_dispatched = True
             try:
-                result = await send(bid, target_id, content)
+                result = await status_sender(
+                    bid, kind, target_id, content, source="auto", ack_timeout=5.0,
+                )
             except Exception as e:
-                logger.warning(f"广播发送失败({bid} → {target_id}): {e}")
+                # send_message_with_status 自身已把确定的发送异常转换为 failed；
+                # 若状态 API 仍向外抛异常，无法证明消息未派发，按 unknown 处理。
+                logger.warning(f"广播发送状态异常({bid} → {target_id}): {e}")
+                return "unknown"
+            if not isinstance(result, DeliveryResult):
+                logger.warning(
+                    f"广播发送结果类型无效，不重发({bid} → {target_id}): "
+                    f"{type(result).__name__}"
+                )
+                return "unknown"
+            status = str(result.status or "unknown").lower()
+            if status == "sent":
+                return "sent"
+            if status in ("failed", "blocked"):
+                # A definitive failure proves this attempt was not delivered;
+                # retain any earlier sent/unknown attempt, if there was one.
+                self._running_task_dispatched = dispatched_before_attempt
+                logger.warning(f"广播发送未成功({bid} → {target_id}): {status}")
                 continue
-            if isinstance(result, dict):
-                raw_status = result.get("delivery_status") or result.get("status")
-                status = str(raw_status).lower() if raw_status is not None else ""
-                if status in ("failed", "blocked"):
-                    continue
-                if status == "unknown":
-                    return "unknown"
-                if status and status not in ("ok", "success", "sent", "0"):
-                    return "unknown"
-            return "sent"
+            logger.warning(f"广播发送结果未确认，不重发({bid} → {target_id}): {status}")
+            return "unknown"
         return "failed"
 
     async def _run_broadcast(
@@ -358,10 +371,8 @@ class Plugin:
                             raise RuntimeError("未收到 Bot 查询回执")
                         retcode = resp.get("retcode")
                         status = resp.get("status")
-                        if isinstance(retcode, bool):
+                        if isinstance(retcode, bool) or retcode is None:
                             valid_retcode = False
-                        elif retcode is None:
-                            valid_retcode = True
                         elif isinstance(retcode, (int, str)):
                             try:
                                 valid_retcode = int(retcode) == 0
@@ -395,10 +406,9 @@ class Plugin:
                             owner_map[str(item.get(id_key))] = [bid]
                             raw_targets[str(item.get(id_key))] = item
                 # 2) 逐目标发送(首选 bot 失败自动回退)
-                send = ws.send_private_msg if kind == "private" else ws.send_group_msg
                 for key, owner_bots in owner_map.items():
                     target_id = raw_targets[key].get(id_key)
-                    outcome = await self._send_once(owner_bots, send, target_id, content, kind)
+                    outcome = await self._send_once(owner_bots, target_id, content, kind)
                     if outcome == "sent":
                         sent += 1
                         if kind == "private":

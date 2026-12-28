@@ -16,6 +16,8 @@ from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from mohobot.ws_server import DeliveryResult
+
 _PLUGIN_PATH = Path(__file__).resolve().parent.parent / "plugins" / "broadcast" / "main.py"
 
 
@@ -41,9 +43,9 @@ class FakeWS:
 
     async def send_to_bot(self, bid, action, params, wait_response=False, timeout=None):
         if action == "get_friend_list":
-            return {"data": self.bot_friends.get(bid, [])}
+            return {"status": "ok", "retcode": 0, "data": self.bot_friends.get(bid, [])}
         if action == "get_group_list":
-            return {"data": self.bot_groups.get(bid, [])}
+            return {"status": "ok", "retcode": 0, "data": self.bot_groups.get(bid, [])}
         return {}
 
     async def send_private_msg(self, bid, uid, text):
@@ -55,6 +57,15 @@ class FakeWS:
         if ("group", bid, int(gid)) in self.fail_sends:
             raise RuntimeError("group send fail")
         self.sent.append(("group", bid, int(gid), text))
+
+    async def send_message_with_status(
+        self, bid, kind, target_id, text, *, source="auto", ack_timeout=5.0,
+    ):
+        key = (kind, bid, int(target_id))
+        if key in self.fail_sends:
+            return DeliveryResult(status="failed", reason="fake send failure")
+        self.sent.append((kind, bid, int(target_id), text))
+        return DeliveryResult(status="sent", confirmed=True)
 
 
 class StatusWS(FakeWS):
@@ -83,7 +94,7 @@ class StatusWS(FakeWS):
         status = self.statuses.get(key, "sent")
         if status == "sent":
             self.sent.append((kind, bid, int(target_id), text))
-        return SimpleNamespace(status=status)
+        return DeliveryResult(status=status, confirmed=status == "sent")
 
 
 def _make_event():
@@ -240,7 +251,7 @@ async def test_query_accepts_string_zero_retcode_and_optional_status() -> None:
     for response in (
         {"status": "ok", "retcode": "0", "data": [{"group_id": 7}]},
         {"status": "success", "retcode": "+0", "data": [{"group_id": 8}]},
-        {"retcode": 0, "data": [{"group_id": 9}]},
+        {"status": "ok", "retcode": 0, "data": [{"group_id": 9}]},
     ):
         Plugin = _load_plugin()
         base = _make_ws()
@@ -263,6 +274,36 @@ async def test_query_accepts_string_zero_retcode_and_optional_status() -> None:
         assert "查询失败 0 次" in summary, (response, summary)
         expected = ("group", "bot_001", response["data"][0]["group_id"])
         assert any(sent[:3] == expected for sent in ws.sent), (response, ws.sent)
+
+
+async def test_query_none_and_non_success_responses_are_failures() -> None:
+    """None and missing/nonzero retcodes must not masquerade as empty success."""
+    for response in (
+        None,
+        {"status": "ok", "data": []},
+        {"status": "ok", "retcode": None, "data": []},
+        {"status": "failed", "retcode": 0, "data": []},
+        {"status": "ok", "retcode": 1, "data": []},
+    ):
+        Plugin = _load_plugin()
+        base = _make_ws()
+        ws = StatusWS(
+            base.bot_groups,
+            base.bot_friends,
+            query_responses={("bot_001", "get_group_list"): response},
+        )
+        Plugin._ws_server = ws
+        plugin = Plugin()
+        plugin.plugin_config["send_interval"] = 0
+
+        await plugin._run_broadcast(
+            bot_id="bot_001", event=_make_event(),
+            content="查询失败广播", target_bot="bot_001", scope="群聊",
+        )
+
+        summary = ws.sent[-1][3]
+        assert "群聊 0 条" in summary, (response, summary)
+        assert "查询失败 1 次" in summary, (response, summary)
 
 
 async def test_offline_configured_bot_reports_query_failures_separately() -> None:
@@ -334,7 +375,8 @@ async def test_cancel_before_coroutine_entry_resets_running_guard() -> None:
         entered.set()
 
     plugin._run_broadcast = never_entered_body
-    plugin._pending = {"content": "取消测试", "expire": time.time() + 600}
+    pending = {"content": "取消测试", "expire": time.time() + 600}
+    plugin._pending = pending
     handled, reply = await plugin._confirm("bot_001", _make_event(), "bot_002", "群聊")
     assert handled and "已开始广播" in (reply or "")
     task = plugin._running_task
@@ -348,8 +390,8 @@ async def test_cancel_before_coroutine_entry_resets_running_guard() -> None:
     assert entered.is_set() is False
     assert plugin._running is False
     assert plugin._running_task is None
+    assert plugin._pending is pending
 
-    plugin._pending = {"content": "重试内容", "expire": time.time() + 600}
     handled, reply = await plugin._confirm("bot_001", _make_event(), "bot_002", "群聊")
     assert handled and "已开始广播" in (reply or "")
     retry_task = plugin._running_task
@@ -498,6 +540,7 @@ async def main() -> None:
     await test_status_send_only_sent_counts_success_and_failed_blocked_fallback()
     await test_status_unknown_is_separate_and_never_retried()
     await test_query_accepts_string_zero_retcode_and_optional_status()
+    await test_query_none_and_non_success_responses_are_failures()
     await test_offline_configured_bot_reports_query_failures_separately()
     await test_disabled_explicit_target_is_rejected_and_pending_kept()
     await test_cancel_before_coroutine_entry_resets_running_guard()
