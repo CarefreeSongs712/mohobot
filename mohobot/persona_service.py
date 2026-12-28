@@ -285,6 +285,11 @@ class PersonaService:
                             "user_id": user_id, "session_id": sid,
                             "name": session.get("name", sid), "persona_id": pid,
                         })
+            except FileNotFoundError:
+                # Directory enumeration can race a deleted/replaced session index;
+                # a missing index carries no live persona reference and must not
+                # block cleanup or restore validation.
+                continue
             except (OSError, ValueError) as exc:
                 relative = path.relative_to(self._data_dir)
                 raise ValueError(f"无法检查人设引用: {relative} ({exc})") from exc
