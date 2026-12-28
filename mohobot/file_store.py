@@ -6,6 +6,7 @@ concurrent write corruption while allowing parallel access to different files.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -202,6 +203,14 @@ class JSONLWriter:
 # ── JSON Reader / Writer (full-file, lock-protected) ──────────
 
 
+class JsonWriteRollbackError(OSError):
+    """The write failed and its post-replace compensation was not durable."""
+
+
+class JsonWriteCompensatedError(OSError):
+    """The write failed, but its previous contents were durably restored."""
+
+
 _NO_INITIAL_VALUE = object()
 
 
@@ -230,49 +239,145 @@ async def json_read(file_path: str | Path, *, create_if_missing: Any = _NO_INITI
         return json.loads(content)
 
 
-def _json_file_signature(path: Path) -> tuple[int, int, int, int, int] | None:
-    """Return a path identity/version token; only ENOENT means missing."""
+def _json_file_signature(path: Path) -> tuple[Any, ...] | None:
+    """Return metadata plus a content digest; only ENOENT means missing."""
     try:
-        info = path.stat()
+        with path.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            digest = hashlib.sha256(stream.read()).hexdigest()
     except FileNotFoundError:
         return None
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, digest)
 
 
 async def _json_write_if_unchanged_locked(
     path: Path,
     data: Any,
-    expected_signature: tuple[int, int, int, int, int] | None,
+    expected_signature: tuple[Any, ...] | None,
     pretty: bool = True,
-) -> tuple[int, int, int, int, int] | None:
-    """Replace JSON only when the caller's version token still matches."""
+) -> tuple[Any, ...] | None:
+    """Replace JSON only when the caller's version token still matches.
+
+    The temporary file is fsynced before replacement.  A directory fsync is
+    attempted after replacement on POSIX; if that durability step fails, the
+    previous bytes are restored before the error is propagated.
+    """
+    import asyncio
+
     kwargs = {"ensure_ascii": False}
     if pretty:
         kwargs["indent"] = 2
     content = json.dumps(data, **kwargs)
+    old_bytes = None
+    old_mode = 0o600
     try:
-        mode = stat.S_IMODE(path.stat().st_mode)
+        with path.open("rb") as original:
+            old_bytes = original.read()
+            info = os.fstat(original.fileno())
+        old_mode = stat.S_IMODE(info.st_mode)
+        old_signature = (
+            info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, hashlib.sha256(old_bytes).hexdigest(),
+        )
     except FileNotFoundError:
-        mode = 0o600
+        old_signature = None
+    if old_signature != expected_signature:
+        return None
     fd, temporary = tempfile.mkstemp(
         prefix=f".{path.name}-", suffix=".tmp", dir=path.parent,
     )
     temporary_path = Path(temporary)
     try:
         if hasattr(os, "fchmod"):
-            os.fchmod(fd, mode)
+            os.fchmod(fd, old_mode)
         os.close(fd)
         fd = -1
         if not hasattr(os, "fchmod"):
-            os.chmod(temporary_path, mode)
-        async with aiofiles.open(temporary_path, "w", encoding="utf-8") as f:
-            await f.write(content)
-            await f.flush()
+            os.chmod(temporary_path, old_mode)
+
+        def write_and_sync() -> None:
+            with temporary_path.open("w", encoding="utf-8") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+        writer_task = asyncio.create_task(asyncio.to_thread(write_and_sync))
+        try:
+            await asyncio.shield(writer_task)
+        except asyncio.CancelledError:
+            # A thread cannot be cancelled. Drain it before temp-file cleanup or
+            # caller compensation can race with an unfinished write.
+            current = asyncio.current_task()
+            while not writer_task.done():
+                try:
+                    await asyncio.shield(writer_task)
+                except asyncio.CancelledError:
+                    if current is not None:
+                        current.uncancel()
+                except Exception:
+                    break
+            raise
         if path.is_symlink():
             raise OSError(f"conditional JSON write refuses symlink: {path}")
         if _json_file_signature(path) != expected_signature:
             return None
         os.replace(temporary_path, path)
+        if os.name != "nt":
+            try:
+                directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError as durability_error:
+                # os.replace already committed the new inode. Restore the old
+                # bytes so callers still get an all-or-nothing failure.
+                try:
+                    if old_bytes is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        rollback_fd, rollback_name = tempfile.mkstemp(
+                            prefix=f".{path.name}-rollback-", suffix=".tmp", dir=path.parent,
+                        )
+                        rollback = Path(rollback_name)
+                        try:
+                            if hasattr(os, "fchmod"):
+                                os.fchmod(rollback_fd, old_mode)
+                            with os.fdopen(rollback_fd, "wb") as stream:
+                                rollback_fd = -1
+                                stream.write(old_bytes)
+                                stream.flush()
+                                os.fsync(stream.fileno())
+                            if rollback_fd >= 0:
+                                os.close(rollback_fd)
+                            os.replace(rollback, path)
+                        finally:
+                            if rollback_fd >= 0:
+                                os.close(rollback_fd)
+                            rollback.unlink(missing_ok=True)
+                    try:
+                        directory_fd = os.open(
+                            path.parent, os.O_RDONLY | os.O_DIRECTORY
+                        )
+                        try:
+                            os.fsync(directory_fd)
+                        finally:
+                            os.close(directory_fd)
+                    except OSError as rollback_sync_error:
+                        raise JsonWriteRollbackError(
+                            f"conditional JSON write rollback directory sync failed for {path}: "
+                            f"{rollback_sync_error}"
+                        ) from rollback_sync_error
+                except JsonWriteRollbackError:
+                    raise
+                except OSError as rollback_error:
+                    raise JsonWriteRollbackError(
+                        f"conditional JSON write rollback failed for {path}: {rollback_error}"
+                    ) from rollback_error
+                raise JsonWriteCompensatedError(
+                    f"conditional JSON write failed; previous contents restored for {path}: "
+                    f"{durability_error}"
+                ) from durability_error
         return _json_file_signature(path)
     finally:
         if fd >= 0:
@@ -300,9 +405,9 @@ async def json_write(file_path: str | Path, data: Any, pretty: bool = True) -> N
 async def json_write_if_unchanged(
     file_path: str | Path,
     data: Any,
-    expected_signature: tuple[int, int, int, int, int] | None,
+    expected_signature: tuple[Any, ...] | None,
     pretty: bool = True,
-) -> tuple[int, int, int, int, int] | None:
+) -> tuple[Any, ...] | None:
     """Conditionally replace a regular JSON file under its shared path lock.
 
     This narrow compare-and-replace API is for stores that carry a validated

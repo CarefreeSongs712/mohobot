@@ -14,14 +14,36 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import os
+import tempfile
 import time as _time
+import weakref
 from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
 from mohobot.ban.models import UserDataList, UserDataModel
-from mohobot.file_store import json_read, json_write_if_unchanged
+from mohobot.file_store import (
+    JsonWriteCompensatedError, JsonWriteRollbackError, _json_file_signature,
+    json_read, json_write_if_unchanged,
+)
+
+
+_store_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[Path, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _store_lock(path: Path) -> asyncio.Lock:
+    """Share each BanStore directory lock among same-loop store instances."""
+    loop = asyncio.get_running_loop()
+    locks = _store_locks.setdefault(loop, {})
+    lock = locks.get(path)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[path] = lock
+    return lock
 
 
 class BanStore:
@@ -35,12 +57,11 @@ class BanStore:
         # 所有公共操作(读/写/清理)串行化:
         # 并发 upsert 改内存后 await 写盘时, 若另一协程触发缓存重载
         # (从旧磁盘读)并整体替换缓存引用, 前者的内存修改会被覆盖丢失。
-        self._lock = asyncio.Lock()
-
         self.banlist_path = self._dir / "ban_list.json"
         self.banall_list_path = self._dir / "banall_list.json"
         self.passlist_path = self._dir / "pass_list.json"
         self.passall_list_path = self._dir / "passall_list.json"
+        self._lock: asyncio.Lock | None = None
 
         # 缓存: None 表示未加载
         self._ban_cache: dict[str, UserDataList] | None = None
@@ -54,23 +75,248 @@ class BanStore:
         self._file_health: dict[Path, bool] = {}
         self._file_errors: dict[Path, str] = {}
         self._trusted_files: set[Path] = set()
-        self._file_signatures: dict[Path, tuple[int, int, int, int, int] | None] = {}
+        self._file_signatures: dict[Path, tuple[Any, ...] | None] = {}
+        # The journal lives beside ban/ so whole-directory restore cannot erase it.
+        self._legacy_degraded_marker = self._dir / ".transaction-degraded"
+        self._legacy_transaction_marker_temp = self._dir / ".transaction-degraded.tmp"
+        self._degraded_marker = self._dir.parent / ".ban-transaction-state"
+        self._transaction_marker_temp = self._dir.parent / ".ban-transaction-state.tmp"
+        self._active_marker = self._dir.parent / ".ban-transaction-active"
+        self._transaction_degraded = self._marker_requires_fail_closed()
+        self._transaction_active = False
+        self._transaction_touched: set[Path] = set()
+
+    @staticmethod
+    def _marker_exists(path: Path) -> bool:
+        return path.exists() or path.is_symlink()
+
+    def _marker_state(self) -> str | None:
+        if self._degraded_marker.is_symlink():
+            return "unknown"
+        if not self._degraded_marker.exists():
+            return None
+        try:
+            lines = self._degraded_marker.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            return "unknown"
+        states = [line.partition("=")[2] for line in lines if line.startswith("state=")]
+        if len(states) != 1 or states[0] not in {"active", "healthy"}:
+            return "unknown"
+        return states[0]
+
+    def _marker_requires_fail_closed(self) -> bool:
+        if any(self._marker_exists(path) for path in (
+            self._legacy_degraded_marker,
+            self._legacy_transaction_marker_temp,
+            self._transaction_marker_temp,
+            self._active_marker,
+        )):
+            return True
+        if any(self._active_marker.parent.glob(".ban-transaction-active-*.tmp")):
+            return True
+        return self._marker_state() not in (None, "healthy")
+
+    def _marker_blocks_access(self) -> bool:
+        return self._marker_requires_fail_closed()
+
+    def _write_active_marker(self) -> bool:
+        """Persist an independent intent marker before changing any ban file.
+
+        The marker is intentionally separate from the state record: a failed
+        healthy-record replace/fsync cannot overwrite the only durable active
+        evidence and make a partial transaction look healthy after restart.
+        """
+        marker_fd = -1
+        marker_path: Path | None = None
+        try:
+            marker_fd, marker_name = tempfile.mkstemp(
+                prefix=".ban-transaction-active-", suffix=".tmp", dir=self._active_marker.parent,
+            )
+            marker_path = Path(marker_name)
+            with os.fdopen(marker_fd, "w", encoding="utf-8") as marker:
+                marker_fd = -1
+                marker.write("state=active\n")
+                marker.flush()
+                os.fsync(marker.fileno())
+            os.replace(marker_path, self._active_marker)
+            self._fsync_directory(self._active_marker.parent)
+            return True
+        except OSError as exc:
+            logger.critical("封禁事务活动标记写入失败: {}", exc)
+            return False
+        finally:
+            if marker_fd >= 0:
+                os.close(marker_fd)
+            if marker_path is not None:
+                marker_path.unlink(missing_ok=True)
+
+    def _clear_active_marker(self) -> bool:
+        try:
+            self._active_marker.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.critical("封禁事务活动标记清除失败: {}", exc)
+            return False
+        try:
+            self._fsync_directory(self._active_marker.parent)
+        except OSError as exc:
+            # The healthy record and new data are already durable. After unlink,
+            # rollback is unsafe: a restart could observe healthy without intent.
+            # If the unlink is lost on crash, the old marker fails closed instead.
+            logger.warning("封禁事务已提交，但断电后活动标记可能恢复: {}", exc)
+        return True
+
+    def _fsync_directory(self, directory: Path | None = None) -> None:
+        if os.name == "nt":
+            return
+        directory_fd = os.open(directory or self._dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+    def _fsync_tree(self, root: Path) -> None:
+        """Durably flush a restored tree before marking the journal healthy."""
+        if os.name == "nt":
+            return
+        directories = [root]
+        for path in root.rglob("*"):
+            if path.is_symlink():
+                continue
+            if path.is_dir():
+                directories.append(path)
+            elif path.is_file():
+                fd = os.open(path, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        for directory in sorted(directories, key=lambda item: len(item.parts), reverse=True):
+            self._fsync_directory(directory)
+
+    @property
+    def _lock(self) -> asyncio.Lock:
+        # Test clients and startup wiring may construct the store outside a
+        # running loop. Create the process-local shared lock on first use.
+        loop = asyncio.get_running_loop()
+        lock_state = getattr(self, "_BanStore__lock", None)
+        if lock_state is None or lock_state[0] is not loop:
+            lock_state = (loop, _store_lock(self._dir))
+            self.__lock = lock_state
+        return lock_state[1]
+
+    @_lock.setter
+    def _lock(self, value: asyncio.Lock | None) -> None:
+        self.__lock = None if value is None else (asyncio.get_running_loop(), value)
 
     # ── 读取/写入 ──────────────────────────────────────────────
 
     @staticmethod
-    def _signature(path: Path) -> tuple[int, int, int, int, int] | None:
-        """Return a cheap identity/version token; only ENOENT means missing."""
-        try:
-            info = path.stat()
-        except FileNotFoundError:
-            return None
-        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    def _signature(path: Path) -> tuple[Any, ...] | None:
+        """Return the shared metadata+content version token."""
+        return _json_file_signature(path)
 
     def _mark_invalid(self, path: Path, error: Exception | str) -> None:
         self._file_health[path] = False
         self._file_errors[path] = str(error)
         logger.error("封禁名单文件损坏或不可访问，保留原文件且暂不写回: {} ({})", path, error)
+
+    def _write_marker_state(
+        self, state: str, paths: list[Path], detail: Exception | str,
+    ) -> bool:
+        """Atomically persist the journal; only a durable healthy state opens access."""
+        payload = f"state={state}\nfiles={','.join(path.name for path in paths)}\ndetail={detail}\n"
+        try:
+            with self._transaction_marker_temp.open("x", encoding="utf-8") as marker:
+                marker.write(payload)
+                marker.flush()
+                os.fsync(marker.fileno())
+            os.replace(self._transaction_marker_temp, self._degraded_marker)
+            self._fsync_directory(self._degraded_marker.parent)
+            return True
+        except OSError as exc:
+            logger.critical("封禁事务标记写入失败: {}", exc)
+            return False
+
+    def _begin_transaction(self, paths: list[Path]) -> bool:
+        if self._transaction_active:
+            return True
+        if self._transaction_degraded or self._marker_blocks_access():
+            self._transaction_degraded = True
+            logger.error("封禁名单处于事务降级状态，拒绝写入: {}", self._degraded_marker)
+            return False
+        if not self._write_active_marker():
+            self._transaction_degraded = True
+            return False
+        if not self._write_marker_state("active", paths, "transaction in progress"):
+            self._transaction_degraded = True
+            return False
+        self._transaction_touched.clear()
+        self._transaction_active = True
+        return True
+
+    def _begin_restore_transaction(self, paths: list[Path]) -> bool:
+        """Validated backup restore is the only operation allowed to repair a sticky marker."""
+        if self._transaction_active:
+            return False
+        try:
+            self._transaction_marker_temp.unlink(missing_ok=True)
+            self._fsync_directory(self._degraded_marker.parent)
+        except OSError as exc:
+            logger.critical("无法准备封禁恢复事务标记: {}", exc)
+            return False
+        if not self._write_active_marker():
+            self._transaction_degraded = True
+            return False
+        if not self._write_marker_state("active", paths, "validated backup restore in progress"):
+            self._transaction_degraded = True
+            return False
+        self._transaction_degraded = True
+        self._transaction_active = True
+        self._transaction_touched.clear()
+        return True
+
+    def _write_degraded_marker(self, paths: list[Path], error: Exception | str) -> bool:
+        # Keep the durable active marker after an uncertain rollback.
+        self._transaction_active = False
+        self._transaction_degraded = True
+        for path in paths:
+            self._mark_invalid(path, "多文件事务补偿失败，需要人工检查")
+            self._trusted_files.discard(path)
+        logger.critical("封禁名单补偿失败，保留事务标记: {}", error)
+        return self._marker_exists(self._degraded_marker) or self._marker_exists(
+            self._transaction_marker_temp
+        )
+
+    def _finish_transaction(self, paths: list[Path]) -> bool:
+        if not self._write_marker_state("healthy", paths, "transaction completed"):
+            self._transaction_degraded = True
+            self._transaction_active = False
+            return False
+        # Keep the independent intent marker until the healthy state is
+        # durable.  Failure to remove it remains fail-closed on restart.
+        if not self._clear_active_marker():
+            self._transaction_degraded = True
+            self._transaction_active = False
+            return False
+        self._transaction_active = False
+        self._transaction_degraded = False
+        self._transaction_touched.clear()
+        return True
+
+    def _clear_degraded_marker(self) -> bool:
+        # A validated restore has replaced and fsynced ban/. Remove legacy
+        # in-directory markers, then atomically publish healthy outside that tree.
+        try:
+            self._legacy_degraded_marker.unlink(missing_ok=True)
+            self._legacy_transaction_marker_temp.unlink(missing_ok=True)
+            self._fsync_directory(self._dir)
+        except OSError as exc:
+            self._transaction_degraded = True
+            logger.critical("封禁事务标记修复前同步失败: {}", exc)
+            return False
+        return self._finish_transaction(
+            [self.banlist_path, self.banall_list_path, self.passlist_path, self.passall_list_path]
+        )
 
     def _mark_valid(self, path: Path) -> None:
         self._file_health[path] = True
@@ -78,6 +324,10 @@ class BanStore:
 
     def _degraded(self, path: Path) -> bool:
         """Corrupt ban files fail closed unless an actual trusted snapshot exists."""
+        if self._marker_blocks_access() and not self._transaction_active:
+            self._transaction_degraded = True
+        if self._transaction_degraded and not self._transaction_active:
+            return True
         attr = {
             self.banlist_path: self._ban_cache,
             self.banall_list_path: self._banall_cache,
@@ -181,18 +431,51 @@ class BanStore:
         if self._file_health.get(path, True) is False:
             logger.error("跳过覆盖损坏的封禁名单: {}", path)
             return False
+        owns_transaction = not self._transaction_active
+        if owns_transaction and not self._begin_transaction([path]):
+            return False
         expected = self._file_signatures.get(path)
         try:
             signature = await json_write_if_unchanged(path, payload, expected)
         except Exception as exc:
             logger.error("写入封禁名单失败，保留原文件和当前可信缓存: {} ({})", path, exc)
+            if isinstance(exc, JsonWriteRollbackError):
+                self._write_degraded_marker(
+                    [path], f"conditional write rollback was not durable: {exc}"
+                )
+            elif isinstance(exc, JsonWriteCompensatedError):
+                # Compensation used atomic replacement, so the restored file
+                # has a new inode/signature even though its contents are old.
+                self._file_signatures[path] = self._signature(path)
+                self._mark_valid(path)
+                if self._file_signatures[path] is None:
+                    self._trusted_files.discard(path)
+                else:
+                    self._trusted_files.add(path)
+            else:
+                try:
+                    disk_changed = self._signature(path) != expected
+                except OSError:
+                    disk_changed = True
+                if disk_changed:
+                    # The durable marker was written before this mutation.
+                    self._write_degraded_marker(
+                        [path], f"conditional write failed after disk version changed: {exc}"
+                    )
+            if owns_transaction and not self._transaction_degraded:
+                self._finish_transaction([path])
             return False
         if signature is None:
             self._mark_invalid(path, "写入前磁盘版本与已校验版本不一致")
+            if owns_transaction:
+                self._finish_transaction([path])
             return False
         self._file_signatures[path] = signature
         self._mark_valid(path)
         self._trusted_files.add(path)
+        self._transaction_touched.add(path)
+        if owns_transaction and not self._finish_transaction([path]):
+            return False
         return True
 
     async def _write_dict(self, path: Path, data: dict[str, UserDataList]) -> bool:
@@ -202,8 +485,102 @@ class BanStore:
         return await self._write_payload(path, [dict(i) for i in data])
 
     def _can_write(self, path: Path) -> bool:
+        if not self._transaction_active and (
+            self._transaction_degraded or self._marker_blocks_access()
+        ):
+            self._transaction_degraded = True
+            logger.error("封禁名单处于事务降级状态，请先人工修复: {}", self._degraded_marker)
+            return False
         if self._file_health.get(path, True) is False:
             logger.error("拒绝修改损坏的封禁名单，请先修复文件: {}", path)
+            return False
+        return True
+
+    async def _await_rollback(self, operation: Any) -> Any:
+        """Finish rollback despite repeated cancellation of the caller."""
+        current = asyncio.current_task()
+        task = asyncio.create_task(operation())
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if current is not None:
+                    current.uncancel()
+        return task.result()
+
+    async def _write_many(
+        self,
+        operations: list[tuple[Path, str, Any, Any]],
+        originals: dict[Path, Any],
+        present: dict[Path, bool],
+    ) -> bool:
+        """Commit multiple list files with a durable marker and compensation."""
+        if not operations:
+            return True
+        owns_transaction = not self._transaction_active
+        if owns_transaction and not self._begin_transaction(
+            [path for path, _, _, _ in operations]
+        ):
+            return False
+        attempted: list[tuple[Path, str, Any]] = []
+        try:
+            for path, attr, writer, value in operations:
+                attempted.append((path, attr, writer))
+                if not await writer(path, value):
+                    if not self._transaction_degraded:
+                        # A normal False is a pre-commit refusal (for example a
+                        # signature mismatch). A write/rollback error marks the
+                        # store sticky-degraded and leaves the active journal;
+                        # never overwrite that journal with a healthy commit.
+                        attempted.pop()
+                    raise OSError(f"写入失败: {path.name}")
+        except BaseException as error:
+            rollback_failed: list[str] = []
+
+            async def rollback() -> None:
+                for path, _attr, writer in reversed(attempted):
+                    try:
+                        if present.get(path, True):
+                            ok = await writer(path, copy.deepcopy(originals[path]))
+                        else:
+                            path.unlink(missing_ok=True)
+                            self._fsync_directory(path.parent)
+                            self._file_signatures[path] = None
+                            self._mark_valid(path)
+                            self._trusted_files.discard(path)
+                            ok = True
+                        if not ok:
+                            rollback_failed.append(path.name)
+                    except Exception as rollback_error:
+                        rollback_failed.append(path.name)
+                        logger.error("封禁名单补偿失败({}): {}", path, rollback_error)
+
+            try:
+                await self._await_rollback(rollback)
+            except Exception as rollback_error:
+                rollback_failed.append("rollback")
+                logger.error("封禁名单补偿任务异常: {}", rollback_error)
+
+            for path, attr, _writer, _value in operations:
+                if path in self._transaction_touched or path in {p for p, _, _ in attempted}:
+                    setattr(self, attr, copy.deepcopy(originals[path]))
+            self._cache_ts = 0
+            if rollback_failed:
+                self._write_degraded_marker(
+                    [path for path, _, _ in attempted],
+                    f"{error}; failed={rollback_failed}",
+                )
+            elif owns_transaction:
+                self._finish_transaction([path for path, _, _, _ in operations])
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            return False
+
+        for path, attr, _writer, value in operations:
+            setattr(self, attr, value)
+        if owns_transaction and not self._finish_transaction(
+            [path for path, _, _, _ in operations]
+        ):
             return False
         return True
 
@@ -512,27 +889,12 @@ class BanStore:
                 self.banall_list_path: copy.deepcopy(self._banall_cache or UserDataList()),
                 self.passall_list_path: copy.deepcopy(self._passall_cache or UserDataList()),
             }
-            completed: list[tuple[Path, str, Any]] = []
-            for path, attr, writer in ordered:
-                if not await writer(path, candidates[path]):
-                    rollback_failed = []
-                    for done_path, done_attr, done_writer in reversed(completed):
-                        if await done_writer(done_path, originals[done_path]):
-                            setattr(self, done_attr, originals[done_path])
-                        else:
-                            rollback_failed.append(done_path.name)
-                            self._mark_invalid(done_path, "重置补偿回滚失败")
-                            self._trusted_files.discard(done_path)
-                    if rollback_failed:
-                        logger.critical(
-                            "reset_user 写入失败且补偿回滚不完整，相关名单进入安全降级: {}",
-                            rollback_failed,
-                        )
-                        self._cache_ts = 0
-                    return False
-                setattr(self, attr, candidates[path])
-                completed.append((path, attr, writer))
-            return True
+            present = {path: path.exists() for path in paths}
+            return await self._write_many(
+                [(path, attr, writer, candidates[path]) for path, attr, writer in ordered],
+                originals,
+                present,
+            )
 
     # ── 清理 ───────────────────────────────────────────────────
 
@@ -549,16 +911,98 @@ class BanStore:
                 self._trusted_files.discard(path)
 
     async def _clear_banned_locked(self, *, allow_missing_files: bool = False) -> bool:
+        if not self._transaction_active and (
+            self._transaction_degraded or self._marker_blocks_access()
+        ):
+            self._transaction_degraded = True
+            logger.error("封禁名单处于事务降级状态，拒绝自动清理: {}", self._degraded_marker)
+            return False
         if allow_missing_files:
             self._accept_missing_files()
-        if not await self._clear_expired():
-            self._cache_ts = 0
-            return False
-        if not await self._clear_redundant():
-            self._cache_ts = 0
-            return False
         await self._load_all()
-        return True
+        paths = (
+            self.banlist_path, self.banall_list_path,
+            self.passlist_path, self.passall_list_path,
+        )
+        if any(self._file_health.get(path, True) is False for path in paths):
+            logger.error("封禁名单存在损坏文件，跳过全部清理")
+            return False
+
+        now = _time.time()
+
+        def keep_active(items: UserDataList) -> UserDataList:
+            return UserDataList(item for item in items if item.time == 0 or item.time > now)
+
+        ban_cache = copy.deepcopy(self._ban_cache or {})
+        banall = copy.deepcopy(self._banall_cache or UserDataList())
+        pass_cache = copy.deepcopy(self._pass_cache or {})
+        passall = copy.deepcopy(self._passall_cache or UserDataList())
+        originals = {
+            self.banlist_path: copy.deepcopy(ban_cache),
+            self.banall_list_path: copy.deepcopy(banall),
+            self.passlist_path: copy.deepcopy(pass_cache),
+            self.passall_list_path: copy.deepcopy(passall),
+        }
+
+        # Expiry and redundancy are calculated together, then persisted as one
+        # marker-protected transaction. Never commit half of a cross-file cleanup.
+        for cache in (ban_cache, pass_cache):
+            for session in list(cache):
+                cache[session] = keep_active(cache[session])
+                if not cache[session]:
+                    del cache[session]
+        banall = keep_active(banall)
+        passall = keep_active(passall)
+
+        passall_time = {item.uid: item.time for item in passall}
+        banall = UserDataList([
+            item for item in banall
+            if item.uid not in passall_time
+            or (passall_time[item.uid] < item.time and passall_time[item.uid] != 0)
+            or (item.time == 0 and passall_time[item.uid] != 0)
+        ])
+        for session in list(ban_cache):
+            pass_time = {item.uid: item.time for item in pass_cache.get(session, UserDataList())}
+            ban_cache[session] = UserDataList([
+                item for item in ban_cache[session]
+                if item.uid not in pass_time
+                or (pass_time[item.uid] < item.time and pass_time[item.uid] != 0)
+                or (item.time == 0 and pass_time[item.uid] != 0)
+            ])
+            if not ban_cache[session]:
+                del ban_cache[session]
+        combined = {item.uid for item in banall}
+        for records in ban_cache.values():
+            combined.update(item.uid for item in records)
+        passall = UserDataList(item for item in passall if item.uid in combined)
+        for session in list(pass_cache):
+            pass_cache[session] = UserDataList(
+                item for item in pass_cache[session] if item.uid in combined
+            )
+            if not pass_cache[session]:
+                del pass_cache[session]
+
+        candidates = {
+            self.banlist_path: ban_cache,
+            self.banall_list_path: banall,
+            self.passlist_path: pass_cache,
+            self.passall_list_path: passall,
+        }
+        writers = {
+            self.banlist_path: ("_ban_cache", self._write_dict),
+            self.banall_list_path: ("_banall_cache", self._write_list),
+            self.passlist_path: ("_pass_cache", self._write_dict),
+            self.passall_list_path: ("_passall_cache", self._write_list),
+        }
+        operations = [
+            (path, attr, writer, candidates[path])
+            for path, (attr, writer) in writers.items()
+            if candidates[path] != originals[path]
+        ]
+        if not operations:
+            return True
+        present = {path: path.exists() for path, _, _, _ in operations}
+        return await self._write_many(operations, originals, present)
 
     async def clear_banned(self, *, allow_missing_files: bool = False) -> bool:
         """清除过期与冗余记录；显式外部删除后可将缺失名单视为空文件。"""
@@ -567,20 +1011,38 @@ class BanStore:
 
     async def synchronize_external_update(
         self, operation: Any, *, allow_missing_files: bool = False,
+        cleanup: bool = True,
     ) -> tuple[Any, bool]:
-        """Serialize an external file update with ban operations and refresh caches."""
+        """Serialize external updates and refresh the in-memory ban snapshot."""
         async with self._lock:
+            paths = [
+                self.banlist_path, self.banall_list_path,
+                self.passlist_path, self.passall_list_path,
+            ]
+            if not self._begin_transaction(paths):
+                return None, False
             try:
                 result = await operation()
-            except BaseException:
-                if allow_missing_files:
-                    try:
-                        await self._clear_banned_locked(allow_missing_files=True)
-                    except Exception as exc:
-                        logger.error("外部封禁数据更新失败后刷新缓存也失败: {}", exc)
+                if cleanup:
+                    refreshed = await self._clear_banned_locked(
+                        allow_missing_files=allow_missing_files
+                    )
+                else:
+                    await self._load_all()
+                    refreshed = all(self._file_health.get(path, True) for path in paths)
+                if not refreshed:
+                    self._write_degraded_marker(paths, "外部更新后封禁名单刷新失败")
+                    return result, False
+                if not self._finish_transaction(paths):
+                    return result, False
+                return result, True
+            except BaseException as error:
+                self._write_degraded_marker(paths, f"外部封禁数据更新失败: {error}")
+                try:
+                    await self._load_all()
+                except Exception as exc:
+                    logger.error("外部封禁数据更新失败后刷新缓存也失败: {}", exc)
                 raise
-            refreshed = await self._clear_banned_locked(allow_missing_files=allow_missing_files)
-            return result, refreshed
 
     async def _clear_expired(self) -> bool:
         """清除已过期(非永久)的记录，失败时不继续清理解禁名单。"""
@@ -589,6 +1051,12 @@ class BanStore:
         pass_cache = await self._read_dict(self.passlist_path)
         banall = await self._read_list(self.banall_list_path)
         passall = await self._read_list(self.passall_list_path)
+        originals = {
+            self.banlist_path: copy.deepcopy(ban_cache),
+            self.banall_list_path: copy.deepcopy(banall),
+            self.passlist_path: copy.deepcopy(pass_cache),
+            self.passall_list_path: copy.deepcopy(passall),
+        }
         paths = (
             self.banlist_path,
             self.banall_list_path,
@@ -621,20 +1089,23 @@ class BanStore:
         banall_kept = keep_active(banall)
         passall_kept = keep_active(passall)
 
-        # Persist ban-side expiry removal before touching pass exceptions.
-        if ban_changed and not await self._write_dict(self.banlist_path, ban_cache):
-            return False
-        if len(banall_kept) != len(banall) and not await self._write_list(
-            self.banall_list_path, banall_kept
-        ):
-            return False
-        if pass_changed and not await self._write_dict(self.passlist_path, pass_cache):
-            return False
-        if len(passall_kept) != len(passall) and not await self._write_list(
-            self.passall_list_path, passall_kept
-        ):
-            return False
-        return True
+        operations: list[tuple[Path, str, Any, Any]] = []
+        if ban_changed:
+            operations.append((self.banlist_path, "_ban_cache", self._write_dict, ban_cache))
+        if len(banall_kept) != len(banall):
+            operations.append((
+                self.banall_list_path, "_banall_cache", self._write_list, banall_kept,
+            ))
+        if pass_changed:
+            operations.append((self.passlist_path, "_pass_cache", self._write_dict, pass_cache))
+        if len(passall_kept) != len(passall):
+            operations.append((
+                self.passall_list_path, "_passall_cache", self._write_list, passall_kept,
+            ))
+        if not operations:
+            return True
+        present = {path: path.exists() for path, _, _, _ in operations}
+        return await self._write_many(operations, originals, present)
 
     async def _clear_redundant(self) -> bool:
         """清理冗余: pass 覆盖 ban(按时间), 无 ban 对应的 pass 移除。
@@ -646,6 +1117,12 @@ class BanStore:
         passall = await self._read_list(self.passall_list_path)
         ban_cache = await self._read_dict(self.banlist_path)
         pass_cache = await self._read_dict(self.passlist_path)
+        originals = {
+            self.banlist_path: copy.deepcopy(ban_cache),
+            self.banall_list_path: copy.deepcopy(banall),
+            self.passlist_path: copy.deepcopy(pass_cache),
+            self.passall_list_path: copy.deepcopy(passall),
+        }
         paths = (
             self.banall_list_path,
             self.passall_list_path,
@@ -691,15 +1168,14 @@ class BanStore:
             else:
                 del pass_cache[session]
 
-        if not await self._write_dict(self.banlist_path, ban_cache):
-            return False
-        if not await self._write_list(self.banall_list_path, banall):
-            return False
-        if not await self._write_dict(self.passlist_path, pass_cache):
-            return False
-        if not await self._write_list(self.passall_list_path, passall):
-            return False
-        return True
+        operations = [
+            (self.banlist_path, "_ban_cache", self._write_dict, ban_cache),
+            (self.banall_list_path, "_banall_cache", self._write_list, banall),
+            (self.passlist_path, "_pass_cache", self._write_dict, pass_cache),
+            (self.passall_list_path, "_passall_cache", self._write_list, passall),
+        ]
+        present = {path: path.exists() for path, _, _, _ in operations}
+        return await self._write_many(operations, originals, present)
 
     # ── 面板数据 ───────────────────────────────────────────────
 

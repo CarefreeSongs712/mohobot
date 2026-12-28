@@ -131,6 +131,55 @@ async def test_conditional_json_write_replace_failure_preserves_original() -> No
     assert not list(root.glob(".state.json-*.tmp"))
 
 
+async def test_directory_fsync_failure_restores_original_and_propagates() -> None:
+    import os
+
+    from mohobot.file_store import JsonWriteRollbackError, _json_file_signature, json_write_if_unchanged
+
+    root = _tmp()
+    path = root / "state.json"
+    original = b'{"old": true}'
+    path.write_bytes(original)
+    signature = _json_file_signature(path)
+    real_fsync = os.fsync
+    calls = 0
+
+    def fail_directory_fsync(fd):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("directory sync failed")
+        return real_fsync(fd)
+
+    with patch("mohobot.file_store.os.fsync", side_effect=fail_directory_fsync):
+        try:
+            await json_write_if_unchanged(path, {"new": True}, signature)
+        except OSError as exc:
+            assert "directory sync failed" in str(exc)
+        else:
+            raise AssertionError("directory fsync failure must propagate")
+    assert path.read_bytes() == original
+
+    rollback_calls = 0
+
+    def fail_directory_and_rollback_fsync(fd):
+        nonlocal rollback_calls
+        rollback_calls += 1
+        if rollback_calls in (2, 4):
+            raise OSError("sync unavailable")
+        return real_fsync(fd)
+
+    with patch(
+        "mohobot.file_store.os.fsync", side_effect=fail_directory_and_rollback_fsync
+    ):
+        try:
+            await json_write_if_unchanged(path, {"new": True}, _json_file_signature(path))
+        except JsonWriteRollbackError as exc:
+            assert "rollback directory sync failed" in str(exc)
+        else:
+            raise AssertionError("failed rollback directory sync must be explicit")
+
+
 async def test_conditional_json_write_rejects_stale_signature_and_symlink() -> None:
     from mohobot.file_store import _json_file_signature, json_write_if_unchanged
 
@@ -211,6 +260,328 @@ async def test_reset_rolls_back_prior_file_when_later_write_fails() -> None:
     assert (await store.is_banned("group:1", "123")) == (False, "无理由")
 
 
+async def test_cleanup_compensates_when_later_file_write_fails() -> None:
+    from mohobot.ban.store import BanStore
+
+    store = BanStore(_tmp(), cache_ttl=0)
+    assert await store.upsert("ban", "123", session_key="group:1", reason="blocked")
+    assert await store.upsert("pass", "123", session_key="group:1", reason="exempt")
+    paths = (
+        store.banlist_path, store.banall_list_path,
+        store.passlist_path, store.passall_list_path,
+    )
+    before = {path: path.read_bytes() if path.exists() else None for path in paths}
+    write_dict = store._write_dict
+
+    async def fail_pass_write(path, data):
+        if path == store.passlist_path:
+            return False
+        return await write_dict(path, data)
+
+    with patch.object(store, "_write_dict", side_effect=fail_pass_write):
+        assert await store.clear_banned() is False
+
+    assert {path: path.read_bytes() if path.exists() else None for path in paths} == before
+    assert await store.is_banned("group:1", "123") == (False, "exempt")
+    assert store._marker_state() == "healthy"
+
+
+async def test_expired_cleanup_compensates_when_second_changed_file_fails() -> None:
+    from mohobot.ban.store import BanStore
+
+    root = _tmp()
+    store = BanStore(root, cache_ttl=0)
+    store.banlist_path.write_text(
+        json.dumps({"group:1": [{"uid": "123", "time": 1, "reason": "expired"}]}),
+        encoding="utf-8",
+    )
+    store.passlist_path.write_text(
+        json.dumps({"group:1": [{"uid": "456", "time": 1, "reason": "expired"}]}),
+        encoding="utf-8",
+    )
+    paths = (store.banlist_path, store.banall_list_path, store.passlist_path, store.passall_list_path)
+    before = {path: path.read_bytes() if path.exists() else None for path in paths}
+    write_dict = store._write_dict
+
+    async def fail_pass_write(path, data):
+        if path == store.passlist_path:
+            return False
+        return await write_dict(path, data)
+
+    with patch.object(store, "_write_dict", side_effect=fail_pass_write):
+        assert await store.clear_banned() is False
+
+    after = {path: path.read_bytes() if path.exists() else None for path in paths}
+    assert {path: json.loads(value) if value is not None else None for path, value in after.items()} == {
+        path: json.loads(value) if value is not None else None for path, value in before.items()
+    }
+    assert store._marker_state() == "healthy"
+
+
+async def test_expired_cleanup_cancellation_compensates_changed_file() -> None:
+    from mohobot.ban.store import BanStore
+
+    root = _tmp()
+    store = BanStore(root, cache_ttl=0)
+    store.banlist_path.write_text(
+        json.dumps({"group:1": [{"uid": "123", "time": 1, "reason": "expired"}]}),
+        encoding="utf-8",
+    )
+    store.passlist_path.write_text(
+        json.dumps({"group:1": [{"uid": "456", "time": 1, "reason": "expired"}]}),
+        encoding="utf-8",
+    )
+    paths = (store.banlist_path, store.banall_list_path, store.passlist_path, store.passall_list_path)
+    before = {
+        path: json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+        for path in paths
+    }
+    write_dict = store._write_dict
+    cancelled = False
+
+    async def cancel_pass_write(path, data):
+        nonlocal cancelled
+        if path == store.passlist_path and not cancelled:
+            cancelled = True
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+        return await write_dict(path, data)
+
+    with patch.object(store, "_write_dict", side_effect=cancel_pass_write):
+        try:
+            await store.clear_banned()
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("cleanup cancellation should propagate")
+
+    after = {
+        path: json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+        for path in paths
+    }
+    assert after == before
+    assert store._marker_state() == "healthy"
+
+
+async def test_redundant_cleanup_compensates_when_later_file_write_fails() -> None:
+    from mohobot.ban.store import BanStore
+
+    root = _tmp()
+    store = BanStore(root, cache_ttl=0)
+    store.banlist_path.write_text(
+        json.dumps({"group:1": [{"uid": "123", "time": 0, "reason": "blocked"}]}),
+        encoding="utf-8",
+    )
+    store.passlist_path.write_text(
+        json.dumps({"group:1": [{"uid": "123", "time": 0, "reason": "exempt"}]}),
+        encoding="utf-8",
+    )
+    await store._load_all()
+    before = {
+        store.banlist_path: json.loads(store.banlist_path.read_text(encoding="utf-8")),
+        store.banall_list_path: None,
+        store.passlist_path: json.loads(store.passlist_path.read_text(encoding="utf-8")),
+        store.passall_list_path: None,
+    }
+    write_list = store._write_list
+
+    async def fail_banall(path, data):
+        if path == store.banall_list_path:
+            return False
+        return await write_list(path, data)
+
+    with patch.object(store, "_write_list", side_effect=fail_banall):
+        assert await store._clear_redundant() is False
+
+    for path, expected in before.items():
+        actual = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+        assert actual == expected
+    assert store._marker_state() == "healthy"
+
+
+async def test_ban_store_instances_share_directory_lock() -> None:
+    from mohobot.ban.store import BanStore
+
+    root = _tmp()
+    first = BanStore(root, cache_ttl=0)
+    second = BanStore(root, cache_ttl=0)
+    assert first._lock is second._lock
+
+    async with first._lock:
+        write = asyncio.create_task(
+            second.upsert("ban", "456", session_key="group:1", reason="serialized")
+        )
+        await asyncio.sleep(0.01)
+        assert not write.done(), "same-directory BanStore writes must serialize"
+    assert await asyncio.wait_for(write, timeout=5)
+    assert await first.is_banned("group:1", "456") == (True, "serialized")
+
+
+async def test_failed_reset_compensation_is_sticky_and_fail_closed() -> None:
+    from mohobot.ban.store import BanStore
+
+    root = _tmp()
+    store = BanStore(root, cache_ttl=0)
+    assert await store.upsert("ban", "123", session_key="group:1", reason="blocked")
+    assert await store.upsert("pass", "123", session_key="group:1", reason="exempt")
+    write_dict = store._write_dict
+    write_list = store._write_list
+    pass_writes = 0
+
+    async def fail_passall(path, data):
+        if path == store.passall_list_path:
+            return False
+        return await write_list(path, data)
+
+    async def fail_pass_rollback(path, data):
+        nonlocal pass_writes
+        if path == store.passlist_path:
+            pass_writes += 1
+            if pass_writes == 2:
+                return False
+        return await write_dict(path, data)
+
+    with patch.object(store, "_write_list", side_effect=fail_passall), patch.object(
+        store, "_write_dict", side_effect=fail_pass_rollback
+    ):
+        assert await store.reset_user("123") is False
+
+    assert store._degraded_marker.is_file()
+    assert (await store.is_banned("group:1", "123"))[0] is True
+    assert all(item["degraded"] for item in (await store.get_all())["file_status"].values())
+    restarted = BanStore(root, cache_ttl=0)
+    assert (await restarted.is_banned("group:1", "123"))[0] is True
+    assert await restarted.upsert("ban", "123", session_key="group:1") is False
+
+
+async def test_reset_cancellation_compensates_all_files() -> None:
+    from mohobot.ban.store import BanStore
+
+    store = BanStore(_tmp(), cache_ttl=0)
+    assert await store.upsert("ban", "123", session_key="group:1", reason="blocked")
+    assert await store.upsert("pass", "123", session_key="group:1", reason="exempt")
+    paths = (
+        store.banlist_path, store.banall_list_path,
+        store.passlist_path, store.passall_list_path,
+    )
+    before = {path: path.read_bytes() if path.exists() else None for path in paths}
+    write_list = store._write_list
+    cancelled = False
+
+    async def cancel_at_passall(path, data):
+        nonlocal cancelled
+        if path == store.passall_list_path and not cancelled:
+            cancelled = True
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+        return await write_list(path, data)
+
+    with patch.object(store, "_write_list", side_effect=cancel_at_passall):
+        try:
+            await store.reset_user("123")
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("reset cancellation should propagate")
+
+    assert {path: path.read_bytes() if path.exists() else None for path in paths} == before
+    assert store._marker_state() == "healthy"
+    assert await store.is_banned("group:1", "123") == (False, "exempt")
+
+
+async def test_uncertain_single_file_rollback_marks_store_degraded() -> None:
+    import os
+
+    from mohobot.ban.store import BanStore
+
+    store = BanStore(_tmp(), cache_ttl=0)
+    assert await store.upsert("ban", "123", session_key="group:1", reason="trusted")
+    real_fsync = os.fsync
+    calls = 0
+
+    def fail_directory_and_rollback_fsync(fd):
+        nonlocal calls
+        calls += 1
+        if calls in (2, 3):
+            raise OSError("simulated durability failure")
+        return real_fsync(fd)
+
+    with patch("mohobot.file_store.os.fsync", side_effect=fail_directory_and_rollback_fsync):
+        assert await store.upsert("ban", "456", session_key="group:1") is False
+
+    assert store._degraded_marker.is_file()
+    assert await store.is_banned("group:1", "999") == (True, "封禁名单损坏，已安全降级拦截")
+    assert await store.upsert("ban", "789", session_key="group:1") is False
+
+
+async def test_transaction_marker_failure_blocks_mutation_and_survives_restart() -> None:
+    from mohobot.ban.store import BanStore
+
+    root = _tmp()
+    store = BanStore(root, cache_ttl=0)
+    before = {path: path.read_bytes() if path.exists() else None for path in (
+        store.banlist_path, store.banall_list_path, store.passlist_path, store.passall_list_path,
+    )}
+    with patch.object(store, "_write_marker_state", return_value=False):
+        assert await store.upsert("ban", "123", session_key="group:1") is False
+    assert {path: path.read_bytes() if path.exists() else None for path in before} == before
+    assert (await store.is_banned("group:1", "123"))[0] is True
+
+    # A leftover intent marker is ambiguous after a crash, so restart must fail closed.
+    restarted = BanStore(root, cache_ttl=0)
+    restarted._transaction_marker_temp.write_text("incomplete marker", encoding="utf-8")
+    restarted = BanStore(root, cache_ttl=0)
+    assert (await restarted.is_banned("group:1", "unknown"))[0] is True
+    assert await restarted.upsert("ban", "456", session_key="group:1") is False
+    restarted._transaction_marker_temp.unlink()
+
+
+async def test_successful_single_write_clears_intent_marker() -> None:
+    from mohobot.ban.store import BanStore
+
+    store = BanStore(_tmp(), cache_ttl=0)
+    assert await store.upsert("ban", "123", session_key="group:1") is True
+    assert store._marker_state() == "healthy"
+    assert not store._transaction_marker_temp.exists()
+    assert await store.is_banned("group:1", "123") == (True, "无理由")
+
+
+async def test_content_digest_detects_same_length_rewrite_and_fsync_precedes_replace() -> None:
+    import os
+
+    from mohobot.file_store import _json_file_signature, json_write_if_unchanged
+
+    root = _tmp()
+    path = root / "state.json"
+    path.write_bytes(b'{"a":1}')
+    old_stat = path.stat()
+    original_signature = _json_file_signature(path)
+    path.write_bytes(b'{"b":2}')
+    os.utime(path, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+    assert _json_file_signature(path) != original_signature
+    assert await json_write_if_unchanged(path, {"new": True}, original_signature) is None
+    assert path.read_bytes() == b'{"b":2}'
+
+    signature = _json_file_signature(path)
+    events = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def track_fsync(fd):
+        events.append("fsync")
+        return real_fsync(fd)
+
+    def track_replace(src, dst):
+        events.append("replace")
+        return real_replace(src, dst)
+
+    with patch("mohobot.file_store.os.fsync", side_effect=track_fsync), patch(
+        "mohobot.file_store.os.replace", side_effect=track_replace
+    ):
+        assert await json_write_if_unchanged(path, {"synced": True}, signature)
+    assert events.index("fsync") < events.index("replace")
+
+
 def test_panel_dec_session_actions_require_session_key() -> None:
     from fastapi.testclient import TestClient
 
@@ -250,9 +621,22 @@ async def main() -> None:
     await test_reload_corruption_retains_last_trusted_snapshot()
     await test_write_failure_keeps_disk_and_cache_unchanged()
     await test_conditional_json_write_replace_failure_preserves_original()
+    await test_directory_fsync_failure_restores_original_and_propagates()
     await test_conditional_json_write_rejects_stale_signature_and_symlink()
     await test_missing_trusted_ban_file_keeps_snapshot_and_refuses_write()
     await test_reset_rejects_corrupt_list_without_mutating_other_lists()
+    await test_reset_rolls_back_prior_file_when_later_write_fails()
+    await test_cleanup_compensates_when_later_file_write_fails()
+    await test_expired_cleanup_compensates_when_second_changed_file_fails()
+    await test_expired_cleanup_cancellation_compensates_changed_file()
+    await test_redundant_cleanup_compensates_when_later_file_write_fails()
+    await test_ban_store_instances_share_directory_lock()
+    await test_failed_reset_compensation_is_sticky_and_fail_closed()
+    await test_reset_cancellation_compensates_all_files()
+    await test_transaction_marker_failure_blocks_mutation_and_survives_restart()
+    await test_successful_single_write_clears_intent_marker()
+    await test_content_digest_detects_same_length_rewrite_and_fsync_precedes_replace()
+    await test_uncertain_single_file_rollback_marks_store_degraded()
     test_panel_dec_session_actions_require_session_key()
 
 

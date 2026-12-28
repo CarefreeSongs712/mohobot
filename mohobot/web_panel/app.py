@@ -1964,7 +1964,9 @@ class WebPanel:
                 ban_dir = root / "ban"
                 if ban_dir.exists():
                     for f in ban_dir.rglob("*"):
-                        if f.is_file():
+                        if f.is_file() and f.name not in {
+                            ".transaction-degraded", ".transaction-degraded.tmp",
+                        }:
                             files.append((f"ban/{f.relative_to(ban_dir).as_posix()}", f))
 
             if "personas" in dir_set:
@@ -2213,6 +2215,55 @@ class WebPanel:
             """
             if "contexts" in dir_set:
                 _validate_restore_contexts(tmp_dir, bot_list)
+            if "ban" in dir_set:
+                from mohobot.ban.store import BanStore
+
+                ban_root = tmp_dir / "ban"
+                if not ban_root.is_dir():
+                    raise ValueError("备份缺少封禁名单目录，拒绝恢复")
+                if ban_root.exists():
+                    schemas = {
+                        "ban_list.json": ("dict",),
+                        "pass_list.json": ("dict",),
+                        "banall_list.json": ("list",),
+                        "passall_list.json": ("list",),
+                    }
+                    validated_files = 0
+                    for path in sorted(ban_root.rglob("*")):
+                        if path.name not in schemas:
+                            continue  # Preserve forward-compatible auxiliary files.
+                        if path.parent != ban_root:
+                            raise ValueError(
+                                f"备份封禁名单必须位于 ban 根目录，拒绝嵌套路径: "
+                                f"{path.relative_to(ban_root).as_posix()}"
+                            )
+                        if path.is_symlink() or not path.is_file():
+                            raise ValueError(
+                                f"备份封禁名单路径不是普通文件，拒绝恢复: {path.name}"
+                            )
+                        parsed = _read_backup_json(path, f"封禁名单 {path.name}")
+                        expected = schemas[path.name][0]
+                        if (expected == "dict" and not isinstance(parsed, dict)) or (
+                            expected == "list" and not isinstance(parsed, list)
+                        ):
+                            raise ValueError(f"备份封禁名单格式非法，拒绝恢复: {path.name}")
+                        try:
+                            if expected == "dict":
+                                for session, records in parsed.items():
+                                    if not isinstance(session, str) or not isinstance(records, list):
+                                        raise ValueError("会话记录格式非法")
+                                    for record in records:
+                                        BanStore._record(record)
+                            else:
+                                for record in parsed:
+                                    BanStore._record(record)
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError(
+                                f"备份封禁名单记录非法，拒绝恢复: {path.name}: {exc}"
+                            ) from exc
+                        validated_files += 1
+                    if validated_files == 0:
+                        raise ValueError("备份缺少封禁名单文件，拒绝恢复")
             if "personas" in dir_set:
                 source = tmp_dir / "personas" / "personas.json"
                 if not source.is_file():
@@ -2331,11 +2382,74 @@ class WebPanel:
                         database = (_restore_database_paths(tmp_dir)
                                     if "database" in dir_set else None)
                         async def restore_transaction():
-                            result = await self._restore_persona_data(
-                                tmp_dir, bot_list, dir_set, database=database)
-                            if "contexts" in dir_set and self._persona_service is not None:
-                                self._persona_service.invalidate_references()
-                            return result
+                            async def apply_restore():
+                                async def verify_ban_restore() -> None:
+                                    store = self._ban_store
+                                    if store is None:
+                                        return
+                                    if not store._transaction_active:
+                                        raise RuntimeError("封禁恢复事务标记未建立")
+                                    # A partial ban backup intentionally leaves omitted lists absent.
+                                    # Accept those missing paths before the single final refresh, or a
+                                    # previously trusted file would be treated as unexpected loss.
+                                    store._accept_missing_files()
+                                    await store._load_all()
+                                    paths = (
+                                        store.banlist_path, store.banall_list_path,
+                                        store.passlist_path, store.passall_list_path,
+                                    )
+                                    if not all(
+                                        store._file_health.get(path, True) for path in paths
+                                    ):
+                                        raise RuntimeError("恢复后的封禁名单未通过校验")
+
+                                result = await self._restore_persona_data(
+                                    tmp_dir, bot_list, dir_set, database=database,
+                                    post_restore=(verify_ban_restore if "ban" in dir_set else None),
+                                )
+                                if "contexts" in dir_set and self._persona_service is not None:
+                                    self._persona_service.invalidate_references()
+                                return result
+
+                            if "ban" in dir_set and self._ban_store is not None:
+                                import copy
+
+                                store = self._ban_store
+                                async with store._lock:
+                                    cache_snapshot = {
+                                        "_ban_cache": copy.deepcopy(store._ban_cache),
+                                        "_banall_cache": copy.deepcopy(store._banall_cache),
+                                        "_pass_cache": copy.deepcopy(store._pass_cache),
+                                        "_passall_cache": copy.deepcopy(store._passall_cache),
+                                        "_cache_ts": store._cache_ts,
+                                        "_file_health": dict(store._file_health),
+                                        "_file_errors": dict(store._file_errors),
+                                        "_trusted_files": set(store._trusted_files),
+                                        "_file_signatures": dict(store._file_signatures),
+                                        "_transaction_degraded": store._transaction_degraded,
+                                        "_transaction_active": store._transaction_active,
+                                        "_transaction_touched": set(store._transaction_touched),
+                                    }
+                                    paths = [
+                                        store.banlist_path, store.banall_list_path,
+                                        store.passlist_path, store.passall_list_path,
+                                    ]
+                                    if not store._begin_restore_transaction(paths):
+                                        raise RuntimeError("无法建立封禁恢复事务标记，未执行恢复")
+                                    try:
+                                        result = await apply_restore()
+                                        if not store._finish_transaction(paths):
+                                            raise RuntimeError("封禁恢复完成但事务标记未能安全收尾")
+                                        return result
+                                    except BaseException:
+                                        # A failed restore keeps the durable active marker: the
+                                        # directory compensation is not fsynced and cannot clear it.
+                                        for attr, value in cache_snapshot.items():
+                                            setattr(store, attr, value)
+                                        store._transaction_active = False
+                                        store._transaction_degraded = True
+                                        raise
+                            return await apply_restore()
 
                         # Only the first request cancellation reaches the
                         # transaction. Keep the lock, barrier and upload alive
@@ -2353,14 +2467,6 @@ class WebPanel:
                 raise HTTPException(status_code=500, detail=f"恢复失败: {e}")
             finally:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-
-            # 恢复封禁数据后刷新拦截器缓存(否则 60s TTL 内用旧名单)
-            if "ban" in dir_set and self._ban_store is not None:
-                try:
-                    if not await self._ban_store.clear_banned(allow_missing_files=True):
-                        logger.warning("恢复后清理封禁缓存失败，名单可能需要手动检查")
-                except Exception as e:
-                    logger.warning(f"恢复后刷新封禁缓存失败: {e}")
 
             logger.info(f"Web panel: 恢复完成 ({restored} 个文件, 范围={sorted(dir_set)})")
             return {"status": "ok", "restored": restored}
@@ -2623,7 +2729,7 @@ class WebPanel:
 
     async def _restore_persona_data(
         self, tmp_dir: Path, bot_list: list[str] | None, dir_set: set[str], *,
-        database: tuple[Path, Path] | None = None,
+        database: tuple[Path, Path] | None = None, post_restore: Any = None,
     ) -> int:
         """Restore and compensate under persona -> context maintenance locks.
 
@@ -2739,6 +2845,8 @@ class WebPanel:
                             for target in targets:
                                 if target.parent.name == "contexts":
                                     bump(target.name)
+                    if post_restore is not None:
+                        await post_restore()
                     return restored + int(restore_library)
                 except BaseException as error:
                     failures = []
@@ -2816,6 +2924,9 @@ class WebPanel:
                     shutil.rmtree(dst)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(src, dst)
+                if self._ban_store is not None:
+                    self._ban_store._fsync_tree(dst)
+                    self._ban_store._fsync_directory(dst.parent)
                 restored += sum(1 for _ in src.rglob("*") if _.is_file())
 
         for d in ("history", "contexts"):
