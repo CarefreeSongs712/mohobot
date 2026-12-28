@@ -16,6 +16,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+from mohobot.context_route import (
+    iter_context_chats,
+    validate_chat_id,
+    validate_context_id,
+    validate_session_id,
+)
 from mohobot.file_store import _get_lock
 from mohobot.models.config import BotConfig
 from mohobot.services.keyword_editor import (
@@ -249,8 +255,14 @@ class PersonaService:
         # Read only the fields needed for references. Old indices must not be migrated
         # by a list request; safety-critical callers still reject unreadable bindings.
         base = self._data_dir / "contexts"
-        for path in sorted(base.glob("*/private/*/session_index.json")):
+        context_chats = iter_context_chats(base)
+        for chat_type, chat_dir in context_chats:
+            if chat_type != "private":
+                continue
+            path = chat_dir / "session_index.json"
             try:
+                bot_id = path.parent.parent.parent.name
+                user_id = path.parent.name
                 index = json.loads(path.read_text(encoding="utf-8"))
                 sessions = index.get("sessions") if isinstance(index, dict) else None
                 if not isinstance(sessions, list):
@@ -260,7 +272,8 @@ class PersonaService:
                     if not isinstance(session, dict):
                         raise ValueError("session 字段非法")
                     sid = session.get("id")
-                    if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", sid) or sid in seen:
+                    validate_session_id(sid)
+                    if sid in seen:
                         raise ValueError("session ID 非法或重复")
                     seen.add(sid)
                     pid = session.get("persona_id", "")
@@ -268,8 +281,8 @@ class PersonaService:
                         raise ValueError("人设引用非法")
                     if pid:
                         references.append({
-                            "type": "session", "bot_id": path.parent.parent.parent.name,
-                            "user_id": path.parent.name, "session_id": sid,
+                            "type": "session", "bot_id": bot_id,
+                            "user_id": user_id, "session_id": sid,
                             "name": session.get("name", sid), "persona_id": pid,
                         })
             except (OSError, ValueError) as exc:
@@ -319,10 +332,10 @@ class PersonaService:
 
     @staticmethod
     def _safe_component(value, field: str) -> str:
-        value = str(value)
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
-            raise ValueError(f"{field}非法")
-        return value
+        try:
+            return validate_context_id(str(value), field)
+        except ValueError as exc:
+            raise ValueError(f"{field}非法") from exc
 
     def _bot(self, bot_id: str) -> BotConfig:
         bot_id = self._safe_component(bot_id, "bot_id")
@@ -337,10 +350,12 @@ class PersonaService:
     def _session_args(self, bot_id, user_id, session_id=None):
         cfg = self._bot(bot_id)
         user_id = str(user_id)
-        if not re.fullmatch(r"[0-9]+", user_id):
-            raise ValueError("用户ID必须是数字")
+        try:
+            validate_chat_id(user_id)
+        except ValueError as exc:
+            raise ValueError("用户ID必须是1至20位数字") from exc
         if session_id is not None:
-            session_id = self._safe_component(session_id, "session_id")
+            session_id = validate_session_id(str(session_id))
         return cfg, user_id, session_id
 
     async def update_bot_config(

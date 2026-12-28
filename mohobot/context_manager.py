@@ -15,8 +15,8 @@ from __future__ import annotations
 import copy
 import json
 import os
-import time
 import re
+import time
 import uuid
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -26,30 +26,12 @@ from typing import Any
 
 from loguru import logger
 
+from mohobot.context_route import (
+    validate_context_id as _validate_context_id,
+    validate_context_route as _validate_context_ids,
+    validate_session_id as _validate_session_id,
+)
 from mohobot.file_store import _get_lock, json_read, json_update, json_write
-
-
-_SAFE_CONTEXT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
-_CHAT_ID_RE = re.compile(r"[0-9]+\Z")
-
-
-def _validate_context_id(value: str, label: str) -> str:
-    if not isinstance(value, str) or not _SAFE_CONTEXT_ID.fullmatch(value):
-        raise ValueError(f"{label} 无效")
-    return value
-
-
-def _validate_context_ids(bot_id, chat_type, chat_id) -> None:
-    """Reject path-bearing IDs before locks or filesystem paths are derived."""
-    _validate_context_id(bot_id, "bot_id")
-    if chat_type not in ("private", "group"):
-        raise ValueError("chat_type 无效")
-    if not isinstance(chat_id, str) or not _CHAT_ID_RE.fullmatch(chat_id):
-        raise ValueError("chat_id 无效")
-
-
-def _validate_session_id(session_id: str) -> str:
-    return _validate_context_id(session_id, "session_id")
 
 
 def _chat_locked(method):
@@ -210,9 +192,12 @@ class ContextManager:
         changed = False
         seen = set()
         for session in data["sessions"]:
-            if (not isinstance(session, dict) or not isinstance(session.get("id"), str)
-                    or not _SAFE_CONTEXT_ID.fullmatch(session["id"])):
+            if not isinstance(session, dict):
                 raise ValueError("会话索引含非法会话")
+            try:
+                _validate_session_id(session.get("id"))
+            except ValueError as exc:
+                raise ValueError("会话索引含非法会话") from exc
             if session["id"] in seen:
                 raise ValueError("会话索引含重复ID")
             seen.add(session["id"])
@@ -835,7 +820,9 @@ class ContextManager:
                 if not chat_dir.is_dir():
                     continue
                 chat_id = chat_dir.name
-                if not _CHAT_ID_RE.fullmatch(chat_id):
+                try:
+                    _validate_context_ids(bot_id, chat_type, chat_id)
+                except ValueError:
                     logger.warning(
                         f"跳过非法历史上下文目录: {chat_type}:{chat_id}"
                     )

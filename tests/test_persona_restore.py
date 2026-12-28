@@ -100,6 +100,77 @@ async def test_context_restore_changes_generation_and_checks_binding():
             await panel.stop()
 
 
+async def test_persona_reference_scan_rejects_invalid_context_ids():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        bot, _, service, panel = await setup(root)
+        try:
+            chat = root / "contexts" / bot.bot_id / "private" / "3001"
+            index_path = chat / "session_index.json"
+            valid = json.loads(index_path.read_text(encoding="utf-8"))
+            invalid_session = json.loads(json.dumps(valid))
+            invalid_session["sessions"][0]["id"] = invalid_session["active"] = "s" * 129
+            index_path.write_text(json.dumps(invalid_session), encoding="utf-8")
+            try:
+                service._scan_references()
+            except ValueError as exc:
+                assert "session_id" in str(exc)
+            else:
+                raise AssertionError("persona scan accepted an overlong session ID")
+
+            index_path.write_text(json.dumps(valid), encoding="utf-8")
+            invalid_chat = root / "contexts" / bot.bot_id / "private" / "u1"
+            invalid_chat.mkdir()
+            (invalid_chat / "session_index.json").write_text(json.dumps(valid), encoding="utf-8")
+            try:
+                service._scan_references()
+            except ValueError as exc:
+                assert "chat_id 无效" in str(exc)
+            else:
+                raise AssertionError("persona scan accepted a nonnumeric chat ID")
+        finally:
+            await panel.stop()
+
+
+async def test_persona_aware_restore_rejects_context_route_contract_violations():
+    with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as backup:
+        root = Path(td)
+        bot, context, service, panel = await setup(root)
+        try:
+            live = root / "contexts" / bot.bot_id / "private" / "3001" / "session_index.json"
+            live_before = live.read_bytes()
+            target = Path(backup) / "contexts" / bot.bot_id / "private" / "3001"
+            target.mkdir(parents=True)
+            index = json.loads(live.read_text(encoding="utf-8"))
+            index["sessions"][0]["id"] = index["active"] = "s" * 129
+            (target / "session_index.json").write_text(json.dumps(index), encoding="utf-8")
+            (target / f"{'s' * 129}.json").write_text("[]", encoding="utf-8")
+            try:
+                await panel._restore_persona_data(Path(backup), None, {"contexts"})
+            except ValueError as exc:
+                assert "session ID" in str(exc)
+            else:
+                raise AssertionError("persona-aware restore accepted an overlong session ID")
+            assert live.read_bytes() == live_before
+
+            (target / "session_index.json").unlink()
+            (target / f"{'s' * 129}.json").unlink()
+            invalid_chat = Path(backup) / "contexts" / bot.bot_id / "private" / "u1"
+            invalid_chat.mkdir(parents=True)
+            valid_index = json.loads(live.read_text(encoding="utf-8"))
+            (invalid_chat / "session_index.json").write_text(json.dumps(valid_index), encoding="utf-8")
+            (invalid_chat / "sess_main.json").write_text("[]", encoding="utf-8")
+            try:
+                await panel._restore_persona_data(Path(backup), None, {"contexts"})
+            except ValueError as exc:
+                assert "chat_id" in str(exc)
+            else:
+                raise AssertionError("persona-aware restore accepted a nonnumeric chat ID")
+            assert live.read_bytes() == live_before
+        finally:
+            await panel.stop()
+
+
 async def test_joint_restore_drops_replaced_session_only_reference():
     with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as backup:
         root = Path(td)

@@ -280,6 +280,110 @@ async def test_restore_rejects_corrupted_contexts_backup(tmp_path):
         {"role": "user", "content": "keep"}]
 
 
+async def test_restore_context_route_contract_boundaries(tmp_path):
+    from mohobot.context_manager import ContextManager
+
+    data_dir = tmp_path / "data"
+    live_chat = _write_private_chat(
+        data_dir, entries=[{"role": "user", "content": "keep"}]
+    )
+    cm = ContextManager(data_dir=str(data_dir))
+    panel, _ = _build_panel(tmp_path, context_manager=cm)
+    before = {p.relative_to(data_dir).as_posix(): p.read_bytes()
+              for p in (data_dir / "contexts").rglob("*") if p.is_file()}
+    manifest = json.dumps({"format": "mohobot-data-backup", "version": 2})
+
+    def payload_for(bot_id="bot_001", chat_type="private", chat_id="1002", session_id="sess_main"):
+        index = {
+            "sessions": [{"id": session_id, "name": "边界会话", "created": 1700000000,
+                          "generation": secrets.token_hex(16), "persona_id": ""}],
+            "active": session_id,
+        }
+        prefix = f"contexts/{bot_id}/{chat_type}/{chat_id}"
+        return _zip_bytes({
+            f"{prefix}/session_index.json": json.dumps(index),
+            f"{prefix}/{session_id}.json": "[]",
+            "mohobot-backup.json": manifest,
+        })
+
+    try:
+        async with _client(panel) as client:
+            auth = await _login(client)
+
+            sid_128 = "s" * 128
+            response = await _restore(client, auth, payload_for(session_id=sid_128), ["contexts"])
+            assert response.status_code == 200, response.text
+            sessions = await client.get("/api/contexts/bot_001/private/1002", headers=auth)
+            detail = await client.get(
+                f"/api/contexts/bot_001/private/1002/session/{sid_128}", headers=auth)
+            assert sessions.status_code == 200, sessions.text
+            assert detail.status_code == 200, detail.text
+
+            # Restore the original live context before every rejection case so the
+            # assertion proves validation happened before replacement.
+            live_chat.mkdir(parents=True, exist_ok=True)
+            for rel, content in before.items():
+                target = data_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+            stable = {p.relative_to(data_dir).as_posix(): p.read_bytes()
+                      for p in (data_dir / "contexts").rglob("*") if p.is_file()}
+
+            invalid = (
+                ("129-char session", payload_for(session_id="s" * 129)),
+                ("nonnumeric chat", payload_for(chat_id="u1")),
+                ("invalid bot", payload_for(bot_id="bad.bot")),
+                ("unknown chat type", payload_for(chat_type="direct")),
+                ("too-long chat", payload_for(chat_id="9" * 21)),
+            )
+            for label, payload in invalid:
+                response = await _restore(client, auth, payload, ["contexts"])
+                assert response.status_code == 400, f"{label}: {response.text}"
+                current = {p.relative_to(data_dir).as_posix(): p.read_bytes()
+                           for p in (data_dir / "contexts").rglob("*") if p.is_file()}
+                assert current == stable, f"{label}: invalid restore changed live contexts"
+    finally:
+        await panel.stop()
+
+
+async def test_backup_rejects_context_tree_outside_route_contract(tmp_path):
+    from mohobot.context_manager import ContextManager
+
+    invalid_paths = (
+        ("bot_001", "private", "u1", "sess_main"),
+        ("bad.bot", "private", "1001", "sess_main"),
+        ("bot_001", "direct", "1001", "sess_main"),
+        ("bot_001", "private", "9" * 21, "sess_main"),
+        ("bot_001", "private", "1001", "s" * 129),
+    )
+    for index, (bot_id, chat_type, chat_id, session_id) in enumerate(invalid_paths):
+        case_root = tmp_path / f"case-{index}"
+        data_dir = case_root / "data"
+        chat_dir = data_dir / "contexts" / bot_id / chat_type / chat_id
+        chat_dir.mkdir(parents=True)
+        session_index = {
+            "sessions": [{"id": session_id, "name": "bad", "created": 1,
+                          "generation": secrets.token_hex(16), "persona_id": ""}],
+            "active": session_id,
+        }
+        (chat_dir / "session_index.json").write_text(json.dumps(session_index), encoding="utf-8")
+        (chat_dir / f"{session_id}.json").write_text("[]", encoding="utf-8")
+        panel, _ = _build_panel(
+            case_root, context_manager=ContextManager(data_dir=str(data_dir)))
+        try:
+            async with _client(panel) as client:
+                auth = await _login(client)
+                response = await client.post(
+                    "/api/data/backup",
+                    json={"data": {"bots": "all", "dirs": ["contexts"]}},
+                    headers=auth,
+                )
+                assert response.status_code == 400, (
+                    bot_id, chat_type, chat_id, session_id, response.status_code, response.text)
+        finally:
+            await panel.stop()
+
+
 async def test_cleanup_contexts_advances_group_generation(tmp_path):
     """清理 contexts 后, 清理前捕获的群聊在途回复不得重建上下文。"""
     from mohobot.context_manager import ContextManager

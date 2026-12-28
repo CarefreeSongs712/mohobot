@@ -30,6 +30,11 @@ import zipfile
 from pathlib import Path
 from typing import Any, AsyncGenerator
 
+from mohobot.context_route import (
+    iter_context_chats,
+    validate_context_route,
+    validate_session_id,
+)
 from mohobot.interceptors.plugin_system import (
     PluginNamespaceConflict,
     PluginNotFound,
@@ -1711,13 +1716,12 @@ class WebPanel:
         def _validate_context_route(
             bot_id: str, chat_type: str, chat_id: str, session_id: str | None = None,
         ) -> None:
-            self._safe_id(bot_id, "bot_id")
-            if chat_type not in ("private", "group"):
-                raise HTTPException(status_code=400, detail="chat_type 无效")
-            if not re.fullmatch(r"[0-9]+", chat_id):
-                raise HTTPException(status_code=400, detail="chat_id 无效")
-            if session_id is not None:
-                self._safe_id(session_id, "session_id")
+            try:
+                validate_context_route(bot_id, chat_type, chat_id)
+                if session_id is not None:
+                    validate_session_id(session_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         @app.get("/api/contexts")
         async def list_chats(request: Request):
@@ -2034,6 +2038,8 @@ class WebPanel:
             bot_list: list[str] | None, dir_set: set[str], snapshot_dir: Path,
         ) -> int:
             """在维护协议内把选定范围复制成一份静态快照(之后才允许压缩打包)。"""
+            if "contexts" in dir_set:
+                iter_context_chats(self._data_dir / "contexts", bot_list)
             copied = 0
             for arcname, path in _collect_data_files(bot_list, dir_set):
                 dst = snapshot_dir / arcname
@@ -2059,8 +2065,10 @@ class WebPanel:
                         if not isinstance(session, dict):
                             continue
                         sid = session.get("id")
-                        if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
-                            raise ValueError("备份源含非法会话ID")
+                        try:
+                            validate_session_id(sid)
+                        except ValueError as exc:
+                            raise ValueError("备份源含非法会话ID") from exc
                         path = index_path.parent / f"{sid}.json"
                         if not path.exists():
                             if sid != "sess_main":
@@ -2135,8 +2143,12 @@ class WebPanel:
                 if not isinstance(session, dict):
                     raise ValueError(f"备份会话索引含非法会话，拒绝恢复: {chat_dir.name}")
                 sid = session.get("id")
-                if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", sid):
-                    raise ValueError(f"备份会话索引含非法会话ID，拒绝恢复: {chat_dir.name}")
+                try:
+                    validate_session_id(sid)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"备份会话索引含非法会话ID，拒绝恢复: {chat_dir.name}"
+                    ) from exc
                 if sid in seen:
                     raise ValueError(f"备份会话索引含重复会话ID，拒绝恢复: {chat_dir.name}")
                 seen.add(sid)
@@ -2202,24 +2214,11 @@ class WebPanel:
             context_root = tmp_dir / "contexts"
             if not context_root.exists():
                 return
-            for bot_dir in sorted(context_root.iterdir()):
-                if not bot_dir.is_dir():
-                    continue
-                if bot_list is not None and bot_dir.name not in bot_list:
-                    continue
-                for chat_type, validator in (
-                    ("private", _validate_private_chat_context),
-                    ("group", _validate_group_chat_context),
-                ):
-                    type_dir = bot_dir / chat_type
-                    if not type_dir.exists():
-                        continue
-                    for chat_dir in sorted(type_dir.iterdir()):
-                        if chat_dir.is_dir():
-                            if chat_type == "private":
-                                validator(chat_dir, legacy=legacy)
-                            else:
-                                validator(chat_dir)
+            for chat_type, chat_dir in iter_context_chats(context_root, bot_list):
+                if chat_type == "private":
+                    _validate_private_chat_context(chat_dir, legacy=legacy)
+                else:
+                    _validate_group_chat_context(chat_dir)
 
         def _validate_restore_payload(
             tmp_dir: Path, bot_list: list[str] | None, dir_set: set[str],
@@ -2635,6 +2634,8 @@ class WebPanel:
         service = self._persona_service
         source = tmp_dir / "personas" / "personas.json"
         restore_library = "personas" in dir_set and source.is_file()
+        if "contexts" in dir_set:
+            iter_context_chats(tmp_dir / "contexts", bot_list)
         async with AsyncExitStack() as locks:
             if service is None or dir_set == {"database"}:
                 if service is None and "personas" in dir_set:
@@ -2647,7 +2648,8 @@ class WebPanel:
                 if "contexts" in dir_set:
                     import uuid
                     for index_path in (tmp_dir / "contexts").glob("*/private/*/session_index.json"):
-                        if bot_list is not None and index_path.parent.parent.parent.name not in bot_list:
+                        bot_id = index_path.parent.parent.parent.name
+                        if bot_list is not None and bot_id not in bot_list:
                             continue
                         index = json.loads(index_path.read_text(encoding="utf-8"))
                         sessions = index.get("sessions") if isinstance(index, dict) else None
@@ -2656,7 +2658,11 @@ class WebPanel:
                         seen = set()
                         for item in sessions:
                             sid = item.get("id") if isinstance(item, dict) else None
-                            if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", sid) or sid in seen:
+                            try:
+                                validate_session_id(sid)
+                            except ValueError as exc:
+                                raise ValueError("备份包含非法或重复 session ID") from exc
+                            if sid in seen:
                                 raise ValueError("备份包含非法或重复 session ID")
                             seen.add(sid)
                             pid = item.get("persona_id", "")
