@@ -8,6 +8,8 @@ import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 
 def _tmp() -> Path:
     return Path(tempfile.mkdtemp(prefix="ban-corrupt-"))
@@ -141,17 +143,50 @@ async def test_directory_fsync_failure_restores_original_and_propagates() -> Non
     original = b'{"old": true}'
     path.write_bytes(original)
     signature = _json_file_signature(path)
-    real_fsync = os.fsync
+    if os.name == "nt":
+        events = []
+        real_replace = os.replace
+        from mohobot.file_store import _fsync_file
+        real_sync = _fsync_file
+
+        def track_fsync(stream):
+            events.append("fsync")
+            return real_sync(stream)
+
+        def track_replace(src, dst):
+            events.append("replace")
+            return real_replace(src, dst)
+
+        with patch("mohobot.file_store._fsync_file", side_effect=track_fsync), patch(
+            "mohobot.file_store.os.replace", side_effect=track_replace,
+        ):
+            assert await json_write_if_unchanged(path, {"new": True}, signature)
+        assert events.count("fsync") >= 1
+        assert events.index("fsync") < events.index("replace")
+        assert json.loads(path.read_text(encoding="utf-8")) == {"new": True}
+        return
+
     calls = 0
+    directory_syncs = 0
+    real_fsync = os.fsync
+    from mohobot.file_store import _fsync_parent_directory
+    real_parent_sync = _fsync_parent_directory
 
     def fail_directory_fsync(fd):
         nonlocal calls
         calls += 1
-        if calls == 2:
-            raise OSError("directory sync failed")
         return real_fsync(fd)
 
-    with patch("mohobot.file_store.os.fsync", side_effect=fail_directory_fsync):
+    def fail_parent_sync(directory):
+        nonlocal directory_syncs
+        directory_syncs += 1
+        if directory_syncs == 1:
+            raise OSError("directory sync failed")
+        return real_parent_sync(directory)
+
+    with patch("mohobot.file_store.os.fsync", side_effect=fail_directory_fsync), patch(
+        "mohobot.file_store._fsync_parent_directory", side_effect=fail_parent_sync,
+    ):
         try:
             await json_write_if_unchanged(path, {"new": True}, signature)
         except OSError as exc:
@@ -207,6 +242,58 @@ async def test_conditional_json_write_rejects_stale_signature_and_symlink() -> N
         raise AssertionError("symlink replacement must be refused")
     assert link.is_symlink()
     assert target.read_text(encoding="utf-8") == '{"target": true}'
+
+
+async def test_single_file_cancellation_finishes_marker_and_preserves_file() -> None:
+    import threading
+
+    from mohobot.ban.store import BanStore
+    from mohobot.file_store import _fsync_file, _json_file_signature
+
+    for operation in ("upsert", "delete"):
+        store = BanStore(_tmp(), cache_ttl=0)
+        assert await store.upsert("ban", "123", session_key="group:1", reason="trusted")
+        before = store.banlist_path.read_bytes()
+        ready = threading.Event()
+        release = threading.Event()
+        real_fsync_file = _fsync_file
+        file_syncs = 0
+
+        candidate_name = f".{store.banlist_path.name}-"
+
+        def gated_fsync_file(stream):
+            nonlocal file_syncs
+            if not Path(stream.name).name.startswith(candidate_name):
+                return real_fsync_file(stream)
+            file_syncs += 1
+            if file_syncs == 1:
+                ready.set()
+                if not release.wait(timeout=5):
+                    raise TimeoutError("test fsync gate timed out")
+            return real_fsync_file(stream)
+
+        with patch("mohobot.file_store._fsync_file", side_effect=gated_fsync_file):
+            task = asyncio.create_task(
+                store.upsert("ban", "456", session_key="group:1")
+                if operation == "upsert"
+                else store.delete("ban", "123", session_key="group:1")
+            )
+            await asyncio.to_thread(ready.wait, 5)
+            assert ready.is_set(), "conditional file writer must enter fsync"
+            task.cancel()
+            await asyncio.sleep(0.02)
+            assert not task.done(), "writer thread must drain before cancellation returns"
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert store.banlist_path.read_bytes() == before
+        assert store._marker_state() == "healthy"
+        assert not store._active_marker.exists()
+        assert _json_file_signature(store.banlist_path) == store._file_signatures[store.banlist_path]
+        assert await store.upsert("ban", "789", session_key="group:1", reason="after cancel")
+        restarted = BanStore(store._dir.parent, cache_ttl=0)
+        assert await restarted.upsert("ban", "987", session_key="group:1")
 
 
 async def test_missing_trusted_ban_file_keeps_snapshot_and_refuses_write() -> None:
@@ -492,26 +579,67 @@ async def test_reset_cancellation_compensates_all_files() -> None:
 async def test_uncertain_single_file_rollback_marks_store_degraded() -> None:
     import os
 
+    from mohobot.ban import store as ban_store_module
     from mohobot.ban.store import BanStore
+    from mohobot.file_store import JsonWriteRollbackError
 
-    store = BanStore(_tmp(), cache_ttl=0)
+    root = _tmp()
+    store = BanStore(root, cache_ttl=0)
     assert await store.upsert("ban", "123", session_key="group:1", reason="trusted")
-    real_fsync = os.fsync
-    calls = 0
+    real_writer = ban_store_module.json_write_if_unchanged
+    writer_errors = []
 
-    def fail_directory_and_rollback_fsync(fd):
-        nonlocal calls
-        calls += 1
-        if calls in (2, 3):
-            raise OSError("simulated durability failure")
-        return real_fsync(fd)
+    async def uncertain_writer(*args, **kwargs):
+        # Windows has no directory-fsync compensation branch; exercise the
+        # BanStore error boundary there rather than simulating POSIX syscalls.
+        if os.name == "nt":
+            writer_errors.append("injected Windows writer failure")
+            raise JsonWriteRollbackError(writer_errors[-1])
+        with patch(
+            "mohobot.file_store._fsync_parent_directory",
+            side_effect=OSError("simulated directory durability failure"),
+        ) as sync:
+            try:
+                return await real_writer(*args, **kwargs)
+            except JsonWriteRollbackError as exc:
+                assert sync.call_count == 2
+                writer_errors.append(str(exc))
+                raise
 
-    with patch("mohobot.file_store.os.fsync", side_effect=fail_directory_and_rollback_fsync):
+    with patch.object(ban_store_module, "json_write_if_unchanged", side_effect=uncertain_writer):
         assert await store.upsert("ban", "456", session_key="group:1") is False
 
-    assert store._degraded_marker.is_file()
-    assert await store.is_banned("group:1", "999") == (True, "封禁名单损坏，已安全降级拦截")
-    assert await store.upsert("ban", "789", session_key="group:1") is False
+    assert len(writer_errors) == 1
+    assert store._marker_state() == "active"
+    assert store._active_marker.is_file()
+    restarted = BanStore(root, cache_ttl=0)
+    assert await restarted.is_banned("group:1", "999") == (True, "封禁名单损坏，已安全降级拦截")
+    assert await restarted.upsert("ban", "789", session_key="group:1") is False
+
+
+async def test_reset_rollback_preserves_changed_new_file() -> None:
+    from mohobot.ban.store import BanStore
+
+    root = _tmp()
+    store = BanStore(root, cache_ttl=0)
+    assert await store.upsert("ban", "123", session_key="group:1")
+    assert not store.passall_list_path.exists()
+    external = b'[{"uid":"external","time":0,"reason":"keep"}]'
+    real_write = store._write_list
+
+    async def fail_later(path, data):
+        if path == store.banall_list_path:
+            assert store.passall_list_path.is_file()
+            store.passall_list_path.write_bytes(external)
+            return False
+        return await real_write(path, data)
+
+    with patch.object(store, "_write_list", side_effect=fail_later):
+        assert await store.reset_user("123") is False
+
+    assert store.passall_list_path.read_bytes() == external
+    assert store._marker_state() == "active"
+    assert (await BanStore(root, cache_ttl=0).is_banned("group:1", "unknown"))[0] is True
 
 
 async def test_transaction_marker_failure_blocks_mutation_and_survives_restart() -> None:

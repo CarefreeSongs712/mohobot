@@ -2229,7 +2229,16 @@ class WebPanel:
                         "passall_list.json": ("list",),
                     }
                     validated_files = 0
+                    reserved_markers = {
+                        ".transaction-degraded",
+                        ".transaction-degraded.tmp",
+                    }
                     for path in sorted(ban_root.rglob("*")):
+                        if path.name in reserved_markers:
+                            raise ValueError(
+                                f"备份封禁目录包含事务状态标记，拒绝恢复: "
+                                f"{path.relative_to(ban_root).as_posix()}"
+                            )
                         if path.name not in schemas:
                             continue  # Preserve forward-compatible auxiliary files.
                         if path.parent != ban_root:
@@ -2406,6 +2415,10 @@ class WebPanel:
                                 result = await self._restore_persona_data(
                                     tmp_dir, bot_list, dir_set, database=database,
                                     post_restore=(verify_ban_restore if "ban" in dir_set else None),
+                                    finalize_restore=(
+                                        (lambda: store._finish_transaction(paths))
+                                        if "ban" in dir_set and store is not None else None
+                                    ),
                                 )
                                 if "contexts" in dir_set and self._persona_service is not None:
                                     self._persona_service.invalidate_references()
@@ -2437,10 +2450,7 @@ class WebPanel:
                                     if not store._begin_restore_transaction(paths):
                                         raise RuntimeError("无法建立封禁恢复事务标记，未执行恢复")
                                     try:
-                                        result = await apply_restore()
-                                        if not store._finish_transaction(paths):
-                                            raise RuntimeError("封禁恢复完成但事务标记未能安全收尾")
-                                        return result
+                                        return await apply_restore()
                                     except BaseException:
                                         # A failed restore keeps the durable active marker: the
                                         # directory compensation is not fsynced and cannot clear it.
@@ -2730,6 +2740,7 @@ class WebPanel:
     async def _restore_persona_data(
         self, tmp_dir: Path, bot_list: list[str] | None, dir_set: set[str], *,
         database: tuple[Path, Path] | None = None, post_restore: Any = None,
+        finalize_restore: Any = None,
     ) -> int:
         """Restore and compensate under persona -> context maintenance locks.
 
@@ -2847,6 +2858,8 @@ class WebPanel:
                                     bump(target.name)
                     if post_restore is not None:
                         await post_restore()
+                    if finalize_restore is not None and not finalize_restore():
+                        raise RuntimeError("封禁恢复完成但事务标记未能安全收尾")
                     return restored + int(restore_library)
                 except BaseException as error:
                     failures = []

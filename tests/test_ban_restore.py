@@ -148,6 +148,124 @@ async def test_cleanup_failure_leaves_durable_marker_and_restart_fails_closed(tm
 
 
 @pytest.mark.asyncio
+async def test_restore_rejects_reserved_transaction_markers_in_backup(tmp_path):
+    for marker_name in (".transaction-degraded", ".transaction-degraded.tmp"):
+        case_dir = tmp_path / marker_name.replace(".", "_")
+        store = BanStore(case_dir / "data", cache_ttl=0)
+        original = {"group:1": [{"uid": "old", "time": 0, "reason": "keep"}]}
+        _write_ban_file(store, original)
+        before = store.banlist_path.read_bytes()
+        panel = _panel(case_dir, store)
+        payload = _archive({
+            "ban/ban_list.json": json.dumps({"group:1": [{"uid": "new"}]}),
+            f"ban/{marker_name}": "state=degraded\\n",
+        })
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=panel._app), base_url="http://testserver",
+        ) as client:
+            auth = await _login(client)
+            response = await _restore(client, auth, payload)
+        assert response.status_code == 400, response.text
+        assert "事务状态标记" in response.text
+        assert store.banlist_path.read_bytes() == before
+        assert store._marker_state() is None
+
+
+@pytest.mark.parametrize("failure", ["healthy_replace", "active_unlink", "restore_fsync"])
+async def test_restore_commit_failure_compensates_ban_tree_and_keeps_marker(tmp_path, monkeypatch, failure):
+    import os
+    import stat
+
+    root = tmp_path / "data"
+    store = BanStore(root, cache_ttl=0)
+    _write_ban_file(store, {"group:1": [{"uid": "old", "time": 0, "reason": "keep"}]})
+    store.passall_list_path.write_bytes(b"[]\n")
+    paths = (store.banlist_path, store.banall_list_path, store.passlist_path, store.passall_list_path)
+    before = [path.read_bytes() if path.exists() else None for path in paths]
+    panel = _panel(tmp_path, store)
+    payload = _ban_archive({"group:1": [{"uid": "new", "time": 0, "reason": "replace"}]})
+    failed = False
+    if failure == "healthy_replace":
+        real_replace = os.replace
+
+        def replace(src, dst):
+            nonlocal failed
+            if dst == store._degraded_marker and Path(src).read_text(encoding="utf-8").startswith("state=healthy\n"):
+                failed = True
+                raise OSError("cannot publish healthy journal")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", replace)
+    elif failure == "active_unlink":
+        real_unlink = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            nonlocal failed
+            if path == store._active_marker:
+                failed = True
+                raise OSError("cannot clear active journal")
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+    else:
+        real_tree = store._fsync_tree
+        real_fsync = os.fsync
+
+        def sync_file(fd):
+            nonlocal failed
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                failed = True
+                raise OSError("cannot sync restored file")
+            return real_fsync(fd)
+
+        def sync_tree(path):
+            with monkeypatch.context() as patch_tree:
+                patch_tree.setattr(os, "fsync", sync_file)
+                real_tree(path)
+
+        monkeypatch.setattr(store, "_fsync_tree", sync_tree)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=panel._app), base_url="http://testserver",
+    ) as client:
+        auth = await _login(client)
+        response = await _restore(client, auth, payload)
+
+    assert failed, failure
+    assert response.status_code == 500, response.text
+    assert [path.read_bytes() if path.exists() else None for path in paths] == before
+    assert store._active_marker.is_file()
+    assert store._transaction_degraded is True
+    restarted = BanStore(root, cache_ttl=0)
+    assert await restarted.is_banned("group:1", "unknown") == (
+        True, "封禁名单损坏，已安全降级拦截"
+    )
+
+
+def test_fsync_tree_flushes_each_regular_file(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    store = BanStore(tmp_path / "data", cache_ttl=0)
+    root = tmp_path / "tree"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    (root / "first").write_bytes(b"one")
+    (nested / "second").write_bytes(b"two!")
+    real_fsync = os.fsync
+    synced_sizes = []
+
+    def record_sync(fd):
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode):
+            synced_sizes.append(info.st_size)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", record_sync)
+    store._fsync_tree(root)
+    assert sorted(synced_sizes) == [3, 4]
+
+
 async def test_marker_parser_rejects_conflicts_and_invalid_utf8(tmp_path):
     store = BanStore(tmp_path / "data", cache_ttl=0)
     marker = store._degraded_marker

@@ -25,7 +25,7 @@ from loguru import logger
 
 from mohobot.ban.models import UserDataList, UserDataModel
 from mohobot.file_store import (
-    JsonWriteCompensatedError, JsonWriteRollbackError, _json_file_signature,
+    JsonWriteCompensatedError, JsonWriteRollbackError, _get_lock, _json_file_signature,
     json_read, json_write_if_unchanged,
 )
 
@@ -175,9 +175,7 @@ class BanStore:
             os.close(directory_fd)
 
     def _fsync_tree(self, root: Path) -> None:
-        """Durably flush a restored tree before marking the journal healthy."""
-        if os.name == "nt":
-            return
+        """Durably flush restored files before marking the journal healthy."""
         directories = [root]
         for path in root.rglob("*"):
             if path.is_symlink():
@@ -185,7 +183,8 @@ class BanStore:
             if path.is_dir():
                 directories.append(path)
             elif path.is_file():
-                fd = os.open(path, os.O_RDONLY)
+                flags = os.O_RDWR if os.name == "nt" else os.O_RDONLY
+                fd = os.open(path, flags)
                 try:
                     os.fsync(fd)
                 finally:
@@ -437,6 +436,22 @@ class BanStore:
         expected = self._file_signatures.get(path)
         try:
             signature = await json_write_if_unchanged(path, payload, expected)
+        except asyncio.CancelledError as exc:
+            try:
+                unchanged = self._signature(path) == expected and not path.is_symlink()
+            except OSError:
+                unchanged = False
+            if owns_transaction:
+                if unchanged:
+                    if not self._finish_transaction([path]):
+                        self._write_degraded_marker(
+                            [path], f"取消写入后事务标记无法安全收尾: {exc}"
+                        )
+                else:
+                    self._write_degraded_marker(
+                        [path], f"取消写入后磁盘状态不确定: {exc}"
+                    )
+            raise
         except Exception as exc:
             logger.error("写入封禁名单失败，保留原文件和当前可信缓存: {} ({})", path, exc)
             if isinstance(exc, JsonWriteRollbackError):
@@ -508,6 +523,22 @@ class BanStore:
                     current.uncancel()
         return task.result()
 
+    async def _unlink_if_unchanged(
+        self, path: Path, expected_signature: tuple[Any, ...] | None,
+    ) -> bool:
+        """Delete a transaction-created file only while its version is unchanged."""
+        lock = _get_lock(str(path.absolute()))
+        async with lock:
+            if path.is_symlink() or self._signature(path) != expected_signature:
+                return False
+            if expected_signature is not None:
+                path.unlink()
+                self._fsync_directory(path.parent)
+            self._file_signatures[path] = None
+            self._mark_valid(path)
+            self._trusted_files.discard(path)
+            return True
+
     async def _write_many(
         self,
         operations: list[tuple[Path, str, Any, Any]],
@@ -523,6 +554,7 @@ class BanStore:
         ):
             return False
         attempted: list[tuple[Path, str, Any]] = []
+        created_signatures: dict[Path, tuple[Any, ...]] = {}
         try:
             for path, attr, writer, value in operations:
                 attempted.append((path, attr, writer))
@@ -534,6 +566,11 @@ class BanStore:
                         # never overwrite that journal with a healthy commit.
                         attempted.pop()
                     raise OSError(f"写入失败: {path.name}")
+                if not present.get(path, True):
+                    signature = self._file_signatures.get(path)
+                    if signature is None:
+                        raise OSError(f"新建文件写入后无法确认版本: {path.name}")
+                    created_signatures[path] = signature
         except BaseException as error:
             rollback_failed: list[str] = []
 
@@ -543,12 +580,9 @@ class BanStore:
                         if present.get(path, True):
                             ok = await writer(path, copy.deepcopy(originals[path]))
                         else:
-                            path.unlink(missing_ok=True)
-                            self._fsync_directory(path.parent)
-                            self._file_signatures[path] = None
-                            self._mark_valid(path)
-                            self._trusted_files.discard(path)
-                            ok = True
+                            ok = await self._unlink_if_unchanged(
+                                path, created_signatures.get(path)
+                            )
                         if not ok:
                             rollback_failed.append(path.name)
                     except Exception as rollback_error:

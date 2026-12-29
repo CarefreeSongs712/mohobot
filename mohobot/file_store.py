@@ -239,6 +239,22 @@ async def json_read(file_path: str | Path, *, create_if_missing: Any = _NO_INITI
         return json.loads(content)
 
 
+def _fsync_file(stream: Any) -> None:
+    """Flush file contents before an atomic replacement."""
+    os.fsync(stream.fileno())
+
+
+def _fsync_parent_directory(directory: Path) -> None:
+    """Persist a directory entry where the platform exposes directory fsync."""
+    if os.name == "nt":
+        return
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
 def _json_file_signature(path: Path) -> tuple[Any, ...] | None:
     """Return metadata plus a content digest; only ENOENT means missing."""
     try:
@@ -299,7 +315,7 @@ async def _json_write_if_unchanged_locked(
             with temporary_path.open("w", encoding="utf-8") as stream:
                 stream.write(content)
                 stream.flush()
-                os.fsync(stream.fileno())
+                _fsync_file(stream)
 
         writer_task = asyncio.create_task(asyncio.to_thread(write_and_sync))
         try:
@@ -324,11 +340,7 @@ async def _json_write_if_unchanged_locked(
         os.replace(temporary_path, path)
         if os.name != "nt":
             try:
-                directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
+                _fsync_parent_directory(path.parent)
             except OSError as durability_error:
                 # os.replace already committed the new inode. Restore the old
                 # bytes so callers still get an all-or-nothing failure.
@@ -356,13 +368,7 @@ async def _json_write_if_unchanged_locked(
                                 os.close(rollback_fd)
                             rollback.unlink(missing_ok=True)
                     try:
-                        directory_fd = os.open(
-                            path.parent, os.O_RDONLY | os.O_DIRECTORY
-                        )
-                        try:
-                            os.fsync(directory_fd)
-                        finally:
-                            os.close(directory_fd)
+                        _fsync_parent_directory(path.parent)
                     except OSError as rollback_sync_error:
                         raise JsonWriteRollbackError(
                             f"conditional JSON write rollback directory sync failed for {path}: "
