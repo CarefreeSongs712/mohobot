@@ -31,7 +31,7 @@ jobs:
   tests:
     name: Linux tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -141,14 +141,13 @@ jobs:
           set -euo pipefail
           mkdir -p artifacts
           if [ "$EVENT_NAME" = pull_request ]; then
-            base="$PR_BASE_SHA"; head="$PR_MERGE_SHA"; merge_base=
+            base="$PR_BASE_SHA"; head="$PR_MERGE_SHA"
           elif [ "$EVENT_NAME" = push ]; then
-            base="$PUSH_BEFORE_SHA"; head="$PUSH_AFTER_SHA"; merge_base=
+            base="$PUSH_BEFORE_SHA"; head="$PUSH_AFTER_SHA"
           else
-            base="$INPUT_BASE_SHA"; head="$INPUT_HEAD_SHA"; merge_base=
+            base="$INPUT_BASE_SHA"; head="$INPUT_HEAD_SHA"
           fi
           args=(--base "$base" --head "$head" --scanner /tmp/gitleaks-bin/gitleaks --report artifacts/secrets-findings.json)
-          if [ -n "$merge_base" ]; then args+=("$merge_base"); fi
           set +e
           python scripts/ci_secrets_diff.py "${args[@]}"
           rc=$?
@@ -327,13 +326,16 @@ jobs:
               exit 1
             }
           done
-          mapfile -t files < <(git diff --name-only --diff-filter=ACMR "${BASE_SHA}...${HEAD_SHA}" -- '*.py')
+          mapfile -d '' -t files < <(git -c core.quotePath=false diff --name-only -z --diff-filter=ACMR "${BASE_SHA}...${HEAD_SHA}" -- '*.py')
           if [ "${#files[@]}" -eq 0 ]; then
             echo "本次没有 Python 文件改动。"
             exit 0
           fi
           printf '检查 %d 个改动文件:\n' "${#files[@]}"
           printf '  %s\n' "${files[@]}"
+          for file in "${files[@]}"; do
+            [[ "$file" != *$'\n'* ]] || { echo "不支持包含换行的文件名。" >&2; exit 1; }
+          done
           python -m ruff check --isolated --select E4,E7,E9,F --ignore E402 "${files[@]}"
       - name: Check whitespace errors in diff
         env:

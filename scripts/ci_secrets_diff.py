@@ -10,6 +10,24 @@ import tempfile
 from pathlib import Path
 
 FINDINGS_EXIT = 42  # Distinguish findings from Gitleaks' operational errors (1).
+GIT_TIMEOUT_SECONDS = 60
+SCANNER_TIMEOUT_SECONDS = 300
+ISOLATION_ENV_VARS = {
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
+    "GITLEAKS_CONFIG",
+    "GITLEAKS_CONFIG_TOML",
+}
+
+
+def _subprocess_env() -> dict[str, str]:
+    """Preserve tool discovery while excluding caller-controlled repo/config paths."""
+    return {key: value for key, value in os.environ.items() if key not in ISOLATION_ENV_VARS}
 
 
 class ScanError(Exception):
@@ -17,10 +35,13 @@ class ScanError(Exception):
 
 
 def git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8",
-        errors="replace", check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8",
+            errors="replace", check=False, env=_subprocess_env(), timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ScanError(f"Git command {args[0]} timed out.") from exc
     if proc.returncode:
         raise ScanError(f"Git command {args[0]} failed (exit {proc.returncode}).")
     return proc.stdout.strip()
@@ -34,16 +55,11 @@ def validate_sha(repo: Path, sha: str) -> str:
 
 
 def scan(
-    repo: Path, scanner: Path, base: str, head: str, *, merge_base: bool,
+    repo: Path, scanner: Path, base: str, head: str, *,
     config: Path | None = None,
 ) -> list[dict]:
     base = validate_sha(repo, base)
     head = validate_sha(repo, head)
-    if merge_base:
-        bases = git(repo, "merge-base", "--all", base, head).splitlines()
-        if len(bases) != 1:
-            raise ScanError("Expected one merge base for the pull request.")
-        base = bases[0]
 
     # Point a disposable Git index at the head tree, and HEAD at the comparison
     # tree. Gitleaks --staged consumes the actual zero-context diff, retaining
@@ -53,7 +69,7 @@ def scan(
         isolated = Path(tmp)
         git(isolated, "init", "--quiet", "--initial-branch=comparison", "--template=")
         git_dir = isolated / ".git"
-        (git_dir / "objects" / "info" / "alternates").write_text(objects + "\n", encoding="utf-8")
+        (git_dir / "objects" / "info" / "alternates").write_bytes((objects + "\n").encode("utf-8"))
         (git_dir / "info").mkdir(exist_ok=True)
         # Use Git's builtin text/binary detection, not PR-supplied diff drivers
         # or attributes that can reclassify text as binary.
@@ -61,16 +77,20 @@ def scan(
         git(isolated, "update-ref", "HEAD", base)
         git(isolated, "read-tree", head)
         raw_report = isolated / "raw.json"
-        env = {k: v for k, v in os.environ.items() if k not in {"GITLEAKS_CONFIG", "GITLEAKS_CONFIG_TOML"}}
+        env = _subprocess_env()
         cmd = [str(scanner.resolve()), "git", "--staged", "--redact=100", "--no-banner", "--no-color",
                "--ignore-gitleaks-allow", "--exit-code", str(FINDINGS_EXIT), "--report-format", "json",
                "--report-path", str(raw_report)]
         if config is not None:
             cmd.extend(["--config", str(config.resolve())])
-        proc = subprocess.run(
-            cmd,
-            cwd=isolated, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=isolated, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                check=False, timeout=SCANNER_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ScanError("Gitleaks scan timed out.") from exc
         if proc.returncode not in {0, FINDINGS_EXIT}:
             raise ScanError(f"Gitleaks did not complete the scan (exit {proc.returncode}).")
         try:
@@ -92,14 +112,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", required=True)
-    parser.add_argument("--merge-base", action="store_true", help="Compare PR merge-base to event head")
     parser.add_argument("--scanner", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--config", type=Path)
     args = parser.parse_args()
     try:
-        findings = scan(Path.cwd(), args.scanner, args.base, args.head, merge_base=args.merge_base,
-                        config=args.config)
+        findings = scan(Path.cwd(), args.scanner, args.base, args.head, config=args.config)
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(findings, indent=2) + "\n", encoding="utf-8")
     except ScanError as exc:

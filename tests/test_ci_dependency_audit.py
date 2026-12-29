@@ -85,7 +85,8 @@ def _run_case(module, tmp: Path, baseline: dict, report: dict | str, rc: int) ->
     json_out = tmp / "audit.json"
     text_out = tmp / "audit.txt"
     baseline_path.write_text(json.dumps(baseline), encoding="utf-8")
-    reports = [(rc, report), (0, _report()), (0, _report())]
+    safe_report = _report(_dep("safe-package", "1.0"))
+    reports = [(rc, report), (0, safe_report), (0, safe_report)]
     with _fake_process(module, reports) as calls:
         result = module.main(
             [
@@ -219,6 +220,15 @@ def test_exit_report_mismatch_fails_closed() -> None:
         assert "exit/report mismatch" in result["error"]
 
 
+def test_empty_package_report_fails_closed() -> None:
+    module = _load_module()
+    with tempfile.TemporaryDirectory() as td:
+        rc, result = _run_case(module, Path(td), _baseline([]), _report(), 0)
+        assert rc == 2
+        assert result["status"] == "error"
+        assert "zero collected packages" in result["error"]
+
+
 def test_scope_is_part_of_baseline_identity() -> None:
     module = _load_module()
     with tempfile.TemporaryDirectory() as td:
@@ -234,10 +244,11 @@ def test_scope_is_part_of_baseline_identity() -> None:
         baseline_path.write_text(
             json.dumps(_baseline([_record(scope="root-runtime")])), encoding="utf-8"
         )
+        safe_report = _report(_dep("safe-package", "1.0"))
         reports = [
-            (0, _report()),
+            (0, safe_report),
             (1, _report(_dep("demo-pkg", "1.0", "PYSEC-TEST-1"))),
-            (0, _report()),
+            (0, safe_report),
         ]
         with _fake_process(module, reports):
             rc = module.main(

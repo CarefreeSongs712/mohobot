@@ -255,6 +255,8 @@ def _audit_scope(
         ) from None
 
     finding_count = len(findings)
+    if package_count == 0:
+        raise AuditError(f"scope {scope!r}: pip-audit reported zero collected packages")
     if result.returncode == 0 and finding_count != 0:
         raise AuditError(
             f"scope {scope!r}: pip-audit exit/report mismatch: exit 0 with findings"

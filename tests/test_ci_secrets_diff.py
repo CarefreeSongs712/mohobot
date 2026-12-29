@@ -6,9 +6,11 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from scripts import ci_secrets_diff
 from scripts.ci_secrets_diff import ScanError, scan
 
 SCANNER = os.environ.get("GITLEAKS_BIN") or shutil.which("gitleaks")
@@ -64,9 +66,8 @@ class Repo:
         self.call("commit", "--quiet", "-m", message)
         return self.call("rev-parse", "HEAD")
 
-    def scan(self, head: str, *, merge_base: bool = False) -> list[dict]:
-        return scan(self.path, Path(SCANNER), self.base, head, merge_base=merge_base,
-                    config=self.path / ".gitleaks.toml")
+    def scan(self, head: str) -> list[dict]:
+        return scan(self.path, Path(SCANNER), self.base, head, config=self.path / ".gitleaks.toml")
 
 
 def make_repo(tmp_path: Path) -> Repo:
@@ -89,6 +90,14 @@ def test_added_secret_is_reported_without_secret_value(tmp_path: Path) -> None:
     assert CANARY not in json.dumps(findings)
 
 
+def test_unicode_filename_is_preserved_in_findings(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    filename = "配置-新增.py"
+    repo.write(filename, f"added {CANARY}\n")
+    findings = repo.scan(repo.commit("add canary under Unicode path"))
+    assert [(f["file"], f["line"]) for f in findings] == [(filename, 1)]
+
+
 def test_secret_only_in_base_and_deleted_is_not_reported(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
     repo.write("baseline.txt", f"old {CANARY}\n")
@@ -107,12 +116,73 @@ def test_secret_added_then_removed_before_head_is_not_reported(tmp_path: Path) -
 
 def test_merge_resolution_secret_in_final_tree_is_reported(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
-    repo.write("resolved.txt", f"merge resolution {CANARY}\n")
-    merge_resolution_head = repo.commit("merge conflict resolution adds secret")
-    assert len(repo.scan(merge_resolution_head, merge_base=True)) == 1
+    repo.call("checkout", "-b", "feature")
+    repo.write("resolved.txt", "feature version\n")
+    feature = repo.commit("feature side")
+    repo.call("checkout", "main")
+    repo.write("resolved.txt", "main version\n")
+    main_side = repo.commit("main side")
+    proc = subprocess.run(
+        ["git", "-C", str(repo.path), "merge", "--no-ff", "feature", "-m", "merge"],
+        env=repo.env, text=True, capture_output=True, check=False,
+    )
+    assert proc.returncode == 1, proc.stderr
+    repo.write("resolved.txt", f"resolved with {CANARY}\n")
+    repo.call("add", "resolved.txt")
+    repo.call("commit", "--quiet", "-m", "resolve conflict")
+    merge_head = repo.call("rev-parse", "HEAD")
+    parents = repo.call("rev-list", "--parents", "-n", "1", merge_head).split()
+    assert parents[1:] == [main_side, feature]
+    assert len(repo.scan(merge_head)) == 1
 
 
 def test_missing_or_zero_sha_fails_closed(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
     with pytest.raises(ScanError):
-        scan(repo.path, Path(SCANNER), "0" * 40, repo.base, merge_base=False)
+        scan(repo.path, Path(SCANNER), "0" * 40, repo.base)
+
+
+def test_inherited_git_index_does_not_change_callers_index(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "scan-repo").mkdir()
+    (tmp_path / "caller-repo").mkdir()
+    repo = make_repo(tmp_path / "scan-repo")
+    caller = make_repo(tmp_path / "caller-repo")
+    caller.write("private-staged.txt", "user staged work\n")
+    caller.call("add", "private-staged.txt")
+    index = caller.path / ".git" / "index"
+    before = index.read_bytes()
+    repo.write("scan.txt", f"added {CANARY}\n")
+    head = repo.commit("scan canary")
+    monkeypatch.setenv("GIT_INDEX_FILE", str(index))
+    assert repo.scan(head)
+    assert index.read_bytes() == before
+    assert caller.call("diff", "--cached", "--name-only") == "private-staged.txt"
+
+
+def test_git_and_scanner_subprocesses_have_timeouts(tmp_path: Path, monkeypatch) -> None:
+    repo = make_repo(tmp_path)
+    repo.write("slow.txt", "safe\n")
+    head = repo.commit("safe")
+    monkeypatch.setattr(ci_secrets_diff, "SCANNER_TIMEOUT_SECONDS", 0.05)
+    original_run = subprocess.run
+
+    def timeout_scanner(command, **kwargs):
+        if command[0] == str(Path(SCANNER).resolve()):
+            assert kwargs["timeout"] == 0.05
+            raise subprocess.TimeoutExpired(command, 0.05)
+        return original_run(command, **kwargs)
+
+    with patch.object(ci_secrets_diff.subprocess, "run", side_effect=timeout_scanner):
+        with pytest.raises(ScanError, match="Gitleaks scan timed out"):
+            scan(repo.path, Path(SCANNER), repo.base, head)
+    monkeypatch.setattr(ci_secrets_diff, "GIT_TIMEOUT_SECONDS", 0.05)
+
+    def timeout_git(command, **kwargs):
+        if command[0] == "git":
+            assert kwargs["timeout"] == 0.05
+            raise subprocess.TimeoutExpired(command, 0.05)
+        return original_run(command, **kwargs)
+
+    with patch.object(ci_secrets_diff.subprocess, "run", side_effect=timeout_git):
+        with pytest.raises(ScanError, match="Git command cat-file timed out"):
+            ci_secrets_diff.validate_sha(repo.path, repo.base)

@@ -173,7 +173,7 @@ CI 的 `secrets-diff` 只检查事件 base 到 head 最终树的新增行，并�
 | Meme plugin regression | 插件自己的 pytest 和现有 lint 规则 | 是 |
 | Ruff debt report | Ruff `E4,E7,E9,F`（忽略 `E402`）的既有告警，写入 step summary 并上传 artifact | 否（job 保持绿色，见下） |
 
-阻塞 job 是 PR 的合并信号；它们失败就是真的失败。Linux 测试脚本会为每个实际启动的步骤保存日志，并在 pytest 尚未启动时先写入占位 JUnit；其他步骤分别使用 workflow 中配置的命令/超时。
+阻塞 job 是 PR 的合并信号；它们失败就是真的失败。Linux 测试脚本会为每个实际启动的步骤保存日志；pytest 只有在真实进程退出后才提供 JUnit。若 pytest 被外部超时终止而未能生成报告，脚本写入明确记录该进程退出码的失败 JUnit，不会以零失败占位掩盖超时。其他步骤分别使用 workflow 中配置的命令/超时。新增 Python 文件路径按 NUL 分隔读取，保留 Unicode 路径；文件名中若有换行则明确拒绝。密钥扫描器的 Git 与 Gitleaks 子进程均有硬超时，并过滤调用环境中的仓库/配置重定向变量。
 
 `Ruff debt report` 是**信息性**的：它报告较宽规则集（忽略 `E402`）下的 lint 结果，但不阻塞 PR；报告写入 step summary，并作为 `ruff-debt-report` artifact 上传。具体条目数随代码变化，应查看对应 Actions 运行，不在此固定数字。全仓语法门禁使用 `E9,F63,F7`，改动 Python 文件另受上表较宽规则集约束。
 

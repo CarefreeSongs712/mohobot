@@ -4,7 +4,7 @@ set -uo pipefail
 
 mkdir -p artifacts
 : > artifacts/test-summary.txt
-printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?><testsuite name="pytest-not-started" tests="0" failures="0" errors="0" skipped="0" />' > artifacts/junit.xml
+rm -f artifacts/junit.xml
 PYTHON_BIN=${PYTHON_BIN:-python}
 RUN_LEGACY=${RUN_LEGACY:-false}
 SKIP_DEPENDENCY_INSTALL=${SKIP_DEPENDENCY_INSTALL:-false}
@@ -14,6 +14,32 @@ run_check() {
   shift 2
   local log="artifacts/${name}.log" rc=0
   timeout --kill-after=30s "$limit" "$@" >"$log" 2>&1 || rc=$?
+  if [ "$name" = pytest ] && [ "$rc" -ne 0 ]; then
+    local junit_has_failure=false
+    if [ -s artifacts/junit.xml ] && "$PYTHON_BIN" - artifacts/junit.xml <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+try:
+    root = ET.parse(sys.argv[1]).getroot()
+except (OSError, ET.ParseError):
+    raise SystemExit(1)
+
+suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+failed = any(
+    int(suite.attrib.get("failures", "0")) > 0
+    or int(suite.attrib.get("errors", "0")) > 0
+    for suite in suites
+)
+raise SystemExit(0 if failed else 1)
+PY
+    then
+      junit_has_failure=true
+    fi
+    if [ "$junit_has_failure" != true ]; then
+      printf '<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="pytest-process" tests="1" failures="1" errors="0" skipped="0"><testcase classname="ci" name="pytest"><failure message="pytest process exited with code %s">pytest did not produce a complete failing JUnit report.</failure></testcase></testsuite>\n' "$rc" > artifacts/junit.xml
+    fi
+  fi
   printf '%-28s exit=%s\n' "$name" "$rc" | tee -a artifacts/test-summary.txt
   if [ "$rc" -ne 0 ]; then failures=$((failures + 1)); fi
 }
