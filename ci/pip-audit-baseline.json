@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "records": [
+    {
+      "scope": "root-runtime",
+      "package": "pillow",
+      "version": "13.0.0",
+      "vulnerability_id": "CVE-2026-137940",
+      "owner": "maintainers",
+      "reason": "Existing dependency finding reviewed during CI hardening; pip-audit reports no fixed Pillow version. Keep visible in the baseline and fail on any additional finding or changed version/advisory tuple.",
+      "review_date": "2026-12-29"
+    },
+    {
+      "scope": "root-dev",
+      "package": "pillow",
+      "version": "13.0.0",
+      "vulnerability_id": "CVE-2026-137940",
+      "owner": "maintainers",
+      "reason": "Existing dependency finding reviewed during CI hardening; pip-audit reports no fixed Pillow version. Keep visible in the baseline and fail on any additional finding or changed version/advisory tuple.",
+      "review_date": "2026-12-29"
+    },
+    {
+      "scope": "meme-plugin-dev",
+      "package": "pillow",
+      "version": "13.0.0",
+      "vulnerability_id": "CVE-2026-137940",
+      "owner": "maintainers",
+      "reason": "Existing dependency finding reviewed during CI hardening; pip-audit reports no fixed Pillow version. Keep visible in the baseline and fail on any additional finding or changed version/advisory tuple.",
+      "review_date": "2026-12-29"
+    }
+  ]
+}
