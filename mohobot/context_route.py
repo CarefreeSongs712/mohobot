@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Set
 from pathlib import Path
 
 _SAFE_CONTEXT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
@@ -43,13 +44,14 @@ def validate_context_route(bot_id: str, chat_type: str, chat_id: str) -> None:
 
 def iter_context_chats(
     context_root: Path, bot_list: list[str] | None = None,
+    *, skip_bots: Set[str] = frozenset(),
 ) -> list[tuple[str, Path]]:
-    """Validate a contexts directory tree and return its chat directories."""
+    """Validate selected context trees and return their chat directories."""
     chats: list[tuple[str, Path]] = []
     if not context_root.exists():
         return chats
     for bot_dir in sorted(context_root.iterdir()):
-        if not bot_dir.is_dir():
+        if bot_dir.name in skip_bots or not bot_dir.is_dir():
             continue
         if bot_list is not None and bot_dir.name not in bot_list:
             continue

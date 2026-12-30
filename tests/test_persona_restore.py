@@ -195,6 +195,57 @@ async def test_joint_restore_drops_replaced_session_only_reference():
             await panel.stop()
 
 
+async def test_restore_skips_invalid_routes_only_for_replaced_context_bots():
+    with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as backup:
+        root = Path(td)
+        bot, _, service, panel = await setup(root)
+        other_bot = panel._bot_manager.create_bot(nickname="other", qq=1002)
+        try:
+            # Both live routes are invalid; the backup replaces only the first bot.
+            bad_replaced = root / "contexts" / bot.bot_id / "private" / "u1"
+            bad_replaced.mkdir(parents=True)
+            (bad_replaced / "session_index.json").write_text("{}", encoding="utf-8")
+            bad_unreplaced = root / "contexts" / other_bot.bot_id / "private" / "u2"
+            bad_unreplaced.mkdir(parents=True)
+            (bad_unreplaced / "session_index.json").write_text("{}", encoding="utf-8")
+
+            target = Path(backup) / "contexts" / bot.bot_id / "private" / "3001"
+            target.mkdir(parents=True)
+            source_index = root / "contexts" / bot.bot_id / "private" / "3001" / "session_index.json"
+            (target / "session_index.json").write_bytes(source_index.read_bytes())
+            (target / "sess_main.json").write_text("[]", encoding="utf-8")
+
+            try:
+                await panel._restore_persona_data(Path(backup), None, {"contexts"})
+            except ValueError as exc:
+                assert "chat_id 无效" in str(exc)
+            else:
+                raise AssertionError("invalid route in unreplaced bot should block restore")
+            assert bad_unreplaced.exists(), "restore must fail before replacing live data"
+
+            (bad_unreplaced / "session_index.json").unlink()
+            bad_unreplaced.rmdir()
+            assert await panel._restore_persona_data(Path(backup), None, {"contexts"}) == 2
+            assert not (root / "contexts" / bot.bot_id / "private" / "u1").exists()
+        finally:
+            await panel.stop()
+
+
+async def test_restore_reference_scan_accepts_absent_live_context_root():
+    import shutil
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        bot, _, service, panel = await setup(root)
+        try:
+            shutil.rmtree(root / "contexts")
+            references = service._scan_references(skip_context_bots=[bot.bot_id])
+            assert any(ref["type"] == "bot" and ref["bot_id"] == bot.bot_id for ref in references)
+            assert not any(ref["type"] == "session" for ref in references)
+        finally:
+            await panel.stop()
+
+
 async def test_failed_library_publish_leaves_context_untouched():
     from unittest.mock import patch
     with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as backup:

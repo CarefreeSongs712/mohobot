@@ -241,7 +241,7 @@ class PersonaService:
             await self._publish(data)
             return copy.deepcopy(record)
 
-    def _scan_references(self) -> list[dict]:
+    def _scan_references(self, *, skip_context_bots: Iterable[str] = ()) -> list[dict]:
         references = []
         ab = getattr(self, "_ab_config", None)
         if ab is not None:
@@ -255,8 +255,11 @@ class PersonaService:
         # Read only the fields needed for references. Old indices must not be migrated
         # by a list request; safety-critical callers still reject unreadable bindings.
         base = self._data_dir / "contexts"
-        context_chats = iter_context_chats(base)
-        for chat_type, chat_dir in context_chats:
+        skipped = set(skip_context_bots)
+        for bot_id in skipped:
+            validate_context_id(bot_id, "replaced_context_bots")
+        # Only skip old context trees that the restore will replace in full.
+        for chat_type, chat_dir in iter_context_chats(base, skip_bots=skipped):
             if chat_type != "private":
                 continue
             path = chat_dir / "session_index.json"
@@ -295,13 +298,17 @@ class PersonaService:
                 raise ValueError(f"无法检查人设引用: {relative} ({exc})") from exc
         return references
 
-    async def _all_references_unlocked(self, *, force: bool = False) -> list[dict]:
+    async def _all_references_unlocked(
+        self, *, force: bool = False, skip_context_bots: Iterable[str] = (),
+    ) -> list[dict]:
+        skipped = set(skip_context_bots)
         cached = self._references_cache
-        if not force and cached is not None and cached[0] > time.monotonic():
+        if not skipped and not force and cached is not None and cached[0] > time.monotonic():
             return copy.deepcopy(cached[1])
         # Service writes already hold self.lock; one worker scan serves queued reads.
         async with self._context_manager.maintenance_lock:
-            scan = asyncio.create_task(asyncio.to_thread(self._scan_references))
+            scan_kwargs = {"skip_context_bots": skipped} if skipped else {}
+            scan = asyncio.create_task(asyncio.to_thread(self._scan_references, **scan_kwargs))
             try:
                 references = await asyncio.shield(scan)
             except asyncio.CancelledError:
@@ -317,7 +324,8 @@ class PersonaService:
                 if not scan.cancelled():
                     scan.exception()
                 raise
-        self._references_cache = (time.monotonic() + self._references_ttl, references)
+        if not skipped:
+            self._references_cache = (time.monotonic() + self._references_ttl, references)
         return copy.deepcopy(references)
 
     async def list_references(self, persona_id: str) -> list[dict]:
@@ -597,8 +605,9 @@ class PersonaService:
         validated = self._validate_library(data)
         identifiers = {p["id"] for p in validated["personas"]}
         replaced = set(replaced_context_bots)
-        referenced = {r["persona_id"] for r in await self._all_references_unlocked(force=True)
-                      if r["type"] != "session" or r["bot_id"] not in replaced}
+        referenced = {r["persona_id"] for r in await self._all_references_unlocked(
+            force=True, skip_context_bots=replaced
+        )}
         referenced.update(identifier for identifier in extra_persona_ids if identifier)
         missing = referenced - identifiers
         if missing:
