@@ -11,16 +11,17 @@
 """
 
 import asyncio
+import importlib.util
 import json
 import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-# 插件目录在模块导入时就加入 sys.path: 否则 `pytest -n auto` 把同文件的用例
-# 分发到不同 worker 时, 依赖前面用例插入路径的用例会 ModuleNotFoundError
-# (原本靠同文件用例执行顺序, 并行下顺序不保证)。
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "plugins" / "wifepicker"))
+ROOT = Path(__file__).resolve().parent.parent
+PLUGIN_DIR = ROOT / "plugins" / "wifepicker"
+sys.path.insert(0, str(ROOT))
+# Make wifepicker_core available on every worker without shadowing root main.py.
+sys.path.append(str(PLUGIN_DIR))
 
 from mohobot.models.onebot import GroupMessageEvent, PrivateMessageEvent, Sender
 
@@ -83,13 +84,16 @@ def make_group_event_with_at(user_id, text, at_qq):
     )
 
 
-async def make_plugin(tmp, config_extra=None):
-    import sys as _sys
-    _sys.modules.pop("main", None)  # test_runtime_wiring 会把根 main.py 注册为 "main"
-    _sys.path.insert(0, "plugins/wifepicker")
-    from main import Plugin
+def _load_plugin_main():
+    spec = importlib.util.spec_from_file_location("wifepicker_plugin_test_main", PLUGIN_DIR / "main.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
-    inst = Plugin()
+
+async def make_plugin(tmp, config_extra=None):
+    inst = _load_plugin_main().Plugin()
     inst.__class__.inject_ws_server(FakeWS())
     inst.__class__.inject_data_dir(tmp)
     inst.__class__.inject_admin_ids(["1001"])
@@ -525,13 +529,14 @@ async def test_jrlp_command_alias() -> None:
 
 async def test_global_triggers_declared() -> None:
     """抽老婆插件声明全部命令/别名为全局指令(群内多 bot 只由随机选中的一个 bot 回复)。"""
-    import sys as _sys
-    _sys.modules.pop("main", None)
-    _sys.path.insert(0, "plugins/wifepicker")
-    from main import COMMANDS, Plugin
+    from main import MohobotApplication
 
-    gt = Plugin.global_triggers
-    assert gt == set(COMMANDS.keys()), "global_triggers 应包含全部命令与别名"
+    host_main = sys.modules["main"]
+    module = _load_plugin_main()
+    assert sys.modules["main"] is host_main
+    assert host_main.MohobotApplication is MohobotApplication
+    gt = module.Plugin.global_triggers
+    assert gt == set(module.COMMANDS), "global_triggers 应包含全部命令与别名"
     for cmd in ("今日老婆", "抽老婆", "jrlp", "强娶", "qiangqu", "求婚", "qh",
                 "关系图", "gxt", "重置记录", "czjl"):
         assert cmd in gt, cmd
