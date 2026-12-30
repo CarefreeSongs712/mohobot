@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 PINNED_PIP_AUDIT_VERSION = "2.10.1"
+VERSION_TIMEOUT_SECONDS = 30
+SCOPE_TIMEOUT_SECONDS = 180
 BASELINE_SCHEMA_VERSION = 1
 REPORT_SCHEMA_VERSION = 1
 REQUIRED_SCOPES = {"root-runtime", "root-dev", "meme-plugin-dev"}
@@ -88,9 +90,10 @@ def _load_baseline(path: Path) -> list[dict[str, str]]:
 
     if not isinstance(raw, dict):
         raise AuditError("baseline root must be a JSON object")
-    if raw.get("schema_version") != BASELINE_SCHEMA_VERSION:
+    schema_version = raw.get("schema_version")
+    if type(schema_version) is not int or schema_version != BASELINE_SCHEMA_VERSION:
         raise AuditError(
-            f"baseline schema_version must be {BASELINE_SCHEMA_VERSION}"
+            f"baseline schema_version must be integer {BASELINE_SCHEMA_VERSION}"
         )
     records = raw.get("records")
     if not isinstance(records, list):
@@ -124,12 +127,17 @@ def _load_baseline(path: Path) -> list[dict[str, str]]:
                 )
             item[field] = value.strip()
         item["package"] = _normalize_package(item["package"])
+        review_date = item["review_date"]
         try:
-            date.fromisoformat(item["review_date"])
+            parsed_review_date = date.fromisoformat(review_date)
         except ValueError as exc:
             raise AuditError(
                 f"baseline record {index} review_date must be YYYY-MM-DD"
             ) from exc
+        if parsed_review_date.isoformat() != review_date:
+            raise AuditError(
+                f"baseline record {index} review_date must be YYYY-MM-DD"
+            )
         key = _finding_key(item)
         if key in seen:
             raise AuditError(
@@ -141,7 +149,9 @@ def _load_baseline(path: Path) -> list[dict[str, str]]:
     return parsed
 
 
-def _run_process(command: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_process(
+    command: list[str], *, timeout: int, label: str,
+) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             command,
@@ -150,13 +160,18 @@ def _run_process(command: list[str]) -> subprocess.CompletedProcess[str]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=timeout,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise AuditError(f"{label} timed out after {timeout} seconds") from exc
     except OSError as exc:
         raise AuditError(f"cannot execute {command[0]!r}: {exc}") from exc
 
 
 def _verify_auditor(executable: str) -> None:
-    result = _run_process([executable, "--version"])
+    result = _run_process(
+        [executable, "--version"], timeout=VERSION_TIMEOUT_SECONDS, label="pip-audit version check",
+    )
     if result.returncode != 0:
         raise AuditError(
             f"pip-audit version check failed with exit code {result.returncode}"
@@ -244,7 +259,7 @@ def _audit_scope(
     ]
     for path in paths:
         command.extend(["--path", str(path)])
-    result = _run_process(command)
+    result = _run_process(command, timeout=SCOPE_TIMEOUT_SECONDS, label=f"scope {scope!r}: pip-audit")
 
     try:
         findings, package_count = _parse_auditor_report(scope, result.stdout)

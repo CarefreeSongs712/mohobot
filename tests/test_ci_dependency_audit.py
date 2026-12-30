@@ -7,6 +7,8 @@ import importlib.util
 import json
 import subprocess
 import tempfile
+
+import pytest
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -28,7 +30,7 @@ def _fake_process(module, reports: list[tuple[int, dict | str]]):
     queue = list(reports)
     original = module._run_process
 
-    def run(command: list[str]):
+    def run(command: list[str], *, timeout: int, label: str):
         calls.append(command)
         if command[-1] == "--version":
             return subprocess.CompletedProcess(command, 0, "pip-audit 2.10.1\n", "")
@@ -108,6 +110,33 @@ def _run_case(module, tmp: Path, baseline: dict, report: dict | str, rc: int) ->
         assert audit_command[audit_command.index("--path") + 1] == str(scope_paths[scope].resolve())
     assert text_out.exists()
     return result, json.loads(json_out.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("schema_version", [True, 1.0, "1"])
+def test_baseline_requires_exact_integer_schema_version(schema_version: object) -> None:
+    module = _load_module()
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "baseline.json"
+        path.write_text(json.dumps({"schema_version": schema_version, "records": []}), encoding="utf-8")
+
+        with pytest.raises(module.AuditError, match="schema_version must be integer 1"):
+            module._load_baseline(path)
+
+
+@pytest.mark.parametrize(
+    "review_date",
+    ["2026-1-2", "2026-01-02T00:00:00", "2026-W01-5", "2026-01-02Z"],
+)
+def test_baseline_review_date_requires_exact_calendar_date(review_date: str) -> None:
+    module = _load_module()
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "baseline.json"
+        record = _record()
+        record["review_date"] = review_date
+        path.write_text(json.dumps(_baseline([record])), encoding="utf-8")
+
+        with pytest.raises(module.AuditError, match="review_date must be YYYY-MM-DD"):
+            module._load_baseline(path)
 
 
 def test_no_findings_passes_offline() -> None:
@@ -322,6 +351,51 @@ def test_missing_required_scope_fails_closed() -> None:
         assert "missing: meme-plugin-dev, root-dev" in result["error"]
 
 
+@pytest.mark.parametrize("stage", ["version", "scope"])
+def test_subprocess_timeout_writes_error_artifacts(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    module = _load_module()
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        scope_paths = {}
+        for scope in ("root-runtime", "root-dev", "meme-plugin-dev"):
+            path = tmp / scope / "site-packages"
+            path.mkdir(parents=True)
+            scope_paths[scope] = path
+        baseline_path = tmp / "baseline.json"
+        json_out = tmp / "audit.json"
+        text_out = tmp / "audit.txt"
+        baseline_path.write_text(json.dumps(_baseline([])), encoding="utf-8")
+        seen_timeouts: list[float | None] = []
+
+        def timeout_process(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+            seen_timeouts.append(kwargs.get("timeout"))
+            if command[-1] == "--version" and stage == "scope":
+                return subprocess.CompletedProcess(command, 0, "pip-audit 2.10.1\n", "")
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        monkeypatch.setattr(module.subprocess, "run", timeout_process)
+        rc = module.main(
+            [
+                "--scope", f"root-runtime={scope_paths['root-runtime']}",
+                "--scope", f"root-dev={scope_paths['root-dev']}",
+                "--scope", f"meme-plugin-dev={scope_paths['meme-plugin-dev']}",
+                "--baseline", str(baseline_path),
+                "--json-out", str(json_out),
+                "--text-out", str(text_out),
+                "--pip-audit", "/isolated/pip-audit",
+            ]
+        )
+
+        result = json.loads(json_out.read_text(encoding="utf-8"))
+        assert rc == 2
+        assert seen_timeouts == [30] + ([180] if stage == "scope" else [])
+        assert result["status"] == "error"
+        expected = "scope 'root-runtime': pip-audit" if stage == "scope" else "pip-audit version check"
+        assert f"{expected} timed out" in result["error"]
+        assert text_out.exists()
+        assert "timed out" in text_out.read_text(encoding="utf-8")
+
+
 def test_wrong_auditor_version_fails_closed() -> None:
     module = _load_module()
     with tempfile.TemporaryDirectory() as td:
@@ -336,7 +410,7 @@ def test_wrong_auditor_version_fails_closed() -> None:
         text_out = tmp / "audit.txt"
         baseline_path.write_text(json.dumps(_baseline([])), encoding="utf-8")
         original = module._run_process
-        module._run_process = lambda command: subprocess.CompletedProcess(
+        module._run_process = lambda command, **_options: subprocess.CompletedProcess(
             command, 0, "pip-audit 2.9.0\n", ""
         )
         try:

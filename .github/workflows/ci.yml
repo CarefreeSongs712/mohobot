@@ -314,29 +314,7 @@ jobs:
           # PR jobs compare the base with the checked-out synthetic merge commit;
           # the fork-only head object may not be present in this repository clone.
           HEAD_SHA: ${{ github.event.pull_request.base.sha && github.sha || github.event.after || inputs.head_sha || github.sha }}
-        run: |
-          set -euo pipefail
-          for value in "$BASE_SHA" "$HEAD_SHA"; do
-            if ! [[ "$value" =~ ^[0-9a-f]{40}$ ]] || [[ "$value" =~ ^0+$ ]]; then
-              echo "base/head 必须是非零完整 commit SHA。" >&2
-              exit 1
-            fi
-            git cat-file -e "${value}^{commit}" || {
-              echo "commit ${value} 不在本地历史中，无法计算 diff。" >&2
-              exit 1
-            }
-          done
-          mapfile -d '' -t files < <(git -c core.quotePath=false diff --name-only -z --diff-filter=ACMR "${BASE_SHA}...${HEAD_SHA}" -- '*.py')
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "本次没有 Python 文件改动。"
-            exit 0
-          fi
-          printf '检查 %d 个改动文件:\n' "${#files[@]}"
-          printf '  %s\n' "${files[@]}"
-          for file in "${files[@]}"; do
-            [[ "$file" != *$'\n'* ]] || { echo "不支持包含换行的文件名。" >&2; exit 1; }
-          done
-          python -m ruff check --isolated --select E4,E7,E9,F --ignore E402 "${files[@]}"
+        run: python scripts/ci_lint_changed.py "$BASE_SHA" "$HEAD_SHA"
       - name: Check whitespace errors in diff
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base_sha }}
@@ -352,7 +330,7 @@ jobs:
             fi
             git cat-file -e "${value}^{commit}" || exit 1
           done
-          git diff --check "${BASE_SHA}...${HEAD_SHA}"
+          git diff --check "${BASE_SHA}..${HEAD_SHA}"
 
   meme-plugin:
     name: Meme plugin regression
