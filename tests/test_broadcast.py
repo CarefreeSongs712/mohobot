@@ -342,23 +342,32 @@ async def test_offline_configured_bot_reports_query_failures_separately() -> Non
     assert "发送失败 0 条" in summary, summary
 
 
-async def test_disabled_explicit_target_is_rejected_and_pending_kept() -> None:
-    """显式指定的停用 Bot 应拒绝并保留 pending。"""
-    plugin, queued = _confirmation_fixture()
-    pending = plugin._pending
-    plugin._ws_server._bot_manager.list_bot_configs = lambda: [
-        SimpleNamespace(bot_id="bot_001", enabled=True),
-        SimpleNamespace(bot_id="bot_002", enabled=False),
-    ]
+async def test_explicit_target_rejects_disabled_values() -> None:
+    """显式目标的停用判断与传输层一致。"""
+    for enabled in (False, None, 0, ""):
+        plugin, queued = _confirmation_fixture()
+        pending = plugin._pending
+        plugin._ws_server._bot_manager.list_bot_configs = lambda enabled=enabled: [
+            SimpleNamespace(bot_id="bot_001", enabled=True),
+            SimpleNamespace(bot_id="bot_002", enabled=enabled),
+        ]
 
-    handled, reply = await plugin._confirm("bot_001", _make_event(), "bot_002", "群聊")
+        handled, reply = await plugin._confirm("bot_001", _make_event(), "bot_002", "群聊")
 
-    assert handled is True
-    assert "未启用" in (reply or "")
-    assert plugin._pending is pending
-    assert queued == []
-    plugin._run_broadcast.assert_not_called()
-    assert plugin._running is False
+        assert handled is True
+        assert "未启用" in (reply or "")
+        assert plugin._pending is pending
+        assert queued == []
+        plugin._run_broadcast.assert_not_called()
+        assert plugin._running is False
+
+    for config in (SimpleNamespace(bot_id="bot_002", enabled=True), SimpleNamespace(bot_id="bot_002")):
+        plugin, queued = _confirmation_fixture()
+        plugin._ws_server._bot_manager.list_bot_configs = lambda: [config]
+        handled, reply = await plugin._confirm("bot_001", _make_event(), "bot_002", "群聊")
+        assert handled and "已开始广播" in (reply or "")
+        assert len(queued) == 1
+        await queued.pop()
 
 
 async def test_cancel_before_coroutine_entry_resets_running_guard() -> None:
@@ -420,12 +429,19 @@ def _confirmation_fixture():
     Plugin = _load_plugin()
     ws = _make_ws()
     ws._bot_manager.list_bot_configs = lambda: [
-        SimpleNamespace(bot_id="bot_001"), SimpleNamespace(bot_id="bot_002"),
+        SimpleNamespace(bot_id="bot_001", enabled=True),
+        SimpleNamespace(bot_id="bot_002", enabled=True),
     ]
     Plugin.inject_ws_server(ws)
     Plugin.inject_admin_ids([999])
     queued = []
-    Plugin.inject_task_supervisor(SimpleNamespace(create_task=lambda coro, **_: queued.append(coro)))
+
+    def create_task(coro, **kwargs):
+        task = asyncio.create_task(coro, name=kwargs.get("name"))
+        queued.append(task)
+        return task
+
+    Plugin.inject_task_supervisor(SimpleNamespace(create_task=create_task))
     plugin = Plugin()
     plugin._run_broadcast = AsyncMock()
     plugin._pending = {"content": "测试广播", "expire": time.time() + 600}
@@ -450,8 +466,8 @@ async def test_invalid_confirmation_preserves_preview_for_retry() -> None:
         event.message = command
         handled, reply = await plugin.on_message("bot_001", event, {})
         had_task = bool(queued)
-        for coro in queued:
-            coro.close()
+        for task in queued:
+            task.cancel()
         queued.clear()
         assert handled and expected_reply in (reply or ""), (command, reply)
         assert not had_task, command
@@ -508,6 +524,69 @@ async def test_confirm_task_registration_failure_preserves_pending() -> None:
     assert plugin._running is False
 
 
+async def test_confirm_rejects_invalid_task_handles() -> None:
+    for handle in (None, object()):
+        plugin, _ = _confirmation_fixture()
+        pending = plugin._pending
+        rejected = []
+
+        def create_invalid(coro, **_kwargs):
+            rejected.append(coro)
+            return handle
+
+        plugin._task_supervisor.create_task = create_invalid
+        handled, reply = await plugin._confirm("bot_001", _make_event(), "bot_002", "群聊")
+        assert handled and "未能启动" in (reply or "")
+        assert plugin._pending is pending and not plugin._running
+        assert plugin._running_task is None
+        assert rejected[0].cr_frame is None
+        plugin._run_broadcast.assert_not_awaited()
+
+
+async def test_confirm_callback_registration_failure_rolls_back_state() -> None:
+    plugin, _queued = _confirmation_fixture()
+    pending = plugin._pending
+
+    # Trigger the failure branch independently with a task-like handle whose
+    # callback registration fails. The created task is cancelled by the handler.
+    class BrokenCallbackTask:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.cancel_called = False
+
+        def add_done_callback(self, _callback):
+            raise RuntimeError("callback registry unavailable")
+
+        def cancel(self):
+            self.cancel_called = True
+            self.wrapped.cancel()
+
+        def cancelled(self):
+            return self.wrapped.cancelled()
+
+        def exception(self):
+            return self.wrapped.exception()
+
+    created = []
+
+    def create_broken(coro, **kwargs):
+        wrapped = asyncio.create_task(coro, name=kwargs.get("name"))
+        task = BrokenCallbackTask(wrapped)
+        created.append(task)
+        return task
+
+    plugin._task_supervisor.create_task = create_broken
+    handled, reply = await plugin._confirm("bot_001", _make_event(), "bot_002", "群聊")
+    assert handled and "未能启动" in (reply or "")
+    assert plugin._pending is pending
+    assert plugin._running is False
+    assert plugin._running_task is None
+    assert plugin._running_task_pending is None
+    assert created[0].cancel_called is True
+    await asyncio.gather(created[0].wrapped, return_exceptions=True)
+    plugin._run_broadcast.assert_not_awaited()
+
+
 async def test_valid_confirmation_keeps_existing_scope_and_bot_forms() -> None:
     for suffix, target, scope in (
         ("", "", "全部"),
@@ -542,12 +621,14 @@ async def main() -> None:
     await test_query_accepts_string_zero_retcode_and_optional_status()
     await test_query_none_and_non_success_responses_are_failures()
     await test_offline_configured_bot_reports_query_failures_separately()
-    await test_disabled_explicit_target_is_rejected_and_pending_kept()
+    await test_explicit_target_rejects_disabled_values()
     await test_cancel_before_coroutine_entry_resets_running_guard()
     await test_confirm_keeps_pending_while_running()
     await test_invalid_confirmation_preserves_preview_for_retry()
     await test_confirm_config_lookup_error_preserves_pending_without_task()
     await test_confirm_task_registration_failure_preserves_pending()
+    await test_confirm_rejects_invalid_task_handles()
+    await test_confirm_callback_registration_failure_rolls_back_state()
     await test_valid_confirmation_keeps_existing_scope_and_bot_forms()
     print("\nALL BROADCAST TESTS PASSED")
 

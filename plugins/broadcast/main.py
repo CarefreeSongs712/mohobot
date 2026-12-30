@@ -211,7 +211,7 @@ class Plugin:
                 return (True, "❌ 暂时无法读取 Bot 配置，请稍后重试。")
             if config is None:
                 return (True, "❌ 指定的 Bot 未配置，请核对 bot_id 后重试。")
-            if getattr(config, "enabled", True) is False:
+            if not getattr(config, "enabled", True):
                 return (True, "❌ 指定的 Bot 未启用，请先启用后重试。")
         pending = self._pending
         if pending is None:
@@ -227,7 +227,13 @@ class Plugin:
             return (True, "⚠️ 已有广播任务在进行中, 请稍后再试。")
         # 后台执行广播, 完成后汇报到发起会话。只有任务成功注册后才消费
         # pending；停机中的 supervisor 或调度异常不能丢掉待确认内容。
+        ready = asyncio.Event()
+        accepted = False
+
         async def run_confirmed_broadcast() -> None:
+            await ready.wait()
+            if not accepted:
+                return
             await self._run_broadcast(
                 bot_id=bot_id, event=event,
                 content=content, target_bot=target_bot, scope=scope,
@@ -241,17 +247,43 @@ class Plugin:
                 )
             else:
                 task = asyncio.create_task(task_coro)
-        except Exception as e:
-            task_coro.close()
+        except BaseException as e:
+            if task_coro.cr_frame is not None and task_coro.cr_await is None:
+                task_coro.close()
+            ready.set()
+            if not isinstance(e, Exception):
+                raise
             logger.warning(f"广播确认任务注册失败，保留待确认内容: {e}")
+            return (True, "❌ 广播任务未能启动，请稍后重试；待确认内容已保留。")
+
+        try:
+            if not all(callable(getattr(task, method, None)) for method in (
+                "add_done_callback", "cancel", "cancelled", "exception",
+            )):
+                raise TypeError("调度器返回了无效任务")
+            task.add_done_callback(self._broadcast_task_done)
+        except BaseException as e:
+            try:
+                cancel = getattr(task, "cancel", None)
+                if callable(cancel):
+                    cancel()
+                elif task_coro.cr_frame is not None and task_coro.cr_await is None:
+                    task_coro.close()
+            except Exception:
+                logger.exception("广播任务回滚取消失败")
+            finally:
+                ready.set()
+            if not isinstance(e, Exception):
+                raise
+            logger.warning(f"广播确认任务回调注册失败，已保留待确认内容: {e}")
             return (True, "❌ 广播任务未能启动，请稍后重试；待确认内容已保留。")
         self._running = True
         self._running_task = task
         self._running_task_dispatched = False
         self._running_task_pending = pending
-        if task is not None and hasattr(task, "add_done_callback"):
-            task.add_done_callback(self._broadcast_task_done)
         self._pending = None
+        accepted = True
+        ready.set()
         return (True, "🚀 已开始广播, 完成后会汇报统计。")
 
     def _broadcast_task_done(self, task: Any) -> None:
