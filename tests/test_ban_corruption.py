@@ -642,6 +642,103 @@ async def test_reset_rollback_preserves_changed_new_file() -> None:
     assert (await BanStore(root, cache_ttl=0).is_banned("group:1", "unknown"))[0] is True
 
 
+async def test_reset_rollback_preserves_same_length_rewrite() -> None:
+    import os
+
+    from mohobot.ban.store import BanStore
+
+    root = _tmp()
+    store = BanStore(root, cache_ttl=0)
+    assert await store.upsert("ban", "123", session_key="group:1")
+    path = store.passall_list_path
+    assert not path.exists()
+    write_list = store._write_list
+    external = b""
+
+    async def fail_later(destination, data):
+        nonlocal external
+        if destination != store.banall_list_path:
+            return await write_list(destination, data)
+        original_stat = path.stat()
+        original = path.read_bytes()
+        external = original.replace(b"[", b"{", 1).replace(b"]", b"}", 1)
+        assert len(external) == len(original) and external != original
+        path.write_bytes(external)
+        os.utime(path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        assert path.stat().st_mtime_ns == original_stat.st_mtime_ns
+        return False
+
+    with patch.object(store, "_write_list", side_effect=fail_later):
+        assert await store.reset_user("123") is False
+
+    assert external and path.read_bytes() == external
+    assert store._marker_state() == "active"
+    restarted = BanStore(root, cache_ttl=0)
+    assert await restarted.is_banned("group:1", "999") == (True, "封禁名单损坏，已安全降级拦截")
+
+
+async def test_reset_rollback_preserves_symlink_replacement() -> None:
+    from mohobot.ban.store import BanStore
+
+    root = _tmp()
+    store = BanStore(root, cache_ttl=0)
+    target = root / "external.json"
+    target.write_bytes(b"[]")
+    link = store.passall_list_path.with_name("replacement.json")
+    try:
+        link.symlink_to(target)
+    except (NotImplementedError, OSError):
+        pytest.skip("symlinks are unavailable on this platform")
+    assert await store.upsert("ban", "123", session_key="group:1")
+    path = store.passall_list_path
+    assert not path.exists()
+    write_list = store._write_list
+
+    async def fail_later(destination, data):
+        if destination != store.banall_list_path:
+            return await write_list(destination, data)
+        assert path.is_file() and not path.is_symlink()
+        link.replace(path)
+        return False
+
+    with patch.object(store, "_write_list", side_effect=fail_later):
+        assert await store.reset_user("123") is False
+
+    assert path.is_symlink() and path.resolve() == target.resolve()
+    assert target.read_bytes() == b"[]"
+    assert store._marker_state() == "active"
+    restarted = BanStore(root, cache_ttl=0)
+    assert await restarted.is_banned("group:1", "999") == (True, "封禁名单损坏，已安全降级拦截")
+
+
+async def test_redundant_cleanup_rollback_removes_new_file() -> None:
+    from mohobot.ban.store import BanStore
+
+    root = _tmp()
+    store = BanStore(root, cache_ttl=0)
+    assert await store.upsert("ban", "123", session_key="group:1")
+    path = store.banall_list_path
+    assert not path.exists()
+    write_list = store._write_list
+    saw_created_file = False
+
+    async def fail_later(destination, data):
+        nonlocal saw_created_file
+        if destination != store.passall_list_path:
+            return await write_list(destination, data)
+        saw_created_file = path.is_file()
+        return False
+
+    with patch.object(store, "_write_list", side_effect=fail_later):
+        assert await store._clear_redundant() is False
+
+    assert saw_created_file and not path.exists()
+    assert store._marker_state() == "healthy"
+    restarted = BanStore(root, cache_ttl=0)
+    assert (await restarted.is_banned("group:1", "123"))[0] is True
+    assert await restarted.is_banned("group:1", "999") == (False, None)
+
+
 async def test_transaction_marker_failure_blocks_mutation_and_survives_restart() -> None:
     from mohobot.ban.store import BanStore
 

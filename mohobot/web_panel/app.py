@@ -2234,7 +2234,7 @@ class WebPanel:
                         ".transaction-degraded.tmp",
                     }
                     for path in sorted(ban_root.rglob("*")):
-                        if path.name in reserved_markers:
+                        if path.name.casefold() in reserved_markers:
                             raise ValueError(
                                 f"备份封禁目录包含事务状态标记，拒绝恢复: "
                                 f"{path.relative_to(ban_root).as_posix()}"
@@ -2390,6 +2390,7 @@ class WebPanel:
                     try:
                         database = (_restore_database_paths(tmp_dir)
                                     if "database" in dir_set else None)
+                        transaction_store = self._ban_store
                         async def restore_transaction():
                             async def apply_restore():
                                 async def verify_ban_restore() -> None:
@@ -2416,8 +2417,8 @@ class WebPanel:
                                     tmp_dir, bot_list, dir_set, database=database,
                                     post_restore=(verify_ban_restore if "ban" in dir_set else None),
                                     finalize_restore=(
-                                        (lambda: store._finish_transaction(paths))
-                                        if "ban" in dir_set and store is not None else None
+                                        (lambda: transaction_store._finish_transaction(paths))
+                                        if "ban" in dir_set and transaction_store is not None else None
                                     ),
                                 )
                                 if "contexts" in dir_set and self._persona_service is not None:
@@ -2452,8 +2453,8 @@ class WebPanel:
                                     try:
                                         return await apply_restore()
                                     except BaseException:
-                                        # A failed restore keeps the durable active marker: the
-                                        # directory compensation is not fsynced and cannot clear it.
+                                        # A failed restore must remain fail-closed even when
+                                        # directory compensation completed successfully.
                                         for attr, value in cache_snapshot.items():
                                             setattr(store, attr, value)
                                         store._transaction_active = False
@@ -2870,6 +2871,10 @@ class WebPanel:
                                     shutil.rmtree(target)
                                 if existed:
                                     shutil.copytree(backup, target)
+                                if target == self._data_dir / "ban" and self._ban_store is not None:
+                                    if existed:
+                                        self._ban_store._fsync_tree(target)
+                                    self._ban_store._fsync_directory(target.parent)
                             except Exception as exc:
                                 failures.append(exc)
                     if published:

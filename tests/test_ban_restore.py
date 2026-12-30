@@ -88,6 +88,22 @@ async def test_restore_rejects_ban_scope_without_canonical_file(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_ban_restore_without_ban_store_completes(tmp_path):
+    panel = _panel(tmp_path, None)
+    payload = _ban_archive({"group:1": [{"uid": "new", "time": 0, "reason": "restored"}]})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=panel._app), base_url="http://testserver",
+    ) as client:
+        auth = await _login(client)
+        response = await _restore(client, auth, payload)
+    assert response.status_code == 200, response.text
+    restored = tmp_path / "data" / "ban" / "ban_list.json"
+    assert json.loads(restored.read_text(encoding="utf-8")) == {
+        "group:1": [{"uid": "new", "time": 0, "reason": "restored"}]
+    }
+
+
+@pytest.mark.asyncio
 async def test_valid_restore_clears_sticky_marker_and_allows_writes(tmp_path):
     root = tmp_path / "data"
     store = BanStore(root, cache_ttl=0)
@@ -148,27 +164,32 @@ async def test_cleanup_failure_leaves_durable_marker_and_restart_fails_closed(tm
 
 
 @pytest.mark.asyncio
-async def test_restore_rejects_reserved_transaction_markers_in_backup(tmp_path):
-    for marker_name in (".transaction-degraded", ".transaction-degraded.tmp"):
-        case_dir = tmp_path / marker_name.replace(".", "_")
-        store = BanStore(case_dir / "data", cache_ttl=0)
-        original = {"group:1": [{"uid": "old", "time": 0, "reason": "keep"}]}
-        _write_ban_file(store, original)
-        before = store.banlist_path.read_bytes()
-        panel = _panel(case_dir, store)
-        payload = _archive({
-            "ban/ban_list.json": json.dumps({"group:1": [{"uid": "new"}]}),
-            f"ban/{marker_name}": "state=degraded\\n",
-        })
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=panel._app), base_url="http://testserver",
-        ) as client:
-            auth = await _login(client)
-            response = await _restore(client, auth, payload)
-        assert response.status_code == 400, response.text
-        assert "事务状态标记" in response.text
-        assert store.banlist_path.read_bytes() == before
-        assert store._marker_state() is None
+@pytest.mark.parametrize("marker_name", [
+    ".transaction-degraded",
+    ".transaction-degraded.tmp",
+    ".TRANSACTION-DEGRADED",
+    ".TRANSACTION-DEGRADED.TMP",
+])
+async def test_restore_rejects_reserved_transaction_markers_in_backup(tmp_path, marker_name):
+    case_dir = tmp_path / marker_name.replace(".", "_")
+    store = BanStore(case_dir / "data", cache_ttl=0)
+    original = {"group:1": [{"uid": "old", "time": 0, "reason": "keep"}]}
+    _write_ban_file(store, original)
+    before = store.banlist_path.read_bytes()
+    panel = _panel(case_dir, store)
+    payload = _archive({
+        "ban/ban_list.json": json.dumps({"group:1": [{"uid": "new"}]}),
+        f"ban/{marker_name}": "state=degraded\\n",
+    })
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=panel._app), base_url="http://testserver",
+    ) as client:
+        auth = await _login(client)
+        response = await _restore(client, auth, payload)
+    assert response.status_code == 400, response.text
+    assert "事务状态标记" in response.text
+    assert store.banlist_path.read_bytes() == before
+    assert store._marker_state() is None
 
 
 @pytest.mark.parametrize("failure", ["healthy_replace", "active_unlink", "restore_fsync"])
@@ -185,6 +206,14 @@ async def test_restore_commit_failure_compensates_ban_tree_and_keeps_marker(tmp_
     panel = _panel(tmp_path, store)
     payload = _ban_archive({"group:1": [{"uid": "new", "time": 0, "reason": "replace"}]})
     failed = False
+    synchronized = []
+    real_tree = store._fsync_tree
+
+    def sync_tree(path):
+        real_tree(path)
+        synchronized.append(store.banlist_path.read_bytes())
+
+    monkeypatch.setattr(store, "_fsync_tree", sync_tree)
     if failure == "healthy_replace":
         real_replace = os.replace
 
@@ -208,7 +237,7 @@ async def test_restore_commit_failure_compensates_ban_tree_and_keeps_marker(tmp_
 
         monkeypatch.setattr(Path, "unlink", unlink)
     else:
-        real_tree = store._fsync_tree
+        track_tree = store._fsync_tree
         real_fsync = os.fsync
 
         def sync_file(fd):
@@ -218,12 +247,15 @@ async def test_restore_commit_failure_compensates_ban_tree_and_keeps_marker(tmp_
                 raise OSError("cannot sync restored file")
             return real_fsync(fd)
 
-        def sync_tree(path):
-            with monkeypatch.context() as patch_tree:
-                patch_tree.setattr(os, "fsync", sync_file)
-                real_tree(path)
+        def fail_first_tree_sync(path):
+            if failed:
+                track_tree(path)
+            else:
+                with monkeypatch.context() as patch_tree:
+                    patch_tree.setattr(os, "fsync", sync_file)
+                    track_tree(path)
 
-        monkeypatch.setattr(store, "_fsync_tree", sync_tree)
+        monkeypatch.setattr(store, "_fsync_tree", fail_first_tree_sync)
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=panel._app), base_url="http://testserver",
@@ -234,6 +266,7 @@ async def test_restore_commit_failure_compensates_ban_tree_and_keeps_marker(tmp_
     assert failed, failure
     assert response.status_code == 500, response.text
     assert [path.read_bytes() if path.exists() else None for path in paths] == before
+    assert synchronized and synchronized[-1] == before[0]
     assert store._active_marker.is_file()
     assert store._transaction_degraded is True
     restarted = BanStore(root, cache_ttl=0)
