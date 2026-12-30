@@ -21,6 +21,38 @@ _BIDI_CONTROL_CHARS = frozenset(
 )
 
 
+def _is_regional_indicator(ch: str) -> bool:
+    return "\U0001f1e6" <= ch <= "\U0001f1ff"
+
+
+def _truncate_display_name(text: str) -> str:
+    """保留 64 码点硬上限，在常见字素簇的边界截断。
+
+    标准库没有 UAX #29 的完整属性表；这里保守合并 ZWJ 两侧，
+    不处理 Hangul Jamo、印度文字连写等其他分簇规则。
+    """
+    if len(text) <= _MAX_DISPLAY_NAME_LEN:
+        return text
+
+    boundary = 0
+    regional_run = int(_is_regional_indicator(text[0]))
+    # 多看一码点，判断上限处是否仍在同一个簇内。
+    for index in range(1, _MAX_DISPLAY_NAME_LEN + 1):
+        ch = text[index]
+        is_regional = _is_regional_indicator(ch)
+        if not (
+            ch == "\u200d"
+            or text[index - 1] == "\u200d"
+            or unicodedata.category(ch).startswith("M")  # 组合附加符、变体选择符
+            or "\U0001f3fb" <= ch <= "\U0001f3ff"  # 肤色修饰符
+            or "\U000e0020" <= ch <= "\U000e007f"  # emoji 标签
+            or (is_regional and regional_run % 2 == 1)  # 连续区域指示符两两配对
+        ):
+            boundary = index
+        regional_run = regional_run + 1 if is_regional else 0
+    return text[:boundary]
+
+
 def sanitize_display_name(value: object, fallback: object = "") -> str:
     """保留正常昵称语义，仅移除控制/方向字符、归一空白并限制长度。"""
     def _clean(raw: object) -> str:
@@ -34,7 +66,7 @@ def sanitize_display_name(value: object, fallback: object = "") -> str:
                 chars.append(" ")
             else:
                 chars.append(ch)
-        return "".join(chars)[:_MAX_DISPLAY_NAME_LEN].strip()
+        return _truncate_display_name("".join(chars)).strip()
 
     return _clean(value) or _clean(fallback)
 

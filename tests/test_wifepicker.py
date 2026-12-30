@@ -822,6 +822,46 @@ def test_display_name_sanitizer() -> None:
     print("[19] 显示名语义保留 + 控制字符清洗 + 存储语义 OK")
 
 
+def test_display_name_truncation_preserves_clusters() -> None:
+    from wifepicker_core.utils import sanitize_display_name
+
+    clusters = {
+        "family": "👨\u200d👩\u200d👧\u200d👦",
+        "skin tone": "👍🏽",
+        "combining accent": "e\u0301",
+        "regional-indicator flag": "🇨🇳",
+        "variation selector": "✈\ufe0f",
+        "keycap": "1\ufe0f\u20e3",
+        "emoji tag flag": "🏴\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f",
+    }
+    for name, cluster in clusters.items():
+        for partial_len in range(1, len(cluster)):
+            prefix = "x" * (64 - partial_len)
+            assert sanitize_display_name(prefix + cluster) == prefix, (name, partial_len)
+
+        exact_fit = "x" * (64 - len(cluster)) + cluster
+        assert sanitize_display_name(exact_fit + "!") == exact_fit, name
+
+
+def test_display_name_truncation_counts_flag_pairs() -> None:
+    from wifepicker_core.utils import sanitize_display_name
+
+    flags = "🇨🇳🇯🇵🇬🇧"
+    prefix = "x" * 60
+    assert sanitize_display_name(prefix + flags) == prefix + "🇨🇳🇯🇵"
+    prefix = "x" * 61
+    assert sanitize_display_name(prefix + flags) == prefix + "🇨🇳"
+
+
+def test_display_name_truncation_preserves_fallback() -> None:
+    from wifepicker_core.utils import sanitize_display_name
+
+    oversized_cluster = "e" + "\u0301" * 64
+    assert sanitize_display_name(oversized_cluster) == ""
+    prefix = "x" * 63
+    assert sanitize_display_name(oversized_cluster, prefix + "e\u0301") == prefix
+
+
 def test_templates_escape_untrusted_html() -> None:
     """昵称/群名经 autoescape 后不能注入 HTML/JS，graph 仅内联 vis JS 可 safe。"""
     import jinja2
@@ -877,6 +917,9 @@ async def test_all() -> None:
     await test_renderer_redirects_fail_closed()
     await test_renderer_timeouts_and_page_cleanup()
     test_display_name_sanitizer()
+    test_display_name_truncation_preserves_clusters()
+    test_display_name_truncation_counts_flag_pairs()
+    test_display_name_truncation_preserves_fallback()
     test_templates_escape_untrusted_html()
     print("\nALL WIFEPICKER TESTS PASSED")
 
