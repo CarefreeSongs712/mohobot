@@ -11,16 +11,17 @@
 """
 
 import asyncio
+import importlib.util
 import json
 import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-# 插件目录在模块导入时就加入 sys.path: 否则 `pytest -n auto` 把同文件的用例
-# 分发到不同 worker 时, 依赖前面用例插入路径的用例会 ModuleNotFoundError
-# (原本靠同文件用例执行顺序, 并行下顺序不保证)。
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "plugins" / "wifepicker"))
+ROOT = Path(__file__).resolve().parent.parent
+PLUGIN_DIR = ROOT / "plugins" / "wifepicker"
+sys.path.insert(0, str(ROOT))
+# Make wifepicker_core available on every worker without shadowing root main.py.
+sys.path.append(str(PLUGIN_DIR))
 
 from mohobot.models.onebot import GroupMessageEvent, PrivateMessageEvent, Sender
 
@@ -83,13 +84,16 @@ def make_group_event_with_at(user_id, text, at_qq):
     )
 
 
-async def make_plugin(tmp, config_extra=None):
-    import sys as _sys
-    _sys.modules.pop("main", None)  # test_runtime_wiring 会把根 main.py 注册为 "main"
-    _sys.path.insert(0, "plugins/wifepicker")
-    from main import Plugin
+def _load_plugin_main():
+    spec = importlib.util.spec_from_file_location("wifepicker_plugin_test_main", PLUGIN_DIR / "main.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
-    inst = Plugin()
+
+async def make_plugin(tmp, config_extra=None):
+    inst = _load_plugin_main().Plugin()
     inst.__class__.inject_ws_server(FakeWS())
     inst.__class__.inject_data_dir(tmp)
     inst.__class__.inject_admin_ids(["1001"])
@@ -525,13 +529,14 @@ async def test_jrlp_command_alias() -> None:
 
 async def test_global_triggers_declared() -> None:
     """抽老婆插件声明全部命令/别名为全局指令(群内多 bot 只由随机选中的一个 bot 回复)。"""
-    import sys as _sys
-    _sys.modules.pop("main", None)
-    _sys.path.insert(0, "plugins/wifepicker")
-    from main import COMMANDS, Plugin
+    from main import MohobotApplication
 
-    gt = Plugin.global_triggers
-    assert gt == set(COMMANDS.keys()), "global_triggers 应包含全部命令与别名"
+    host_main = sys.modules["main"]
+    module = _load_plugin_main()
+    assert sys.modules["main"] is host_main
+    assert host_main.MohobotApplication is MohobotApplication
+    gt = module.Plugin.global_triggers
+    assert gt == set(module.COMMANDS), "global_triggers 应包含全部命令与别名"
     for cmd in ("今日老婆", "抽老婆", "jrlp", "强娶", "qiangqu", "求婚", "qh",
                 "关系图", "gxt", "重置记录", "czjl"):
         assert cmd in gt, cmd
@@ -576,6 +581,327 @@ async def test_keyword_trigger_chosen_bot_only() -> None:
     print("[15] 关键词触发选中 bot OK")
 
 
+def test_renderer_resource_url_allowlist() -> None:
+    """渲染器只允许本地 scheme 与固定 HTTPS 头像源。"""
+    from wifepicker_core.renderer import _is_allowed_resource_url
+
+    for url in (
+        "about:blank",
+        "data:text/plain,ok",
+        "blob:https://example.invalid/id",
+        "https://q4.qlogo.cn/headimg_dl?dst_uin=1001&spec=100",
+        "https://q4.qlogo.cn:443/headimg_dl?dst_uin=1001",
+    ):
+        assert _is_allowed_resource_url(url), url
+
+    for url in (
+        "http://q4.qlogo.cn/headimg_dl?dst_uin=1001",
+        "https://q4.qlogo.cn:444/headimg_dl?dst_uin=1001",
+        "https://@q4.qlogo.cn/headimg_dl?dst_uin=1001",
+        "https://user@q4.qlogo.cn/headimg_dl?dst_uin=1001",
+        "https://user:pass@q4.qlogo.cn/headimg_dl?dst_uin=1001",
+        "https://q4.qlogo.cn.evil.example/headimg_dl?dst_uin=1001",
+        "https://evil.example/?next=q4.qlogo.cn",
+        "javascript:alert(1)",
+        "file:///tmp/local.html",
+    ):
+        assert not _is_allowed_resource_url(url), url
+    print("[16] renderer URL 白名单 OK")
+
+
+async def test_renderer_redirects_fail_closed() -> None:
+    """远端头像仅获取一跳；任何 3xx 都中止，不能交回 Chromium 跟随。"""
+    from types import SimpleNamespace
+    from wifepicker_core.renderer import _route_request
+
+    class FakeResponse:
+        def __init__(self, status, url):
+            self.status = status
+            self.url = url
+
+    class FakeRoute:
+        def __init__(self, url, status=200, *, response_url=None, fetch_error=None):
+            self.request = SimpleNamespace(url=url)
+            self.status = status
+            self.response_url = response_url or url
+            self.fetch_error = fetch_error
+            self.actions = []
+            self.fetch_kwargs = None
+
+        async def continue_(self):
+            self.actions.append("continue")
+
+        async def abort(self):
+            self.actions.append("abort")
+
+        async def fetch(self, **kwargs):
+            self.actions.append("fetch")
+            self.fetch_kwargs = kwargs
+            if self.fetch_error is not None:
+                raise self.fetch_error
+            return FakeResponse(self.status, self.response_url)
+
+        async def fulfill(self, **kwargs):
+            self.actions.append("fulfill")
+            self.fulfill_kwargs = kwargs
+
+    local = FakeRoute("data:text/plain,ok")
+    await _route_request(local)
+    assert local.actions == ["continue"]
+
+    blocked = FakeRoute("http://q4.qlogo.cn/headimg_dl?dst_uin=1001")
+    await _route_request(blocked)
+    assert blocked.actions == ["abort"]
+
+    ok = FakeRoute("https://q4.qlogo.cn/headimg_dl?dst_uin=1001", status=200)
+    await _route_request(ok)
+    assert ok.actions == ["fetch", "fulfill"]
+    assert ok.fetch_kwargs == {"max_redirects": 0}
+
+    for status in (301, 302, 303, 307, 308):
+        redirected = FakeRoute(
+            "https://q4.qlogo.cn/headimg_dl?dst_uin=1001",
+            status=status,
+        )
+        await _route_request(redirected)
+        assert redirected.actions == ["fetch", "abort"], status
+        assert redirected.fetch_kwargs == {"max_redirects": 0}
+
+    for final_url in (
+        "http://q4.qlogo.cn/headimg_dl?dst_uin=1001",
+        "https://q4.qlogo.cn:444/headimg_dl?dst_uin=1001",
+        "https://evil.example/avatar.png",
+    ):
+        redirected_final = FakeRoute(
+            "https://q4.qlogo.cn/headimg_dl?dst_uin=1001",
+            status=200,
+            response_url=final_url,
+        )
+        await _route_request(redirected_final)
+        assert redirected_final.actions == ["fetch", "abort"], final_url
+
+    failed = FakeRoute(
+        "https://q4.qlogo.cn/headimg_dl?dst_uin=1001",
+        fetch_error=RuntimeError("network failed"),
+    )
+    await _route_request(failed)
+    assert failed.actions == ["fetch", "abort"]
+    print("[17] renderer 远端重定向失败关闭 OK")
+
+
+async def test_renderer_timeouts_and_page_cleanup() -> None:
+    """不依赖 Playwright 验证路由、显式超时与整体超时后的页面关闭。"""
+    from wifepicker_core import renderer as renderer_mod
+
+    class FakePage:
+        def __init__(self, *, stall=False, wait_js_timeout=False):
+            self.stall = stall
+            self.wait_js_timeout = wait_js_timeout
+            self.closed = False
+            self.route_args = None
+            self.set_content_kwargs = None
+            self.wait_for_function_kwargs = None
+            self.screenshot_kwargs = None
+
+        async def route(self, pattern, handler):
+            self.route_args = (pattern, handler)
+
+        async def set_content(self, html, **kwargs):
+            self.set_content_kwargs = kwargs
+            if self.stall:
+                await asyncio.sleep(0.05)
+
+        async def wait_for_timeout(self, timeout):
+            return None
+
+        async def wait_for_function(self, expression, **kwargs):
+            self.wait_for_function_kwargs = kwargs
+            if self.wait_js_timeout:
+                raise TimeoutError("wait js timeout")
+
+        async def screenshot(self, **kwargs):
+            self.screenshot_kwargs = kwargs
+
+        async def close(self):
+            self.closed = True
+
+    class FakeBrowser:
+        def __init__(self, page):
+            self.page = page
+
+        async def new_page(self, **kwargs):
+            return self.page
+
+    original_get_browser = renderer_mod._get_browser
+    original_render_timeout = renderer_mod.RENDER_TIMEOUT_S
+    try:
+        page = FakePage()
+        async def get_browser_ok():
+            return FakeBrowser(page)
+        renderer_mod._get_browser = get_browser_ok
+        ok = await renderer_mod.render_png("<html></html>", "/tmp/unused.png", width=10, height=20, wait_ms=0)
+        assert ok is True
+        assert page.route_args == ("**/*", renderer_mod._route_request)
+        assert page.set_content_kwargs["timeout"] == renderer_mod.NAVIGATION_TIMEOUT_MS
+        assert page.screenshot_kwargs["timeout"] == renderer_mod.SCREENSHOT_TIMEOUT_MS
+        assert page.closed is True
+
+        wait_page = FakePage(wait_js_timeout=True)
+        async def get_browser_wait_timeout():
+            return FakeBrowser(wait_page)
+        renderer_mod._get_browser = get_browser_wait_timeout
+        wait_failed = await renderer_mod.render_png(
+            "<html></html>", "/tmp/unused.png", width=10, height=20,
+            wait_js="window.ready === true", wait_js_timeout_ms=1234,
+        )
+        assert wait_failed is False
+        assert wait_page.wait_for_function_kwargs["timeout"] == 1234
+        assert wait_page.screenshot_kwargs is None
+        assert wait_page.closed is True
+
+        stalled_page = FakePage(stall=True)
+        async def get_browser_stalled():
+            return FakeBrowser(stalled_page)
+        renderer_mod._get_browser = get_browser_stalled
+        renderer_mod.RENDER_TIMEOUT_S = 0.01
+        timed_out = await renderer_mod.render_png("<html></html>", "/tmp/unused.png", width=10, height=20)
+        assert timed_out is False
+        assert stalled_page.closed is True
+    finally:
+        renderer_mod._get_browser = original_get_browser
+        renderer_mod.RENDER_TIMEOUT_S = original_render_timeout
+    print("[18] renderer 显式/整体超时 + 页面清理 OK")
+
+
+def test_display_name_sanitizer() -> None:
+    """昵称/群名保留普通标点与 ZWJ，仅移除控制/方向字符并限制长度。"""
+    from wifepicker_core.utils import (
+        build_user_map,
+        resolve_member_name,
+        sanitize_display_name,
+    )
+
+    ordinary_names = (
+        "Tom & Jerry",
+        "O'Brien",
+        "小明@群主",
+        "C# 爱好者",
+        "AC/DC",
+        "100% 甜",
+        "👨‍👩‍👧 家庭",
+        '<管理员 "A&B">',
+    )
+    for name in ordinary_names:
+        assert sanitize_display_name(name) == name
+
+    assert sanitize_display_name(" 天依✨ ") == "天依✨"
+    assert sanitize_display_name("A\x00B\nC\u202eD<script>") == "ABCD<script>"
+    assert sanitize_display_name("x" * 100) == "x" * 64
+    assert sanitize_display_name("\x00\n\u202e", "安全兜底") == "安全兜底"
+
+    members = [
+        {"user_id": 1001, "card": "<管理员>\x00", "nickname": "备用"},
+        {"user_id": 1002, "card": "", "nickname": "N" * 100},
+        {"user_id": 1003, "card": "", "nickname": "👨‍👩‍👧 O'Brien & C#"},
+    ]
+    user_map = build_user_map(members)
+    assert user_map["1001"] == "<管理员>"
+    assert user_map["1002"] == "N" * 64
+    assert user_map["1003"] == "👨‍👩‍👧 O'Brien & C#"
+    assert resolve_member_name(members, "1001", "fallback") == "<管理员>"
+    assert resolve_member_name([], "1004", "<>&") == "<>&"
+
+    from wifepicker_core.core import upsert_user_wife_record
+
+    records = []
+    stored_name = "👨‍👩‍👧 O'Brien & C#"
+    upsert_user_wife_record(
+        records,
+        user_id="2001",
+        wife_id="1003",
+        wife_name=stored_name,
+        timestamp="2026-12-28T00:00:00",
+        daily_limit=1,
+    )
+    assert records[0]["wife_name"] == stored_name
+    print("[19] 显示名语义保留 + 控制字符清洗 + 存储语义 OK")
+
+
+def test_display_name_truncation_preserves_clusters() -> None:
+    from wifepicker_core.utils import sanitize_display_name
+
+    clusters = {
+        "family": "👨\u200d👩\u200d👧\u200d👦",
+        "skin tone": "👍🏽",
+        "combining accent": "e\u0301",
+        "regional-indicator flag": "🇨🇳",
+        "variation selector": "✈\ufe0f",
+        "keycap": "1\ufe0f\u20e3",
+        "emoji tag flag": "🏴\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f",
+    }
+    for name, cluster in clusters.items():
+        for partial_len in range(1, len(cluster)):
+            prefix = "x" * (64 - partial_len)
+            assert sanitize_display_name(prefix + cluster) == prefix, (name, partial_len)
+
+        exact_fit = "x" * (64 - len(cluster)) + cluster
+        assert sanitize_display_name(exact_fit + "!") == exact_fit, name
+
+
+def test_display_name_truncation_counts_flag_pairs() -> None:
+    from wifepicker_core.utils import sanitize_display_name
+
+    flags = "🇨🇳🇯🇵🇬🇧"
+    prefix = "x" * 60
+    assert sanitize_display_name(prefix + flags) == prefix + "🇨🇳🇯🇵"
+    prefix = "x" * 61
+    assert sanitize_display_name(prefix + flags) == prefix + "🇨🇳"
+
+
+def test_display_name_truncation_preserves_fallback() -> None:
+    from wifepicker_core.utils import sanitize_display_name
+
+    oversized_cluster = "e" + "\u0301" * 64
+    assert sanitize_display_name(oversized_cluster) == ""
+    prefix = "x" * 63
+    assert sanitize_display_name(oversized_cluster, prefix + "e\u0301") == prefix
+
+
+def test_templates_escape_untrusted_html() -> None:
+    """昵称/群名经 autoescape 后不能注入 HTML/JS，graph 仅内联 vis JS 可 safe。"""
+    import jinja2
+
+    plugin_dir = Path(__file__).resolve().parent.parent / "plugins" / "wifepicker"
+    malicious = '</script><img src=x onerror="window.pwned=1">'
+    env = jinja2.Environment(autoescape=True)
+
+    ranking_template = (plugin_dir / "template" / "rbq_ranking.html").read_text(encoding="utf-8")
+    ranking_html = env.from_string(ranking_template).render(
+        group_id=GROUP,
+        ranking=[{"uid": "1001", "name": malicious, "count": 1, "rank": 1}],
+        title=malicious,
+    )
+    assert malicious not in ranking_html
+    assert "&lt;/script&gt;" in ranking_html
+    assert "onerror=&#34;window.pwned=1&#34;" in ranking_html
+
+    graph_template = (plugin_dir / "template" / "graph_template.html").read_text(encoding="utf-8")
+    trusted_vis_js = "window.visLoaded = true;"
+    graph_html = env.from_string(graph_template).render(
+        vis_js_content=trusted_vis_js,
+        group_name=malicious,
+        user_map={"1001": malicious},
+        records=[{"user_id": "1001", "wife_id": "1002", "wife_name": malicious, "forced": False}],
+        iterations=1,
+    )
+    assert trusted_vis_js in graph_html
+    assert malicious not in graph_html
+    assert "&lt;/script&gt;" in graph_html
+    assert graph_template.count("| safe") == 1
+    assert "vis_js_content | safe" in graph_template
+    print("[20] 模板 autoescape + safe 边界 OK")
+
+
 async def test_all() -> None:
     await test_load_and_store()
     await test_observe_records_active_and_passthrough()
@@ -592,6 +918,14 @@ async def test_all() -> None:
     await test_jrlp_command_alias()
     await test_global_triggers_declared()
     await test_keyword_trigger_chosen_bot_only()
+    test_renderer_resource_url_allowlist()
+    await test_renderer_redirects_fail_closed()
+    await test_renderer_timeouts_and_page_cleanup()
+    test_display_name_sanitizer()
+    test_display_name_truncation_preserves_clusters()
+    test_display_name_truncation_counts_flag_pairs()
+    test_display_name_truncation_preserves_fallback()
+    test_templates_escape_untrusted_html()
     print("\nALL WIFEPICKER TESTS PASSED")
 
 

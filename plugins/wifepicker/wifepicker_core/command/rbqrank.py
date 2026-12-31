@@ -12,7 +12,7 @@ from loguru import logger
 
 from ..core import clean_rbq_stats
 from ..renderer import available, render_png
-from ..utils import build_user_map, get_group_member_list
+from ..utils import build_user_map, get_group_member_list, sanitize_display_name
 
 
 async def cmd_rbq_ranking(plugin, bot_id: str, event, rest: str):
@@ -35,7 +35,13 @@ async def cmd_rbq_ranking(plugin, bot_id: str, event, rest: str):
         pass
 
     sorted_list = [
-        {"uid": uid, "name": user_map.get(uid, f"用户({uid})"), "count": len(ts_list)}
+        {
+            "uid": uid,
+            "name": sanitize_display_name(
+                user_map.get(uid), f"用户({sanitize_display_name(uid, '未知用户')})"
+            ),
+            "count": len(ts_list),
+        }
         for uid, ts_list in group_data.items()
     ]
     sorted_list.sort(key=lambda x: x["count"], reverse=True)
@@ -55,7 +61,7 @@ async def cmd_rbq_ranking(plugin, bot_id: str, event, rest: str):
     if available():
         try:
             import jinja2
-            env = jinja2.Environment()
+            env = jinja2.Environment(autoescape=True)
             html_content = env.from_string(template_content).render(
                 group_id=group_id,
                 ranking=top_10,
