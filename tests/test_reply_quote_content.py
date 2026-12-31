@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mohobot.message_handler import MessageHandler
+from mohobot.utils.cq_code import build_cq_code, extract_reply_id, parse_cq_code
 
 # 用户 bug 报告里的真实 NapCat 图片段形状(动画表情, 带 summary)
 IMG_STICKER = {
@@ -231,6 +232,43 @@ async def test_mixed_segments_keep_photo_marker_and_rendering_order():
         )
 
 
+def test_build_cq_code_escapes_plain_text_and_validates_reply_id():
+    segments = [
+        {"type": "text", "data": {"text": "A&B [CQ:at,qq=1] ]"}},
+        {"type": "reply", "data": {"id": "123"}},
+        {"type": "text", "data": {"text": "尾巴&[]"}},
+    ]
+    encoded = build_cq_code(segments)
+    assert encoded == (
+        "A&amp;B &#91;CQ:at,qq=1&#93; &#93;"
+        "[CQ:reply,id=123]尾巴&amp;&#91;&#93;"
+    )
+    assert parse_cq_code(encoded) == segments
+
+    for invalid_id in (
+        True, False, 1.5, {}, [], None, "abc", "  ", "+42",
+        1 << 63, -(1 << 63) - 1, "9223372036854775808",
+        "-9223372036854775809", "9" * 5000, 10**5000,
+    ):
+        assert build_cq_code([{"type": "reply", "data": {"id": invalid_id}}]) == ""
+
+    for raw_id, canonical in (
+        ("00123", "123"),
+        ("-0", "0"),
+        ("  -42\n", "-42"),
+        ((1 << 63) - 1, "9223372036854775807"),
+        (-(1 << 63), "-9223372036854775808"),
+    ):
+        encoded_reply = build_cq_code([{"type": "reply", "data": {"id": raw_id}}])
+        assert encoded_reply == f"[CQ:reply,id={canonical}]"
+        assert extract_reply_id(encoded_reply) == canonical
+
+    assert build_cq_code([{
+        "type": "reply", "data": {"id": -42, "seq": 7},
+    }]) == "[CQ:reply,id=-42,seq=7]"
+
+
+
 def test_extract_reply_id():
     h = _handler()
     ev = SimpleNamespace(message=[
@@ -243,6 +281,12 @@ def test_extract_reply_id():
         message=[{"type": "text", "data": {"text": "x"}}])) == ""
     assert h._extract_reply_id(SimpleNamespace(
         message=[{"type": "reply", "data": {"id": "abc"}}])) == ""  # 非法 id
+    assert h._extract_reply_id(SimpleNamespace(
+        message=[{"type": "reply", "data": {"id": "00123"}}])) == "123"
+    assert h._extract_reply_id(SimpleNamespace(
+        message=[{"type": "reply", "data": {"id": "-0"}}])) == "0"
+    assert h._extract_reply_id(SimpleNamespace(
+        message=[{"type": "reply", "data": {"id": "9223372036854775808"}}])) == ""
 
 
 class _FakeWS:

@@ -624,7 +624,7 @@ self._daily_task = self._task_supervisor.create_task(
 
 实现位置：`MessageHandler._leading_at_targets()`（开头具体 QQ 目标）、`_bot_qq_for_event()`（当前 bot QQ）、`_mention_restricts_command()`、`_try_merged_group_reply()`、`_should_defer_global_command()`；兼容判断仍用 `BotManager.bot_ids_for_qqs()`（QQ→bot_id，只认已绑定且在线的）与 `extract_at_targets()`（CQ/数组两种格式解析）。
 
-**CQ 与数组消息**：框架路由、引用 ID、命令/封禁正文、ping、最近图片读取共用 `utils/cq_code.py` 的段视图。CQ 先识别控制段再单层解码实体；数组字段不重复解码，转义的 CQ 字样保持普通文本。引用 ID 支持 OneBot 负数，群引用触发仍只认当前 bot 在当前群登记过的发送 ID；不通过 `get_msg` 推测门控归属。图片归一化/私聊限流只修改请求内事件与段副本，不覆盖调用方事件或原始 history。插件自己的私有解析器仍须自行兼容两种协议表示。
+**CQ 与数组消息**：框架路由、引用 ID、命令/封禁正文、ping、最近图片读取共用 `utils/cq_code.py` 的段视图。CQ 先识别控制段再单层解码实体；数组字段不重复解码，转义的 CQ 字样保持普通文本。引用 ID 支持 OneBot 负数，群引用触发仍只认当前 bot 在当前群登记过的发送 ID；不通过 `get_msg` 推测门控归属。`build_cq_code()` 对普通文本只转义 CQ 保留字符（`&`、`[`、`]`），并且只输出 int64 范围内的规范十进制 reply id（前导零会去除，`-0` 规范为 `0`）；布尔值、浮点数、对象、空值、非数字字符串及越界 ID 的 reply 段会被跳过。图片归一化/私聊限流只修改请求内事件与段副本，不覆盖调用方事件或原始 history。插件自己的私有解析器仍须自行兼容两种协议表示。
 
 **发送 ID 保留边界（#137）**：`services/sent_messages.py` 的 `SentMessageStore` 由同一 bot 的 Event/API peer 共享。使用 monotonic 时钟，最后一次登记后最长保留 7 天；每 `(chat_type, chat_id)` 最多 2,048 个唯一 ID、共享总计 32,768 个，超限按最后登记顺序提前淘汰。重复登记刷新时间和顺序，查询不续期；惰性删除过期 ID 与空会话桶，不逐消息扫描全表。Event/API 单侧断线或角色替换时沿用仍存活 peer 的整个存储对象；全部断开或 Universal 全量重新注册后新建窗口（与旧集合的生命周期一致）。过期/淘汰的旧引用不再单独触发群回复，但命令、`ping`、明确 @ 的现有路径不变；不使用 `get_msg` 补猜归属。容量和 TTL 是集中常量，暂不新增配置界面。
 
