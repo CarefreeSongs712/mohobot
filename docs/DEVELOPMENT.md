@@ -217,11 +217,11 @@ class FakeLLM:                       # 桩：按被测代码实际调用的签�
 async def test_feature_roundtrip() -> None:
     with tempfile.TemporaryDirectory() as td:      # 必须隔离磁盘
         mgr = ContextManager(data_dir=td)
-        await mgr.append_context("bot_001", "group", "g1", [
+        await mgr.append_context("bot_001", "group", "2001", [
             {"role": "111-昵称", "content": "你好", "timestamp": 1},
             {"role": "assistant", "content": "你好呀", "timestamp": 2},
         ])
-        ctx = await json_read(Path(td) / "contexts/bot_001/group/g1/main.json")
+        ctx = await json_read(Path(td) / "contexts/bot_001/group/2001/main.json")
         assert len(ctx) == 2
     print("[1] 覆盖点 OK")
 
@@ -374,6 +374,8 @@ data/contexts/{bot_id}/
 ```
 
 群聊固定 `main.json`；私聊一个用户可有多个会话，由 `session_index.json` 索引。
+
+**路径参数契约**：`bot_id` 与 `session_id` 只能包含 ASCII 字母、数字、`_`、`-`（1–128 字符）；`chat_type` 只能是 `private`/`group`；`chat_id` 只能是 1–20 位十进制数字。运行时、面板路由、备份/恢复与人设引用扫描共用同一组校验，且在生成锁或文件路径/替换现有数据前拒绝非法值，不能借助 `..`、分隔符、超长数字或任意目录名访问 contexts。
 
 context 文件是**扁平 JSON 数组**，元素形如：
 
