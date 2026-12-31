@@ -280,6 +280,110 @@ async def test_restore_rejects_corrupted_contexts_backup(tmp_path):
         {"role": "user", "content": "keep"}]
 
 
+async def test_restore_context_route_contract_boundaries(tmp_path):
+    from mohobot.context_manager import ContextManager
+
+    data_dir = tmp_path / "data"
+    live_chat = _write_private_chat(
+        data_dir, entries=[{"role": "user", "content": "keep"}]
+    )
+    cm = ContextManager(data_dir=str(data_dir))
+    panel, _ = _build_panel(tmp_path, context_manager=cm)
+    before = {p.relative_to(data_dir).as_posix(): p.read_bytes()
+              for p in (data_dir / "contexts").rglob("*") if p.is_file()}
+    manifest = json.dumps({"format": "mohobot-data-backup", "version": 2})
+
+    def payload_for(bot_id="bot_001", chat_type="private", chat_id="1002", session_id="sess_main"):
+        index = {
+            "sessions": [{"id": session_id, "name": "边界会话", "created": 1700000000,
+                          "generation": secrets.token_hex(16), "persona_id": ""}],
+            "active": session_id,
+        }
+        prefix = f"contexts/{bot_id}/{chat_type}/{chat_id}"
+        return _zip_bytes({
+            f"{prefix}/session_index.json": json.dumps(index),
+            f"{prefix}/{session_id}.json": "[]",
+            "mohobot-backup.json": manifest,
+        })
+
+    try:
+        async with _client(panel) as client:
+            auth = await _login(client)
+
+            sid_128 = "s" * 128
+            response = await _restore(client, auth, payload_for(session_id=sid_128), ["contexts"])
+            assert response.status_code == 200, response.text
+            sessions = await client.get("/api/contexts/bot_001/private/1002", headers=auth)
+            detail = await client.get(
+                f"/api/contexts/bot_001/private/1002/session/{sid_128}", headers=auth)
+            assert sessions.status_code == 200, sessions.text
+            assert detail.status_code == 200, detail.text
+
+            # Restore the original live context before every rejection case so the
+            # assertion proves validation happened before replacement.
+            live_chat.mkdir(parents=True, exist_ok=True)
+            for rel, content in before.items():
+                target = data_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+            stable = {p.relative_to(data_dir).as_posix(): p.read_bytes()
+                      for p in (data_dir / "contexts").rglob("*") if p.is_file()}
+
+            invalid = (
+                ("129-char session", payload_for(session_id="s" * 129)),
+                ("nonnumeric chat", payload_for(chat_id="u1")),
+                ("invalid bot", payload_for(bot_id="bad.bot")),
+                ("unknown chat type", payload_for(chat_type="direct")),
+                ("too-long chat", payload_for(chat_id="9" * 21)),
+            )
+            for label, payload in invalid:
+                response = await _restore(client, auth, payload, ["contexts"])
+                assert response.status_code == 400, f"{label}: {response.text}"
+                current = {p.relative_to(data_dir).as_posix(): p.read_bytes()
+                           for p in (data_dir / "contexts").rglob("*") if p.is_file()}
+                assert current == stable, f"{label}: invalid restore changed live contexts"
+    finally:
+        await panel.stop()
+
+
+async def test_backup_rejects_context_tree_outside_route_contract(tmp_path):
+    from mohobot.context_manager import ContextManager
+
+    invalid_paths = (
+        ("bot_001", "private", "u1", "sess_main"),
+        ("bad.bot", "private", "1001", "sess_main"),
+        ("bot_001", "direct", "1001", "sess_main"),
+        ("bot_001", "private", "9" * 21, "sess_main"),
+        ("bot_001", "private", "1001", "s" * 129),
+    )
+    for index, (bot_id, chat_type, chat_id, session_id) in enumerate(invalid_paths):
+        case_root = tmp_path / f"case-{index}"
+        data_dir = case_root / "data"
+        chat_dir = data_dir / "contexts" / bot_id / chat_type / chat_id
+        chat_dir.mkdir(parents=True)
+        session_index = {
+            "sessions": [{"id": session_id, "name": "bad", "created": 1,
+                          "generation": secrets.token_hex(16), "persona_id": ""}],
+            "active": session_id,
+        }
+        (chat_dir / "session_index.json").write_text(json.dumps(session_index), encoding="utf-8")
+        (chat_dir / f"{session_id}.json").write_text("[]", encoding="utf-8")
+        panel, _ = _build_panel(
+            case_root, context_manager=ContextManager(data_dir=str(data_dir)))
+        try:
+            async with _client(panel) as client:
+                auth = await _login(client)
+                response = await client.post(
+                    "/api/data/backup",
+                    json={"data": {"bots": "all", "dirs": ["contexts"]}},
+                    headers=auth,
+                )
+                assert response.status_code == 400, (
+                    bot_id, chat_type, chat_id, session_id, response.status_code, response.text)
+        finally:
+            await panel.stop()
+
+
 async def test_cleanup_contexts_advances_group_generation(tmp_path):
     """清理 contexts 后, 清理前捕获的群聊在途回复不得重建上下文。"""
     from mohobot.context_manager import ContextManager
@@ -458,48 +562,48 @@ async def test_clear_and_reset_advance_generation(tmp_path):
     cm = ContextManager(data_dir=str(tmp_path / "data"))
 
     # 私聊 clear
-    cap = await cm.capture_session("bot_x", "private", "u1")
+    cap = await cm.capture_session("bot_x", "private", "1001")
     assert await cm.append_context(
-        "bot_x", "private", "u1", [{"role": "user", "content": "a"}],
+        "bot_x", "private", "1001", [{"role": "user", "content": "a"}],
         session_id=cap["id"], generation=cap["generation"]) is True
-    await cm.clear_context("bot_x", "private", "u1")
+    await cm.clear_context("bot_x", "private", "1001")
     assert await cm.append_context(
-        "bot_x", "private", "u1", [{"role": "user", "content": "stale"}],
+        "bot_x", "private", "1001", [{"role": "user", "content": "stale"}],
         session_id=cap["id"], generation=cap["generation"]) is False
-    assert await cm.load_context("bot_x", "private", "u1") == []
-    cap2 = await cm.capture_session("bot_x", "private", "u1")
+    assert await cm.load_context("bot_x", "private", "1001") == []
+    cap2 = await cm.capture_session("bot_x", "private", "1001")
     assert cap2["generation"] != cap["generation"]
 
     # 私聊 reset
     assert await cm.append_context(
-        "bot_x", "private", "u1", [{"role": "user", "content": "b"}],
+        "bot_x", "private", "1001", [{"role": "user", "content": "b"}],
         session_id=cap2["id"], generation=cap2["generation"]) is True
-    cap_before_reset = await cm.capture_session("bot_x", "private", "u1")
-    assert await cm.reset_session("bot_x", "private", "u1", cap_before_reset["id"]) is True
+    cap_before_reset = await cm.capture_session("bot_x", "private", "1001")
+    assert await cm.reset_session("bot_x", "private", "1001", cap_before_reset["id"]) is True
     assert await cm.append_context(
-        "bot_x", "private", "u1", [{"role": "user", "content": "stale"}],
+        "bot_x", "private", "1001", [{"role": "user", "content": "stale"}],
         session_id=cap_before_reset["id"],
         generation=cap_before_reset["generation"]) is False
-    cap3 = await cm.capture_session("bot_x", "private", "u1")
+    cap3 = await cm.capture_session("bot_x", "private", "1001")
     assert cap3["generation"] != cap_before_reset["generation"]
 
     # 群聊 clear / reset
-    gcap = await cm.capture_session("bot_x", "group", "g1")
+    gcap = await cm.capture_session("bot_x", "group", "2001")
     assert gcap["generation"] == "group-main"
     assert await cm.append_context(
-        "bot_x", "group", "g1", [{"role": "user", "content": "g"}],
+        "bot_x", "group", "2001", [{"role": "user", "content": "g"}],
         session_id=gcap["id"], generation=gcap["generation"]) is True
-    await cm.clear_context("bot_x", "group", "g1")
+    await cm.clear_context("bot_x", "group", "2001")
     assert await cm.append_context(
-        "bot_x", "group", "g1", [{"role": "user", "content": "stale"}],
+        "bot_x", "group", "2001", [{"role": "user", "content": "stale"}],
         session_id=gcap["id"], generation=gcap["generation"]) is False
-    gcap2 = await cm.capture_session("bot_x", "group", "g1")
+    gcap2 = await cm.capture_session("bot_x", "group", "2001")
     assert gcap2["generation"] not in ("group-main", gcap["generation"])
-    assert await cm.reset_session("bot_x", "group", "g1", "main") is True
+    assert await cm.reset_session("bot_x", "group", "2001", "main") is True
     assert await cm.append_context(
-        "bot_x", "group", "g1", [{"role": "user", "content": "stale"}],
+        "bot_x", "group", "2001", [{"role": "user", "content": "stale"}],
         session_id=gcap2["id"], generation=gcap2["generation"]) is False
-    gcap3 = await cm.capture_session("bot_x", "group", "g1")
+    gcap3 = await cm.capture_session("bot_x", "group", "2001")
     assert gcap3["generation"] != gcap2["generation"]
 
 
@@ -558,9 +662,9 @@ async def test_delete_session_unlink_failure_rolls_back(tmp_path):
 
     data_dir = tmp_path / "data"
     cm = ContextManager(data_dir=str(data_dir))
-    await cm.create_session("bot_x", "private", "u1", "第一")
-    sid = await cm.create_session("bot_x", "private", "u1", "第二")
-    chat_dir = data_dir / "contexts" / "bot_x" / "private" / "u1"
+    await cm.create_session("bot_x", "private", "1001", "第一")
+    sid = await cm.create_session("bot_x", "private", "1001", "第二")
+    chat_dir = data_dir / "contexts" / "bot_x" / "private" / "1001"
     session_path = chat_dir / f"{sid}.json"
     index_path = chat_dir / "session_index.json"
     kept = [{"role": "user", "content": "keep"}]
@@ -577,7 +681,7 @@ async def test_delete_session_unlink_failure_rolls_back(tmp_path):
 
     with _patch_attr(Path, "unlink", failing_unlink):
         with pytest.raises(OSError) as excinfo:
-            await cm.delete_session("bot_x", "private", "u1", sid)
+            await cm.delete_session("bot_x", "private", "1001", sid)
     assert "重试" in str(excinfo.value)
     assert calls["failed"] == 1
     index = json.loads(index_path.read_text(encoding="utf-8"))
@@ -586,7 +690,7 @@ async def test_delete_session_unlink_failure_rolls_back(tmp_path):
     assert json.loads(session_path.read_text(encoding="utf-8")) == kept
     assert not [p for p in chat_dir.iterdir() if ".deleting-" in p.name]
 
-    assert await cm.delete_session("bot_x", "private", "u1", sid) is True
+    assert await cm.delete_session("bot_x", "private", "1001", sid) is True
     index = json.loads(index_path.read_text(encoding="utf-8"))
     assert sid not in [s["id"] for s in index["sessions"]]
     assert not session_path.exists()
@@ -597,8 +701,8 @@ async def test_delete_endpoint_returns_409_and_retry_succeeds(tmp_path):
 
     data_dir = tmp_path / "data"
     cm = ContextManager(data_dir=str(data_dir))
-    await cm.create_session("bot_x", "private", "u1", "第一")
-    sid = await cm.create_session("bot_x", "private", "u1", "第二")
+    await cm.create_session("bot_x", "private", "1001", "第一")
+    sid = await cm.create_session("bot_x", "private", "1001", "第二")
     panel, _ = _build_panel(tmp_path, context_manager=cm)
 
     real_unlink = Path.unlink
@@ -612,14 +716,14 @@ async def test_delete_endpoint_returns_409_and_retry_succeeds(tmp_path):
         auth = await _login(client)
         with _patch_attr(Path, "unlink", failing_unlink):
             r = await client.delete(
-                f"/api/contexts/bot_x/private/u1/session/{sid}", headers=auth)
+                f"/api/contexts/bot_x/private/1001/session/{sid}", headers=auth)
         assert r.status_code == 409, r.text
         assert "重试" in r.json()["detail"]
         r = await client.delete(
-            f"/api/contexts/bot_x/private/u1/session/{sid}", headers=auth)
+            f"/api/contexts/bot_x/private/1001/session/{sid}", headers=auth)
         assert r.status_code == 200, r.text
         index = json.loads(
-            (data_dir / "contexts/bot_x/private/u1/session_index.json").read_text(
+            (data_dir / "contexts/bot_x/private/1001/session_index.json").read_text(
                 encoding="utf-8"))
         assert sid not in [s["id"] for s in index["sessions"]]
 

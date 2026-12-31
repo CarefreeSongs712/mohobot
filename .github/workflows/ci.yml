@@ -8,6 +8,15 @@ on:
     branches: [main, dev]
   pull_request:
   workflow_dispatch:
+    inputs:
+      base_sha:
+        description: Full base commit SHA for diff and secret checks
+        required: true
+        type: string
+      head_sha:
+        description: Full head commit SHA for diff and secret checks
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -20,9 +29,42 @@ concurrency:
 
 jobs:
   tests:
-    name: Tests (Python 3.12)
+    name: Linux tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    env:
+      PYTHONUTF8: "1"
+      PYTHON_BIN: python
+      RUN_LEGACY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Run full Linux test suite
+        run: bash scripts/ci_linux_test_suite.sh
+      - name: Upload test reports and command logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-tests-py${{ matrix.python-version }}
+          path: artifacts/
+          if-no-files-found: error
+
+  panel-dom-windows:
+    name: Windows platform regressions (Python 3.12)
+    runs-on: windows-latest
+    timeout-minutes: 15
     env:
       PYTHONUTF8: "1"
     steps:
@@ -36,34 +78,94 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
-      - name: Install dependencies
-        run: python -m pip install -r requirements-dev.txt
-      - name: Compile Python sources
-        run: python -m compileall -q main.py mohobot plugins review scripts tests
-      - name: Run individual test cases
-        run: timeout --kill-after=30s 8m python -m pytest -q -n auto --dist loadfile -o faulthandler_timeout=120 tests --ignore=tests/test_concurrency.py  # loadfile: 同文件用例同 worker, 避免顺序/模块状态依赖
-      # 该文件只有 main()，pytest 收集 0 个用例、旧 runner 也记 PASS 但跑 0 个；
-      # 显式执行，保证插件热重载回归在 CI 真正被覆盖（约 0.1s）。
-      - name: Run plugin hot-reload regression
-        run: timeout --kill-after=30s 2m python tests/test_plugin_reload.py
-      # smoke_startup 是脚本不是 pytest 用例，pytest 收集不到；显式执行以覆盖
-      # main.py 装配/生命周期（mock 服务、无真实 sockets）。
-      - name: Run startup/shutdown smoke test
-        run: timeout --kill-after=30s 3m python tests/smoke_startup.py
-      # legacy runner 覆盖是 pytest 的子集（且对 unittest 类/协程有假绿），
-      # 仅在发布线 push main 时作为额外保险运行，PR 阶段省 ~100s。
-      - name: Run legacy regression runner (main push only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: timeout --kill-after=30s 8m python tests/_run_all.py
-      - name: Run concurrency regression
-        run: timeout --kill-after=30s 5m python tests/test_concurrency.py
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Create Windows test environment
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+      - name: Run panel DOM regressions
+        run: .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider tests/test_plugin_config_webui.py
+      - name: Run file lock, cache identity and data backup regressions
+        run: >-
+          .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider
+          tests/test_file_store_locks.py tests/test_review_cache_identity.py
+          tests/test_data_management.py
+          tests/test_review_session_boundaries.py::test_session_components_reject_invalid_paths_and_chat_types
+          tests/test_review_session_boundaries.py::test_authenticated_session_request_rejects_outside_history
+          tests/test_review_session_boundaries.py::test_valid_merged_and_legacy_paths_remain_supported
+          tests/test_review_session_boundaries.py::test_legacy_v10_sidecar_cannot_return_outside_history_rows
+          tests/test_review_session_boundaries.py::test_current_sidecar_keeps_only_canonical_history_layouts
 
-  panel-dom-windows:
-    name: Panel DOM tests (Windows venv)
-    runs-on: windows-latest
-    timeout-minutes: 5
-    env:
-      PYTHONUTF8: "1"
+  secrets-diff:
+    name: Added-lines secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          repository: ${{ github.repository }}
+          # PR runs use the checked-out merge commit; dispatch uses its explicit head SHA.
+          ref: ${{ inputs.head_sha || github.sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install pinned Gitleaks release
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 2 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz \
+            -o /tmp/gitleaks.tar.gz
+          echo '9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c  /tmp/gitleaks.tar.gz' | sha256sum --strict -c
+          mkdir -p /tmp/gitleaks-bin
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp/gitleaks-bin gitleaks
+          /tmp/gitleaks-bin/gitleaks version
+      - name: Scan exact added-line diff
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          # pull_request workflows check out github.sha, the synthetic merge commit.
+          # It is reachable from the base repository even when the PR head is a fork.
+          PR_MERGE_SHA: ${{ github.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.event.after }}
+          INPUT_BASE_SHA: ${{ inputs.base_sha }}
+          INPUT_HEAD_SHA: ${{ inputs.head_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          if [ "$EVENT_NAME" = pull_request ]; then
+            base="$PR_BASE_SHA"; head="$PR_MERGE_SHA"
+          elif [ "$EVENT_NAME" = push ]; then
+            base="$PUSH_BEFORE_SHA"; head="$PUSH_AFTER_SHA"
+          else
+            base="$INPUT_BASE_SHA"; head="$INPUT_HEAD_SHA"
+          fi
+          args=(--base "$base" --head "$head" --scanner /tmp/gitleaks-bin/gitleaks --report artifacts/secrets-findings.json)
+          set +e
+          python scripts/ci_secrets_diff.py "${args[@]}"
+          rc=$?
+          set -e
+          echo "Secrets scan exit code: $rc" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: Upload redacted finding metadata
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: secrets-diff-metadata
+          path: artifacts/secrets-findings.json
+          if-no-files-found: warn
+
+  ci-tooling-regressions:
+    name: CI tooling regression tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
         with:
@@ -71,18 +173,84 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "22"
-          package-manager-cache: false  # 保持原行为，不启用 setup-node 的自动包管理器缓存。
-      # Use a standard Windows venv without activation. The test parent passes
-      # Scripts/python.exe to Node; neither VIRTUAL_ENV nor python3 is required.
-      - name: Create Windows test environment
+      - name: Run offline CI helper tests
         run: |
-          python -m venv .venv
-          .\.venv\Scripts\python.exe -m pip install pytest==8.4.2
-      - name: Run panel DOM regressions in Windows venv
-        run: .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider tests/test_plugin_config_webui.py
+          python -m pip install -r requirements-dev.txt
+          python -m pytest -q tests/test_ci_dependency_audit.py
+      - name: Install and verify Gitleaks test binary
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 2 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_linux_x64.tar.gz \
+            -o /tmp/gitleaks.tar.gz
+          echo '9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c  /tmp/gitleaks.tar.gz' | sha256sum --strict -c
+          mkdir -p /tmp/gitleaks-bin
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp/gitleaks-bin gitleaks
+      - name: Run Gitleaks synthetic range tests
+        env:
+          GITLEAKS_BIN: /tmp/gitleaks-bin/gitleaks
+        run: python -m pytest -q tests/test_ci_secrets_diff.py
+
+  dependency-audit:
+    name: Resolved dependency vulnerability audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            plugins/meme_stealer/requirements.txt
+            plugins/meme_stealer/requirements-dev.txt
+      - name: Initialize dependency audit artifact
+        run: |
+          mkdir -p artifacts
+          printf '%s\n' '{"status":"not-started","reason":"dependency setup has not completed"}' > artifacts/dependency-audit.json
+          printf '%s\n' 'Dependency audit has not started.' > artifacts/dependency-audit.txt
+      - name: Build and verify three isolated dependency environments
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/mohobot-audit"
+          mkdir -p "$root" artifacts
+          install_scope() {
+            python -m venv "$root/$1"
+            "$root/$1/bin/python" -m pip install --upgrade "pip>=26.2"
+            "$root/$1/bin/python" -m pip install -r "$2"
+            "$root/$1/bin/python" -m pip check
+          }
+          install_scope root-runtime requirements.txt
+          install_scope root-dev requirements-dev.txt
+          install_scope meme-plugin-dev plugins/meme_stealer/requirements-dev.txt
+          python -m venv "$root/auditor"
+          "$root/auditor/bin/python" -m pip install pip-audit==2.10.1
+      - name: Audit resolved packages against the reviewed baseline
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/pip-audit-cache
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/mohobot-audit"
+          mkdir -p "$XDG_CACHE_HOME"
+          site_dir() { "$root/$1/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))'; }
+          python scripts/ci_dependency_audit.py \
+            --baseline ci/pip-audit-baseline.json \
+            --json-out artifacts/dependency-audit.json --text-out artifacts/dependency-audit.txt \
+            --scope "root-runtime=$(site_dir root-runtime)" \
+            --scope "root-dev=$(site_dir root-dev)" \
+            --scope "meme-plugin-dev=$(site_dir meme-plugin-dev)" \
+            --pip-audit "$root/auditor/bin/pip-audit"
+      - name: Upload dependency audit reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: dependency-audit
+          path: artifacts/dependency-audit.*
+          if-no-files-found: warn
 
   minimum-dependencies:
     # requirements 只写范围时 CI 默认装最新版, 下限破了也看不出来。
@@ -132,41 +300,37 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          fetch-depth: 0  # 需要 base commit 才能计算 diff
+          fetch-depth: 0  # 需要 base/head commit 才能计算 diff
+          repository: ${{ github.repository }}
+          # PR runs use the checked-out merge commit; dispatch uses its explicit head SHA.
+          ref: ${{ inputs.head_sha || github.sha }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: python -m pip install ruff==0.17.0
       - name: Lint changed Python files
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          set -euo pipefail
-          if [ -z "${BASE_SHA:-}" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            echo "没有可用的 base commit（workflow_dispatch 等），跳过改动文件 lint。"
-            exit 0
-          fi
-          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            echo "base commit ${BASE_SHA} 不在本地历史中，无法计算 diff。" >&2
-            exit 1
-          fi
-          mapfile -t files < <(git diff --name-only --diff-filter=ACMR "${BASE_SHA}...HEAD" -- '*.py')
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "本次没有 Python 文件改动。"
-            exit 0
-          fi
-          printf '检查 %d 个改动文件:\n' "${#files[@]}"
-          printf '  %s\n' "${files[@]}"
-          python -m ruff check --isolated --select E4,E7,E9,F --ignore E402 "${files[@]}"
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base_sha }}
+          # PR jobs compare the base with the checked-out synthetic merge commit;
+          # the fork-only head object may not be present in this repository clone.
+          HEAD_SHA: ${{ github.event.pull_request.base.sha && github.sha || github.event.after || inputs.head_sha || github.sha }}
+        run: python scripts/ci_lint_changed.py "$BASE_SHA" "$HEAD_SHA"
       - name: Check whitespace errors in diff
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base_sha }}
+          # PR jobs compare the base with the checked-out synthetic merge commit;
+          # the fork-only head object may not be present in this repository clone.
+          HEAD_SHA: ${{ github.event.pull_request.base.sha && github.sha || github.event.after || inputs.head_sha || github.sha }}
         run: |
           set -euo pipefail
-          if [ -z "${BASE_SHA:-}" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            exit 0
-          fi
-          git diff --check "${BASE_SHA}...HEAD"
+          for value in "$BASE_SHA" "$HEAD_SHA"; do
+            if ! [[ "$value" =~ ^[0-9a-f]{40}$ ]] || [[ "$value" =~ ^0+$ ]]; then
+              echo "base/head 必须是非零完整 commit SHA。" >&2
+              exit 1
+            fi
+            git cat-file -e "${value}^{commit}" || exit 1
+          done
+          git diff --check "${BASE_SHA}..${HEAD_SHA}"
 
   meme-plugin:
     name: Meme plugin regression
@@ -195,8 +359,8 @@ jobs:
 
   # Informational: the repository still carries pre-existing Ruff debt. This job
   # reports it (step summary + artifact) and stays green so a known debt does not
-  # masquerade as a failed gate on every pull request. Blocking checks are the
-  # three jobs above; tighten this one into a gate only after the debt is cleared.
+  # masquerade as a failed gate on every pull request. Blocking checks are all
+  # jobs except this report; tighten this one into a gate only after the debt is cleared.
   lint-report:
     name: Ruff debt report (informational)
     runs-on: ubuntu-24.04

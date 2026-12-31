@@ -154,23 +154,30 @@ python tests/browser_keyword_editor.py --firefox /snap/firefox/current/usr/lib/f
 
 ### GitHub Actions CI
 
-`.github/workflows/ci.yml` 在 PR、`push main` / `push dev` 和手工触发时执行。只读仓库权限，不使用生产密钥；同一 PR 或 `dev` 分支的新运行会取消旧运行，`push main` 不取消旧运行。pytest、插件重载、并发专项随 workflow 执行；legacy `tests/_run_all.py` 仅在 `push main` 时额外运行。
+`.github/workflows/ci.yml` 在 PR、`push main` / `push dev` 和手工触发时执行。只读仓库权限，不使用生产密钥；同一 PR 或 `dev` 分支的新运行会取消旧运行，`push main` 不取消旧运行。Linux 测试在 Python 3.12 与 3.13 并行运行；legacy `tests/_run_all.py` 仅在 `push main` 时额外运行。手工触发必须填写用于比较的完整 `base_sha` 与 `head_sha`，不能留空或退化扫描全仓历史。
+
+**本地提交前不要复制 CI 的完整矩阵。** 提交前至少运行与改动直接相关的测试（例如 `python -m pytest -q tests/test_<你的模块>.py`），以及改动类型需要的 `compileall`、Ruff、`git diff --check` 或专门脚本；涉及主链/生命周期时补跑 `tests/test_concurrency.py`、`tests/test_ban_pipeline.py`、`tests/test_plugin_reload.py` 或 `tests/smoke_startup.py`。这些改动相关用例会与 CI 共跑，提供“没有跳过本地自检”的最小重叠；Windows/3.13 矩阵、完整依赖审计和密钥扫描由 CI 承担，不要求开发者提交前复跑。
+
+CI 的 `secrets-diff` 只检查事件 base 到 head 最终树的新增行，并拒绝新增疑似凭据；`dependency-audit` 在三个独立解析环境中运行固定版本 `pip-audit`，审计报告和现有基线均可下载。依赖安装/审计工具失败按阻塞处理，不把网络错误伪装成“无漏洞”。
 
 | job | 范围 | 是否阻塞 PR |
 |---|---|---|
-| Tests (Python 3.12) | compileall、逐用例 pytest（排除并发文件）、插件热重载专项、mock 启停、并发专项；legacy runner 仅在 `push main` 运行 | 是 |
-| Panel DOM tests (Windows venv) | Windows 标准 `.venv/Scripts/python.exe` 与 Node 22 执行 `tests/test_plugin_config_webui.py`；仅需 pytest，无业务配置 | 是 |
+| Linux tests (Python 3.12 / 3.13) | 两个版本并行执行 compileall、并行 pytest（排除并发文件，并将含性能阈值的 `test_friend_audit_fixes.py` 单独串行运行）、插件热重载专项、mock 启停、并发专项；legacy runner 仅在 `push main` 运行；失败时上传 JUnit/命令日志 | 是 |
+| Windows platform regressions (Python 3.12) | Windows 标准 `.venv/Scripts/python.exe` 与 Node 22 执行面板 DOM、文件锁、缓存身份/时间戳、备份恢复及五个非 symlink 路径边界用例 | 是 |
+| Added-lines secret scan | 使用固定校验和的 Gitleaks，只扫描事件 base/head 最终树新增行；报告仅包含规则、文件和行号等脱敏元数据 | 是 |
+| Resolved dependency vulnerability audit | 三个独立解析环境分别审计根运行依赖、根开发依赖和表情插件开发依赖；固定 `pip-audit==2.10.1`，未基线化的新漏洞阻塞 | 是 |
+| CI tooling regression tests | 离线验证密钥扫描范围、敏感值不进入报告，以及依赖审计基线/工具失败的 fail-closed 语义 | 是 |
 | Minimum dependency floor (websockets 13.0) | 固定声明的最低 websockets 版本，执行 `pip check` 及导入/构造回归 | 是 |
-| Lint changed Python files (new code) | 相对本次 base 的改动 Python 文件执行 Ruff `E4,E7,E9,F`（忽略 `E402`），并检查 diff 空白错误；无 base 的手动运行跳过改动文件检查 | 是 |
+| Lint changed Python files (new code) | 相对本次 base/head 的改动 Python 文件执行 Ruff `E4,E7,E9,F`（忽略 `E402`），并检查 diff 空白错误；手工触发必须显式提供两个完整 SHA，不允许静默跳过 | 是 |
 | Syntax and control-flow checks | 全仓 Ruff `E9,F63,F7` | 是 |
 | Meme plugin regression | 插件自己的 pytest 和现有 lint 规则 | 是 |
 | Ruff debt report | Ruff `E4,E7,E9,F`（忽略 `E402`）的既有告警，写入 step summary 并上传 artifact | 否（job 保持绿色，见下） |
 
-阻塞 job 是 PR 的合并信号；它们失败就是真的失败。pytest 进程带 `timeout` 与 `faulthandler_timeout`；其他步骤分别使用 workflow 中配置的命令/超时。
+阻塞 job 是 PR 的合并信号；它们失败就是真的失败。Linux 测试脚本会为每个实际启动的步骤保存日志；pytest 只有在真实进程退出后才提供 JUnit。若 pytest 被外部超时终止而未能生成报告，脚本写入明确记录该进程退出码的失败 JUnit，不会以零失败占位掩盖超时。其他步骤分别使用 workflow 中配置的命令/超时。新增 Python 文件路径按 NUL 分隔读取，保留 Unicode 路径；文件名中若有换行则明确拒绝。密钥扫描器的 Git 与 Gitleaks 子进程均有硬超时，并过滤调用环境中的仓库/配置重定向变量。
 
 `Ruff debt report` 是**信息性**的：它报告较宽规则集（忽略 `E402`）下的 lint 结果，但不阻塞 PR；报告写入 step summary，并作为 `ruff-debt-report` artifact 上传。具体条目数随代码变化，应查看对应 Actions 运行，不在此固定数字。全仓语法门禁使用 `E9,F63,F7`，改动 Python 文件另受上表较宽规则集约束。
 
-**Python 兼容性策略：只支持 3.12+。** 当前 CI 使用 Python 3.12；仓库未承诺 3.10/3.11 兼容。过去版本的兼容测试记录仅适用于当时提交，不代表当前支持范围。
+**Python 兼容性策略：只支持 3.12+。** CI 使用 Python 3.12 作为基线，并以 Python 3.13 提供额外兼容性信号；CI 未证明 3.14+，仓库也未承诺 3.10/3.11 兼容。过去版本的兼容测试记录仅适用于当时提交，不代表当前支持范围。
 
 仓库管理员还需在分支保护或规则集中逐项选择当前 workflow 的阻塞 job；新增或重命名 job 后同步规则，不能只固定最早的三个检查。workflow 本身不会修改保护设置，也不能仅凭全部 job 绿色断言分支保护已启用。
 
@@ -217,11 +224,11 @@ class FakeLLM:                       # 桩：按被测代码实际调用的签�
 async def test_feature_roundtrip() -> None:
     with tempfile.TemporaryDirectory() as td:      # 必须隔离磁盘
         mgr = ContextManager(data_dir=td)
-        await mgr.append_context("bot_001", "group", "g1", [
+        await mgr.append_context("bot_001", "group", "2001", [
             {"role": "111-昵称", "content": "你好", "timestamp": 1},
             {"role": "assistant", "content": "你好呀", "timestamp": 2},
         ])
-        ctx = await json_read(Path(td) / "contexts/bot_001/group/g1/main.json")
+        ctx = await json_read(Path(td) / "contexts/bot_001/group/2001/main.json")
         assert len(ctx) == 2
     print("[1] 覆盖点 OK")
 
@@ -374,6 +381,8 @@ data/contexts/{bot_id}/
 ```
 
 群聊固定 `main.json`；私聊一个用户可有多个会话，由 `session_index.json` 索引。
+
+**路径参数契约**：`bot_id` 与 `session_id` 只能包含 ASCII 字母、数字、`_`、`-`（1–128 字符）；`chat_type` 只能是 `private`/`group`；`chat_id` 只能是 1–20 位十进制数字。运行时、面板路由、备份/恢复与人设引用扫描共用同一组校验，且在生成锁或文件路径/替换现有数据前拒绝非法值，不能借助 `..`、分隔符、超长数字或任意目录名访问 contexts。
 
 context 文件是**扁平 JSON 数组**，元素形如：
 
