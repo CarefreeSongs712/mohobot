@@ -4163,7 +4163,7 @@ async function changePassword() {
   const newPwd = document.getElementById('set-new-pwd').value;
   const newPwd2 = document.getElementById('set-new-pwd2').value;
   if (newPwd !== newPwd2) { showToast('两次输入的新密码不一致', false); return; }
-  if (newPwd.length < 4) { showToast('新密码至少 4 位', false); return; }
+  if (Array.from(newPwd).length < 6) { showToast('新密码至少 6 位', false); return; }
   try {
     await apiJSON('/api/settings/password', { method: 'PUT', body: { old_password: oldPwd, new_password: newPwd } });
     showToast('密码已修改，请重新登录');
