@@ -191,7 +191,8 @@ class BanInterceptor(Interceptor):
             uid = await self._resolve_uid(rest, event)
             if not uid:
                 return "❌ 请指定用户: /ban-reset <@用户|QQ号>"
-            await self._store.reset_user(uid)
+            if not await self._store.reset_user(uid):
+                return "❌ 清除失败：封禁名单损坏或写入失败，未能完成重置。"
             logger.warning(f"[ban-reset] {uid} (by {event.user_id})")
             return f"✅ 已清除用户 {uid} 的所有封禁记录。"
 
@@ -315,6 +316,15 @@ class BanInterceptor(Interceptor):
             return "\n".join(lines) if lines else "  (空)"
 
         out = []
+        damaged = [
+            name for name, status in (data.get("file_status") or {}).items()
+            if isinstance(status, dict) and not status.get("healthy", True)
+        ]
+        if damaged:
+            out.append(
+                "⚠️ 封禁名单文件异常: " + "、".join(damaged)
+                + "。当前处于安全降级，名单显示可能不完整，请先修复文件。"
+            )
         session_ban = (data.get("ban") or {}).get(session, [])
         session_pass = (data.get("pass") or {}).get(session, [])
         out.append(f"本会话封禁:\n{fmt_records(session_ban)}")

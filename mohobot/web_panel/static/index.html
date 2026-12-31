@@ -3812,6 +3812,11 @@ function renderBanLists() {
   const b = banCache || {};
   const admins = (b.admins || []).join(', ') || '(未配置)';
   let html = `<div class="hint" style="margin-bottom:6px">🛡 封禁功能: ${b.enabled ? '<span style="color:#5cb85c">已启用</span>' : '<span style="color:#d9534f">已停用</span>'} | 管理员: ${admins}</div>`;
+  const damagedLists = Object.entries(b.file_status || {}).filter(([, status]) => status && status.degraded);
+  if (damagedLists.length) {
+    const names = damagedLists.map(([name]) => esc(name)).join('、');
+    html += `<div class="alert alert-danger" role="alert" style="margin:8px 0">⚠️ 封禁名单文件异常：${names}。当前可能处于安全降级，名单显示不完整；请先检查并修复文件，避免将空列表误认为无封禁。</div>`;
+  }
   // 会话级
   const sessions = new Set([...Object.keys(b.ban || {}), ...Object.keys(b.pass || {})]);
   if (sessions.size) {

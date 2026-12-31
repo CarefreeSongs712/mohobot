@@ -208,7 +208,8 @@ async def test_failed_joint_restore_restores_database_existence_and_files():
             (data / "ban").mkdir()
             (data / "ban/original.json").write_text("old", encoding="utf-8")
             content = _zip_bytes({
-                "database/live.sqlite": payload.read_bytes(), "ban/replacement.json": "new",
+                "database/live.sqlite": payload.read_bytes(),
+                "ban/ban_list.json": "{}", "ban/replacement.json": "new",
                 "contexts/bot_001/group/1001/main.json": "[]",
             })
             try:
