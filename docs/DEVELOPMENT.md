@@ -154,23 +154,30 @@ python tests/browser_keyword_editor.py --firefox /snap/firefox/current/usr/lib/f
 
 ### GitHub Actions CI
 
-`.github/workflows/ci.yml` 在 PR、`push main` / `push dev` 和手工触发时执行。只读仓库权限，不使用生产密钥；同一 PR 或 `dev` 分支的新运行会取消旧运行，`push main` 不取消旧运行。pytest、插件重载、并发专项随 workflow 执行；legacy `tests/_run_all.py` 仅在 `push main` 时额外运行。
+`.github/workflows/ci.yml` 在 PR、`push main` / `push dev` 和手工触发时执行。只读仓库权限，不使用生产密钥；同一 PR 或 `dev` 分支的新运行会取消旧运行，`push main` 不取消旧运行。Linux 测试在 Python 3.12 与 3.13 并行运行；legacy `tests/_run_all.py` 仅在 `push main` 时额外运行。手工触发必须填写用于比较的完整 `base_sha` 与 `head_sha`，不能留空或退化扫描全仓历史。
+
+**本地提交前不要复制 CI 的完整矩阵。** 提交前至少运行与改动直接相关的测试（例如 `python -m pytest -q tests/test_<你的模块>.py`），以及改动类型需要的 `compileall`、Ruff、`git diff --check` 或专门脚本；涉及主链/生命周期时补跑 `tests/test_concurrency.py`、`tests/test_ban_pipeline.py`、`tests/test_plugin_reload.py` 或 `tests/smoke_startup.py`。这些改动相关用例会与 CI 共跑，提供“没有跳过本地自检”的最小重叠；Windows/3.13 矩阵、完整依赖审计和密钥扫描由 CI 承担，不要求开发者提交前复跑。
+
+CI 的 `secrets-diff` 只检查事件 base 到 head 最终树的新增行，并拒绝新增疑似凭据；`dependency-audit` 在三个独立解析环境中运行固定版本 `pip-audit`，审计报告和现有基线均可下载。依赖安装/审计工具失败按阻塞处理，不把网络错误伪装成“无漏洞”。
 
 | job | 范围 | 是否阻塞 PR |
 |---|---|---|
-| Tests (Python 3.12) | compileall、逐用例 pytest（排除并发文件）、插件热重载专项、mock 启停、并发专项；legacy runner 仅在 `push main` 运行 | 是 |
-| Panel DOM tests (Windows venv) | Windows 标准 `.venv/Scripts/python.exe` 与 Node 22 执行 `tests/test_plugin_config_webui.py`；仅需 pytest，无业务配置 | 是 |
+| Linux tests (Python 3.12 / 3.13) | 两个版本并行执行 compileall、并行 pytest（排除并发文件，并将含性能阈值的 `test_friend_audit_fixes.py` 单独串行运行）、插件热重载专项、mock 启停、并发专项；legacy runner 仅在 `push main` 运行；失败时上传 JUnit/命令日志 | 是 |
+| Windows platform regressions (Python 3.12) | Windows 标准 `.venv/Scripts/python.exe` 与 Node 22 执行面板 DOM、文件锁、缓存身份/时间戳、备份恢复及五个非 symlink 路径边界用例 | 是 |
+| Added-lines secret scan | 使用固定校验和的 Gitleaks，只扫描事件 base/head 最终树新增行；报告仅包含规则、文件和行号等脱敏元数据 | 是 |
+| Resolved dependency vulnerability audit | 三个独立解析环境分别审计根运行依赖、根开发依赖和表情插件开发依赖；固定 `pip-audit==2.10.1`，未基线化的新漏洞阻塞 | 是 |
+| CI tooling regression tests | 离线验证密钥扫描范围、敏感值不进入报告，以及依赖审计基线/工具失败的 fail-closed 语义 | 是 |
 | Minimum dependency floor (websockets 13.0) | 固定声明的最低 websockets 版本，执行 `pip check` 及导入/构造回归 | 是 |
-| Lint changed Python files (new code) | 相对本次 base 的改动 Python 文件执行 Ruff `E4,E7,E9,F`（忽略 `E402`），并检查 diff 空白错误；无 base 的手动运行跳过改动文件检查 | 是 |
+| Lint changed Python files (new code) | 相对本次 base/head 的改动 Python 文件执行 Ruff `E4,E7,E9,F`（忽略 `E402`），并检查 diff 空白错误；手工触发必须显式提供两个完整 SHA，不允许静默跳过 | 是 |
 | Syntax and control-flow checks | 全仓 Ruff `E9,F63,F7` | 是 |
 | Meme plugin regression | 插件自己的 pytest 和现有 lint 规则 | 是 |
 | Ruff debt report | Ruff `E4,E7,E9,F`（忽略 `E402`）的既有告警，写入 step summary 并上传 artifact | 否（job 保持绿色，见下） |
 
-阻塞 job 是 PR 的合并信号；它们失败就是真的失败。pytest 进程带 `timeout` 与 `faulthandler_timeout`；其他步骤分别使用 workflow 中配置的命令/超时。
+阻塞 job 是 PR 的合并信号；它们失败就是真的失败。Linux 测试脚本会为每个实际启动的步骤保存日志；pytest 只有在真实进程退出后才提供 JUnit。若 pytest 被外部超时终止而未能生成报告，脚本写入明确记录该进程退出码的失败 JUnit，不会以零失败占位掩盖超时。其他步骤分别使用 workflow 中配置的命令/超时。新增 Python 文件路径按 NUL 分隔读取，保留 Unicode 路径；文件名中若有换行则明确拒绝。密钥扫描器的 Git 与 Gitleaks 子进程均有硬超时，并过滤调用环境中的仓库/配置重定向变量。
 
 `Ruff debt report` 是**信息性**的：它报告较宽规则集（忽略 `E402`）下的 lint 结果，但不阻塞 PR；报告写入 step summary，并作为 `ruff-debt-report` artifact 上传。具体条目数随代码变化，应查看对应 Actions 运行，不在此固定数字。全仓语法门禁使用 `E9,F63,F7`，改动 Python 文件另受上表较宽规则集约束。
 
-**Python 兼容性策略：只支持 3.12+。** 当前 CI 使用 Python 3.12；仓库未承诺 3.10/3.11 兼容。过去版本的兼容测试记录仅适用于当时提交，不代表当前支持范围。
+**Python 兼容性策略：只支持 3.12+。** CI 使用 Python 3.12 作为基线，并以 Python 3.13 提供额外兼容性信号；CI 未证明 3.14+，仓库也未承诺 3.10/3.11 兼容。过去版本的兼容测试记录仅适用于当时提交，不代表当前支持范围。
 
 仓库管理员还需在分支保护或规则集中逐项选择当前 workflow 的阻塞 job；新增或重命名 job 后同步规则，不能只固定最早的三个检查。workflow 本身不会修改保护设置，也不能仅凭全部 job 绿色断言分支保护已启用。
 
@@ -217,11 +224,11 @@ class FakeLLM:                       # 桩：按被测代码实际调用的签�
 async def test_feature_roundtrip() -> None:
     with tempfile.TemporaryDirectory() as td:      # 必须隔离磁盘
         mgr = ContextManager(data_dir=td)
-        await mgr.append_context("bot_001", "group", "g1", [
+        await mgr.append_context("bot_001", "group", "2001", [
             {"role": "111-昵称", "content": "你好", "timestamp": 1},
             {"role": "assistant", "content": "你好呀", "timestamp": 2},
         ])
-        ctx = await json_read(Path(td) / "contexts/bot_001/group/g1/main.json")
+        ctx = await json_read(Path(td) / "contexts/bot_001/group/2001/main.json")
         assert len(ctx) == 2
     print("[1] 覆盖点 OK")
 
@@ -292,14 +299,14 @@ interceptors = [ban_filter, plugin_system, command_handler, keyword_filter]
 1. **记录群内 bot 存在**（`note_group_message`）→ 全局指令去重与合并回复的依据。
 2. **群聊最近消息缓冲**（`_note_group_recent`，内存 `_group_recent_msgs`，单条截断 80 字）。
 3. **环境感知收集**（`plugin_system.collect_perception` → 缓存 `_perception_text`）。
-4. **群聊多 bot 合并回复**（`_try_merged_group_reply`）：命中 `_MERGED_GROUP_TRIGGERS` 且群内多 bot 时，由随机选中的 bot 收集全部 bot 回复，发一条合并转发，其余 bot 静默；返回 `True` 即消费掉。存在 @ 定向时不做合并。
-5. **插件观察钩子**（`plugin_system.dispatch_observed`）：**所有消息**（含未 @bot 的群消息）在 gate 之前先过一遍插件。返回 `(True, reply)` 即消费。存在 @ 定向时钩子照常运行以保留副作用，但未被 @ 的 bot 的消费结果被丢弃。
+4. **群聊多 bot 合并回复**（`_try_merged_group_reply`）：命中 `_MERGED_GROUP_TRIGGERS` 且群内多 bot 时，由随机选中的 bot 收集全部 bot 回复，发一条合并转发，其余 bot 静默；返回 `True` 即消费掉。存在 @ 定向（开头 @ 任意具体 QQ，含外部 bot）时不做合并。
+5. **插件观察钩子**（`plugin_system.dispatch_observed`）：**所有消息**（含未 @bot 的群消息）在 gate 之前先过一遍插件。返回 `(True, reply)` 即消费。存在 @ 定向时钩子照常运行以保留副作用，但未被 @ 的 bot 的消费结果被丢弃（开头 @ 外部 bot 时所有本框架 bot 都丢弃消费结果）。
 6. **群 gate**（`_should_respond_to_group`）—— 只在以下情况放行：
    - 文本以 `/` 开头（命令）
    - 文本 strip 后 lower == `ping`（全局，无需斜杠）
    - **直接 @ 本 bot 的 QQ**（不是 @all）
    - 引用的消息 id 属于**本 bot 自己发过的**（`BotInstance.is_my_message` 追踪）
-6.5. **@ 定向**（`_mention_restricts_command`）：消息里 @ 了**具体 bot**（不含 @全体）时，指令只由被 @ 的 bot 执行；@ 多只则它们各自执行，未被 @ 的 bot 静默跳过。此判断优先于第 7 步抽签；未知指令提醒与 `no_prefix_triggers` 同样遵循。没有 @ 任何 bot 时行为不变。
+6.5. **@ 定向**（`_mention_restricts_command`）：消息开头（首个非空白正文段之前）@ 了**任意具体 QQ**（含其他框架的 bot、普通成员；不含 @全体）时，指令只由该 QQ 对应的本框架 bot 执行；@ 多只则它们各自执行，未被 @ 的 bot 静默跳过，@ 外部 bot 时本框架所有 bot 都跳过。指令正文里的 @（如 `/ban @某人`）视为参数，不当作定向。没有开头 @ 目标时，保留「@ 了已绑定 bot（任意位置）才定向」的兼容规则；没有任何具体 @ 目标时行为不变。此判断优先于第 7 步抽签；未知指令提醒与 `no_prefix_triggers` 同样遵循。
 7. **全局指令去重**（`_should_defer_global_command`）：命中全局指令且群内多 bot 时，只有随机抽签选中的 bot 继续（存在 @ 定向时不做抽签）。
 8. **私聊图片限流**（`_check_image_rate_limit`，10 秒冷却，超限剥掉 image 段只留文本）。
 9. **图片引用归一化**（`_normalize_image_segments`）：NapCat 群图常只有 `file` 没有 `url`，经 `get_image` API 换 base64 → data URI。
@@ -374,6 +381,8 @@ data/contexts/{bot_id}/
 ```
 
 群聊固定 `main.json`；私聊一个用户可有多个会话，由 `session_index.json` 索引。
+
+**路径参数契约**：`bot_id` 与 `session_id` 只能包含 ASCII 字母、数字、`_`、`-`（1–128 字符）；`chat_type` 只能是 `private`/`group`；`chat_id` 只能是 1–20 位十进制数字。运行时、面板路由、备份/恢复与人设引用扫描共用同一组校验，且在生成锁或文件路径/替换现有数据前拒绝非法值，不能借助 `..`、分隔符、超长数字或任意目录名访问 contexts。
 
 context 文件是**扁平 JSON 数组**，元素形如：
 
@@ -611,11 +620,11 @@ self._daily_task = self._task_supervisor.create_task(
 
 **群内多 bot 去重机制**：`message_handler._should_defer_global_command` 收集内置 `{"/help","/tts"}` + 所有插件的 `global_triggers` + 前缀集 `("/ban","/pass","/dec-")`，命中后调 `BotManager.claim_global_command(group_id, group_message_fingerprint(event))` 认领 —— 指纹由「发送者+时间+消息签名」组成，不含账号独有的 `message_id`，因此同一条物理消息经多个账号推送时得到**同一个 owner**，不会出现都回或都不回。认领结果在 TTL 内复用；owner 离线/被禁用/离开该群时按实时候选重选。只有具备发送能力（Event+API，或 Universal）的 bot 才进入候选，Event-only 连接不参与，避免选中后发送必然失败。
 
-**@ 定向优先于抽签**：消息里只要 @ 了具体 bot（`at` 段的 `qq` 不是 `all`），就只由被 @ 的 bot 执行指令；@ 多只则多只都执行；未被 @ 的 bot 静默。此时不抽签、不合并回复。未 @ 任何 bot 时才走上面的抽签。`qq=0`（未绑定）的 bot 不会被 `@0` 命中。
+**@ 定向优先于抽签**：消息开头的 `at` 段点名任意具体 QQ（含未绑定到 Mohobot 的外部 bot/成员；`qq` 不是 `all`）时，只由该 QQ 对应的本框架 bot 执行指令；@ 多只则多只都执行；未被 @ 的 bot 静默；@ 外部 bot 时本框架全部跳过。开头 @ 外部 bot 时同样不抽签、不合并回复、观察钩子消费不生效。正文之后的 `at` 段视为指令参数（如 `/ban @某人`）。没有开头 @ 目标时，兼容旧的「@ 了已绑定 bot（任意位置）才定向」判断；没有任何具体 @ 目标（包含仅 @全体）时才走抽签。`qq=0`（未绑定）的 bot 不会被 `@0` 命中。
 
-实现位置：`BotManager.bot_ids_for_qqs()`（QQ→bot_id，只认已绑定且在线的）、`extract_at_targets()`（CQ/数组两种格式解析）、`MessageHandler._mention_restricts_command()`。
+实现位置：`MessageHandler._leading_at_targets()`（开头具体 QQ 目标）、`_bot_qq_for_event()`（当前 bot QQ）、`_mention_restricts_command()`、`_try_merged_group_reply()`、`_should_defer_global_command()`；兼容判断仍用 `BotManager.bot_ids_for_qqs()`（QQ→bot_id，只认已绑定且在线的）与 `extract_at_targets()`（CQ/数组两种格式解析）。
 
-**CQ 与数组消息**：框架路由、引用 ID、命令/封禁正文、ping、最近图片读取共用 `utils/cq_code.py` 的段视图。CQ 先识别控制段再单层解码实体；数组字段不重复解码，转义的 CQ 字样保持普通文本。引用 ID 支持 OneBot 负数，群引用触发仍只认当前 bot 在当前群登记过的发送 ID；不通过 `get_msg` 推测门控归属。图片归一化/私聊限流只修改请求内事件与段副本，不覆盖调用方事件或原始 history。插件自己的私有解析器仍须自行兼容两种协议表示。
+**CQ 与数组消息**：框架路由、引用 ID、命令/封禁正文、ping、最近图片读取共用 `utils/cq_code.py` 的段视图。CQ 先识别控制段再单层解码实体；数组字段不重复解码，转义的 CQ 字样保持普通文本。引用 ID 支持 OneBot 负数，群引用触发仍只认当前 bot 在当前群登记过的发送 ID；不通过 `get_msg` 推测门控归属。`build_cq_code()` 对普通文本只转义 CQ 保留字符（`&`、`[`、`]`），并且只输出 int64 范围内的规范十进制 reply id（前导零会去除，`-0` 规范为 `0`）；布尔值、浮点数、对象、空值、非数字字符串及越界 ID 的 reply 段会被跳过。图片归一化/私聊限流只修改请求内事件与段副本，不覆盖调用方事件或原始 history。插件自己的私有解析器仍须自行兼容两种协议表示。
 
 **发送 ID 保留边界（#137）**：`services/sent_messages.py` 的 `SentMessageStore` 由同一 bot 的 Event/API peer 共享。使用 monotonic 时钟，最后一次登记后最长保留 7 天；每 `(chat_type, chat_id)` 最多 2,048 个唯一 ID、共享总计 32,768 个，超限按最后登记顺序提前淘汰。重复登记刷新时间和顺序，查询不续期；惰性删除过期 ID 与空会话桶，不逐消息扫描全表。Event/API 单侧断线或角色替换时沿用仍存活 peer 的整个存储对象；全部断开或 Universal 全量重新注册后新建窗口（与旧集合的生命周期一致）。过期/淘汰的旧引用不再单独触发群回复，但命令、`ping`、明确 @ 的现有路径不变；不使用 `get_msg` 补猜归属。容量和 TTL 是集中常量，暂不新增配置界面。
 
@@ -1020,6 +1029,7 @@ Anysearch MCP JSON-RPC over httpx。`safe_search()` 失败返回 `""`（不阻�
 - 单文件 FastAPI，全部路由是 `_setup_routes()` 里的闭包；前端是单文件 `static/index.html`。
 - **认证**：PBKDF2-HMAC-SHA256（100000 轮，格式 `pbkdf2_sha256$salt$hex`）+ **Bearer token**（32 字节 hex，1 小时 TTL，进程内存）。**不用 cookie**。前端存 `localStorage['mohobot_token']`。登录防爆破（与 review/ 同款）：处理全局串行化（`_login_lock`）+ 每次尝试无条件 0.5s 硬延迟（耗时恒定防计时侧信道），失败写 loguru WARNING（用户名不存在/密码错误分列），成功写 INFO。
 - 无默认密码：`__init__` 找不到 hash 也没有 `MOHOBOT_WEB_PASSWORD` 就 `raise ValueError`。
+- **改密下限**：主面板 `PUT /api/settings/password` 拒绝少于 6 个 Unicode code point 的新密码，并拒绝包含无法编码为 UTF-8 的未配对代理项；前端按 Unicode code point（`Array.from(...).length`）执行同一长度提示，后端仍是最终约束。
 - SSE 日志流：因为 `EventSource` 不能带 header，先 `POST /api/logs/ticket` 拿一次性 30 秒票据，再 `GET /api/logs/stream?ticket=...&level=DEBUG,INFO`。日志 sink 是 loguru handler，`stop()` 时移除（防重启后重复 sink）。
 - **密钥掩码 + 留空保留**：`GET` 时 `llm/anysearch/tts` 中含 `key|token|secret|password` 的字段返回 `********`；保存时提交空串或掩码则**保留原值**。
 - **路径安全**：所有 `bot_id` 路径参数过 `_safe_id`（`^[A-Za-z0-9_-]{1,128}$`）。

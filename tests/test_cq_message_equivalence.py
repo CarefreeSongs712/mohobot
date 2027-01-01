@@ -158,7 +158,7 @@ def test_cq_escaping_and_malformed_arrays_are_safe():
 async def test_group_mentions_quotes_and_signed_ids_match(tmp_path):
     h, ws, _, _ = _handler(tmp_path)
     own, other = (ws._bot_manager.get(b) for b in ("bot_001", "bot_002"))
-    for mid in ("91", "-92"):
+    for mid in ("91", "-92", "123", "0"):
         own.record_sent_message("group", 42, mid)
     other.record_sent_message("group", 42, "93")
     own.record_sent_message("group", 43, "94")
@@ -169,8 +169,12 @@ async def test_group_mentions_quotes_and_signed_ids_match(tmp_path):
             assert await h._should_respond_to_group("bot_001", ev)
             assert h._mentioned_bot_ids(ev) == {"bot_001"}
             assert h._mention_restricts_command("bot_002", ev)
-        for rid, expected in (("91", True), ("-92", True), ("93", False),
-                              ("94", False), ("95", False), ("bad", False)):
+        for rid, expected, normalized in (
+            ("91", True, "91"), ("-92", True, "-92"),
+            ("00123", True, "123"), ("-0", True, "0"),
+            ("93", False, "93"), ("94", False, "94"),
+            ("95", False, "95"), ("bad", False, ""),
+        ):
             for message in (f"[CQ:reply,id={rid}] 内容", [
                 {"type": "reply", "data": {"id": rid}},
                 {"type": "text", "data": {"text": "内容"}},
@@ -178,7 +182,7 @@ async def test_group_mentions_quotes_and_signed_ids_match(tmp_path):
                 ev, _ = _event(message)
                 assert await h._is_reply_to_bot("bot_001", ev) is expected
                 assert await h._should_respond_to_group("bot_001", ev) is expected
-                assert h._extract_reply_id(ev) == (rid if rid != "bad" else "")
+                assert h._extract_reply_id(ev) == normalized
         for message in ("[CQ:at,qq=all] 内容", "&#91;CQ:at,qq=111&#93; 内容",
                         "[CQ:at,qq=] 内容", "[CQ:reply] 内容"):
             ev, _ = _event(message)

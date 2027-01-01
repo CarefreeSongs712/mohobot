@@ -25,7 +25,9 @@ python-multipart>=0.0.6
 sse-starlette>=1.6.0
 
 # Calendar perception (plugins/perception; plugin degrades if unavailable)
-chinese-calendar>=1.10.0
+# 1.12.0 起已包含 2027 年节假日/调休数据; 本项目下限固定为 1.12.1。
+# 1.10.0 只覆盖到 2025, 2027 年查询会抛 NotImplementedError 并被降级成错误的周末判断。
+chinese-calendar>=1.12.1
 lunarcalendar>=0.0.9
 
 # Optional relationship graph rendering:

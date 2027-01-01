@@ -21,7 +21,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "plugins" / "wifepicker"))
+# Keep the repository's main.py ahead of the plugin's same-named entry point.
+sys.path.append(str(ROOT / "plugins" / "wifepicker"))
 
 from mohobot.interceptors.plugin_system import _PluginTaskSupervisor  # noqa: E402
 from mohobot.models.onebot import GroupMessageEvent, Sender  # noqa: E402

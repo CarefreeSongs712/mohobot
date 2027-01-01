@@ -102,6 +102,30 @@ async def test_perception_disabled():
     print("[+] 感知开关 OK")
 
 
+def test_perception_2027_holiday_calendar():
+    """chinese-calendar 1.12.0 起提供 2027 年数据; 本项目下限为 1.12.1, 旧版会静默降级."""
+    from datetime import datetime
+
+    import chinese_calendar
+    from packaging.version import Version
+
+    from mohobot.utils.time_utils import TZ_UTC8
+
+    assert Version(chinese_calendar.__version__) >= Version("1.12.1"), (
+        "perception 依赖 chinese-calendar>=1.12.1（1.12.0 起已含 2027 数据）; "
+        f"当前 {chinese_calendar.__version__}"
+    )
+
+    inst = load_perception().Plugin()
+    new_year = inst._holiday_info(datetime(2027, 1, 1, 10, tzinfo=TZ_UTC8))
+    assert "法定节假日" in new_year, new_year
+
+    # 2027-01-31 是周日, 但属于春节调休工作日; 旧版会错误输出“周末”。
+    makeup_workday = inst._holiday_info(datetime(2027, 1, 31, 10, tzinfo=TZ_UTC8))
+    assert "调休工作日" in makeup_workday, makeup_workday
+    print("[+] 2027 节假日/调休数据 OK")
+
+
 # ── 2. collect_perception 收集 ──────────────────────────────
 
 async def test_collect_perception():

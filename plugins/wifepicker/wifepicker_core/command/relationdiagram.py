@@ -17,6 +17,7 @@ from ..utils import (
     get_group_info,
     get_group_member_list,
     is_allowed_group,
+    sanitize_display_name,
 )
 
 _TMP_DIR = "tmp"
@@ -55,15 +56,26 @@ async def cmd_show_graph(plugin, bot_id: str, event, rest: str):
     try:
         info = await get_group_info(plugin._ws_server, bot_id, group_id)
         if info:
-            group_name = str(info.get("group_name") or "未命名群聊")
+            group_name = sanitize_display_name(info.get("group_name"), "未命名群聊")
         members = await get_group_member_list(plugin._ws_server, bot_id, group_id)
         user_map = build_user_map(members)
     except Exception as e:
         logger.warning(f"获取群信息失败: {e}")
 
+    render_records = [
+        {
+            **r,
+            "wife_name": sanitize_display_name(
+                r.get("wife_name"),
+                user_map.get(str(r.get("wife_id"))) or f"用户({r.get('wife_id')})",
+            ),
+        }
+        for r in group_data
+    ]
+
     # 动态高度
     unique_nodes = set()
-    for r in group_data:
+    for r in render_records:
         unique_nodes.add(str(r.get("user_id")))
         unique_nodes.add(str(r.get("wife_id")))
     node_count = len(unique_nodes)
@@ -72,18 +84,18 @@ async def cmd_show_graph(plugin, bot_id: str, event, rest: str):
 
     try:
         import jinja2
-        env = jinja2.Environment()
+        env = jinja2.Environment(autoescape=True)
         html_content = env.from_string(graph_html).render(
             vis_js_content=vis_js_content,
             group_id=group_id,
             group_name=group_name,
             user_map=user_map,
-            records=group_data,
+            records=render_records,
             iterations=iter_count,
         )
     except Exception as e:
         logger.error(f"关系图模板渲染失败: {e}")
-        return _text_fallback(group_data, user_map)
+        return _text_fallback(render_records, user_map)
 
     # 渲染 PNG
     if available():
@@ -103,7 +115,7 @@ async def cmd_show_graph(plugin, bot_id: str, event, rest: str):
             return None  # 图片已发送
         logger.warning("关系图渲染失败, 降级为文本")
 
-    return _text_fallback(group_data, user_map)
+    return _text_fallback(render_records, user_map)
 
 
 def _text_fallback(group_data: list[dict], user_map: dict[str, str]) -> str:

@@ -6,10 +6,69 @@ GroupMessageEvent / PrivateMessageEvent(消息段数组)。
 
 from __future__ import annotations
 
+import unicodedata
 from typing import Any
 
 from mohobot.models.onebot import GroupMessageEvent, PrivateMessageEvent
 from mohobot.utils.cq_code import extract_plain_text
+
+
+_MAX_DISPLAY_NAME_LEN = 64
+# 双向控制符会改变相邻文字的视觉顺序；移除这些控制符，但保留 ZWJ 等正常
+# 格式字符，避免拆坏 emoji 序列。HTML/JS 安全由模板 autoescape/tojson 负责。
+_BIDI_CONTROL_CHARS = frozenset(
+    "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+)
+
+
+def _is_regional_indicator(ch: str) -> bool:
+    return "\U0001f1e6" <= ch <= "\U0001f1ff"
+
+
+def _truncate_display_name(text: str) -> str:
+    """保留 64 码点硬上限，在常见字素簇的边界截断。
+
+    标准库没有 UAX #29 的完整属性表；这里保守合并 ZWJ 两侧，
+    不处理 Hangul Jamo、印度文字连写等其他分簇规则。
+    """
+    if len(text) <= _MAX_DISPLAY_NAME_LEN:
+        return text
+
+    boundary = 0
+    regional_run = int(_is_regional_indicator(text[0]))
+    # 多看一码点，判断上限处是否仍在同一个簇内。
+    for index in range(1, _MAX_DISPLAY_NAME_LEN + 1):
+        ch = text[index]
+        is_regional = _is_regional_indicator(ch)
+        if not (
+            ch == "\u200d"
+            or text[index - 1] == "\u200d"
+            or unicodedata.category(ch).startswith("M")  # 组合附加符、变体选择符
+            or "\U0001f3fb" <= ch <= "\U0001f3ff"  # 肤色修饰符
+            or "\U000e0020" <= ch <= "\U000e007f"  # emoji 标签
+            or (is_regional and regional_run % 2 == 1)  # 连续区域指示符两两配对
+        ):
+            boundary = index
+        regional_run = regional_run + 1 if is_regional else 0
+    return text[:boundary]
+
+
+def sanitize_display_name(value: object, fallback: object = "") -> str:
+    """保留正常昵称语义，仅移除控制/方向字符、归一空白并限制长度。"""
+    def _clean(raw: object) -> str:
+        text = str(raw or "")
+        chars = []
+        for ch in text:
+            category = unicodedata.category(ch)
+            if category == "Cc" or ch in _BIDI_CONTROL_CHARS:
+                continue
+            if category in {"Zl", "Zp", "Zs"}:
+                chars.append(" ")
+            else:
+                chars.append(ch)
+        return _truncate_display_name("".join(chars)).strip()
+
+    return _clean(value) or _clean(fallback)
 
 
 def is_private_chat(event) -> bool:
@@ -99,12 +158,13 @@ async def get_group_info(ws_server, bot_id: str, group_id: str) -> dict:
 
 def resolve_member_name(members: list[dict], user_id: str, fallback: str) -> str:
     """群成员列表 → 名字(群名片优先, 再昵称; 空白名片视为无)。"""
+    safe_fallback = sanitize_display_name(fallback, user_id)
     for m in members:
         if str(m.get("user_id")) == str(user_id):
-            card = str(m.get("card") or "").strip()
-            nickname = str(m.get("nickname") or "").strip()
-            return card or nickname or fallback
-    return fallback
+            card = sanitize_display_name(m.get("card"), "")
+            nickname = sanitize_display_name(m.get("nickname"), "")
+            return card or nickname or safe_fallback
+    return safe_fallback
 
 
 async def resolve_name(ws_server, bot_id: str, group_id: str, user_id: str, fallback: str) -> str:
@@ -112,20 +172,24 @@ async def resolve_name(ws_server, bot_id: str, group_id: str, user_id: str, fall
 
     群成员列表获取失败时用于兜底, 保证不显示纯数字。
     """
+    safe_fallback = sanitize_display_name(fallback, user_id)
     try:
-        return await ws_server.get_nickname(bot_id, user_id, group_id)
+        return sanitize_display_name(
+            await ws_server.get_nickname(bot_id, user_id, group_id),
+            safe_fallback,
+        )
     except Exception:
-        return fallback
+        return safe_fallback
 
 
 def build_user_map(members: list[dict]) -> dict[str, str]:
     """群成员列表 → {qq: 名字}(群名片优先, 空白名片回退昵称)。"""
     result: dict[str, str] = {}
     for m in members:
-        card = str(m.get("card") or "").strip()
-        nickname = str(m.get("nickname") or "").strip()
         uid = str(m.get("user_id"))
-        result[uid] = card or nickname or uid
+        card = sanitize_display_name(m.get("card"), "")
+        nickname = sanitize_display_name(m.get("nickname"), "")
+        result[uid] = card or nickname or sanitize_display_name(uid, "用户")
     return result
 
 
