@@ -2,7 +2,7 @@
 
 # Keep the CI test toolchain reproducible across supported Python 3.12+ versions.
 pytest==9.2.0
-pytest-asyncio==1.4.0
+pytest-asyncio==1.5.0
 # 并行跑用例: 本地全量 80s → ~17s(8 核); CI 2~4 核也能明显加速
-pytest-xdist==3.8.0
-ruff==0.17.0
+pytest-xdist==3.9.0
+ruff==0.17.8

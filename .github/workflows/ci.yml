@@ -276,6 +276,29 @@ jobs:
       - name: Verify lowest supported websockets imports and constructs
         run: python -m pytest -q tests/test_ws_websockets_floor.py
 
+  perception-calendar-floor:
+    # chinese-calendar 1.12.1 才包含 2027 年节假日/调休数据；旧版 1.10.0
+    # 只覆盖到 2025，perception 会把 2027 年静默降级成错误的周末判断。
+    name: Perception calendar floor (chinese-calendar 1.12.1)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install dependencies and pin calendar floor
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -m pip install "chinese-calendar==1.12.1"
+          python -m pip check
+      - name: Verify 2027 holiday and make-up workday data
+        run: python -m pytest -q tests/test_perception.py -k 2027
+
   syntax:
     name: Syntax and control-flow checks
     runs-on: ubuntu-24.04
@@ -287,7 +310,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: python -m pip install ruff==0.17.0
+      - run: python -m pip install ruff==0.17.8
       - run: python -m ruff check --isolated --select E9,F63,F7 main.py mohobot plugins review scripts tests
 
   # 只检查本次改动新增/修改的 Python 文件: 存量 Ruff 债务不阻塞, 但新代码
@@ -307,7 +330,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: python -m pip install ruff==0.17.0
+      - run: python -m pip install ruff==0.17.8
       - name: Lint changed Python files
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base_sha }}
@@ -372,7 +395,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: python -m pip install ruff==0.17.0
+      - run: python -m pip install ruff==0.17.8
       - name: Collect existing lint findings
         run: |
           set -o pipefail
