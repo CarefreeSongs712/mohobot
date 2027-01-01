@@ -97,7 +97,7 @@
 | `docs/superpowers/specs/2026-11-23-plugin-market-transaction-design.md` | 已实现·已合入 | #172 |
 | `docs/superpowers/specs/2026-11-24-market-runtime-recovery-design.md` | 已实现·已合入 | #172 批次（dev 历史） |
 | `docs/superpowers/specs/2026-11-30-n1-n2-maintenance-barriers-design.md` | 未入库 | 本地候选分支 `bugfix/release201-n1-n2-maintenance`（`4dc1dd1`，未推送、无 PR）；推送开 PR 后改为「已实现·待合入」 |
-| `docs/superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md` | 已实现·待合入（PR 评审中） | 本设计（两个文档/工具 PR；实现已在开放 PR 中） |
+| `docs/superpowers/specs/2026-12-01-docs-todo-plugin-authoring-design.md` | 已实现·已合入 | PR #204/#205（2026-12-03 合入 dev） |
 | `docs/superpowers/plans/2026-11-23-plugin-config-save-implementation.md` | 已实现·已合入 | #170 |
 | `docs/superpowers/plans/2026-11-23-plugin-entry-root-implementation.md` | 已实现·已合入 | #171 |
 | `docs/superpowers/plans/2026-11-23-plugin-market-transaction-implementation.md` | 已实现·已合入 | #172 |
