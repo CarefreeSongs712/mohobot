@@ -3,7 +3,7 @@
     "type": "bool",
     "default": true,
     "description": "节假日/工作日感知",
-    "hint": "含调休判断(依赖 chinese-calendar>=1.12.1; 旧版不支持 2027 年节假日, 缺库时降级为周末判断)"
+    "hint": "含调休判断(依赖 chinese-calendar>=1.12.1; 1.12.0 起含 2027 年数据, 旧版或缺失时降级为周末判断)"
   },
   "enable_lunar": {
     "type": "bool",

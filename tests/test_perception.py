@@ -103,7 +103,7 @@ async def test_perception_disabled():
 
 
 def test_perception_2027_holiday_calendar():
-    """chinese-calendar 1.12.1 起提供 2027 年数据; 旧版会静默降级成周末判断."""
+    """chinese-calendar 1.12.0 起提供 2027 年数据; 本项目下限为 1.12.1, 旧版会静默降级."""
     from datetime import datetime
 
     import chinese_calendar
@@ -112,7 +112,7 @@ def test_perception_2027_holiday_calendar():
     from mohobot.utils.time_utils import TZ_UTC8
 
     assert Version(chinese_calendar.__version__) >= Version("1.12.1"), (
-        "perception 需要 chinese-calendar>=1.12.1 才能识别 2027 年节假日; "
+        "perception 依赖 chinese-calendar>=1.12.1（1.12.0 起已含 2027 数据）; "
         f"当前 {chinese_calendar.__version__}"
     )
 
