@@ -2727,9 +2727,9 @@ let providerCache = {
 
 function _providerFallbackPolicy(role) {
   const policy = providerFallbackDraft.scenarios[role];
-  return policy && typeof policy === 'object'
-    ? {mode: policy.mode || 'inherit', targets: Array.isArray(policy.targets) ? policy.targets : []}
-    : {mode: 'inherit', targets: []};
+  if (!policy || typeof policy !== 'object') return {mode: 'inherit', targets: []};
+  const mode = Object.hasOwn(providerFallbackModeLabels, policy.mode) ? policy.mode : 'inherit';
+  return {mode, targets: mode === 'custom' && Array.isArray(policy.targets) ? policy.targets : []};
 }
 function _providerEditedList() {
   const box = document.getElementById('provider-list');
@@ -2818,7 +2818,7 @@ function providerFallbackSetMode(mode) {
   if (!Object.hasOwn(providerFallbackModeLabels, mode)) return;
   const role = providerFallbackDraft.activeRole;
   const current = _providerFallbackPolicy(role);
-  providerFallbackDraft.scenarios[role] = {mode, targets: current.targets};
+  providerFallbackDraft.scenarios[role] = {mode, targets: mode === 'custom' ? current.targets : []};
   renderProviderFallback();
 }
 function providerFallbackAddTarget() {
@@ -2869,7 +2869,7 @@ function providerFallbackValidationError(scenarios, providers) {
   const byId = new Map(providers.map(provider => [provider.id, provider]));
   for (const role of providerFallbackRoles) {
     const policy = scenarios[role];
-    if (!policy || !Array.isArray(policy.targets)) continue;
+    if (!policy || policy.mode !== 'custom' || !Array.isArray(policy.targets)) continue;
     const seen = new Set();
     for (let index = 0; index < policy.targets.length; index++) {
       const target = policy.targets[index];
@@ -2962,9 +2962,12 @@ async function saveProviders() {
   const fallbackScenarios = {};
   for (const role of providerFallbackRoles) {
     const policy = _providerFallbackPolicy(role);
-    fallbackScenarios[role] = {mode: policy.mode, targets: policy.targets.map(target => ({
-      provider: String(target?.provider || '').trim(), model: String(target?.model || '').trim(),
-    }))};
+    fallbackScenarios[role] = {
+      mode: policy.mode,
+      targets: policy.mode === 'custom' ? policy.targets.map(target => ({
+        provider: String(target?.provider || '').trim(), model: String(target?.model || '').trim(),
+      })) : [],
+    };
   }
   const fallbackError = providerFallbackValidationError(fallbackScenarios, providers);
   if (fallbackError) {

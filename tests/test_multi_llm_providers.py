@@ -22,6 +22,7 @@ from mohobot.models.config import (  # noqa: E402
     GlobalConfig,
     LLMConfig,
     _normalize_llm_fallback,
+    _normalize_llm_fallback_scenarios,
     _normalize_providers,
 )
 
@@ -72,6 +73,22 @@ def test_fallback_config_normalization_preserves_false_and_zero():
     assert malformed.enabled is True and malformed.cooldown_seconds == 90
     assert _normalize_llm_fallback({"enabled": True, "cooldown_seconds": 86401}).cooldown_seconds == 90
     assert _normalize_llm_fallback(None).cooldown_seconds == 90
+
+
+def test_inactive_fallback_scenarios_drop_hidden_targets():
+    """Issue #255: inherit/primary_only must not keep stale hidden targets.
+
+    Legacy configs carrying such residue must be normalized away on load and
+    must no longer be validated or block provider/model edits.
+    """
+    scenarios = _normalize_llm_fallback_scenarios({
+        "chat": {"mode": "inherit", "targets": [{"provider": "gone", "model": "m"}]},
+        "vision": {"mode": "primary_only", "targets": [{"provider": "deep", "model": "vision-v1"}]},
+        "emotion": {"mode": "custom", "targets": [{"provider": "deep", "model": "emotion-y"}]},
+    })
+    assert scenarios["chat"] == {"mode": "inherit", "targets": []}
+    assert scenarios["vision"] == {"mode": "primary_only", "targets": []}
+    assert scenarios["emotion"] == {"mode": "custom", "targets": [{"provider": "deep", "model": "emotion-y"}]}
 
 
 def test_provider_config_roundtrip():
