@@ -1,6 +1,6 @@
 # Issue #228 后续：封禁事务恢复与取消安全
 
-> 状态：已实现·待合入（PR 评审中） · 日期：2026-12-29 · 基线/交付：PR #246
+> 状态：已实现·已合入（dev） · 日期：2026-12-29 · 交付：[PR #246](https://github.com/CarefreeSongs712/mohobot/pull/246)（2026-12-31 合入并关闭 #228）
 
 ## 背景与目标
 
@@ -56,7 +56,7 @@ PR #246 首轮修复了封禁名单损坏时的 fail-closed、条件写入、事
 1. 维护者列出的 P1、4 项 P2 与 P3 测试问题均有明确回归用例。
 2. 定向封禁测试（`test_ban_corruption.py`、`test_ban_restore.py`、`test_ban.py`、`test_ban_pipeline.py`、`test_concurrency.py`、`test_data_management.py`、`test_panel_restore_lifetime.py`）在 Linux/WSL 通过；Windows 实际环境运行可用的封禁存储/恢复回归，尤其验证 fsync 和取消分支。
 3. 改动文件 Ruff、相关文件 compileall、`git diff --check` 全通过；失败必须调查，不能把环境故障报作代码通过。
-4. PR #246 更新后 CI 对新 head 全绿；PR 仍保持 open，不合并、不部署。
+4. PR #246 更新后的 CI 全绿；随后于 2026-12-31 合入 `dev` 并关闭 #228。该交付未表示生产部署；当前目标分支状态以 GitHub 为准。
 5. 每个最终报告列出实际命令、退出码、未执行的平台/场景和剩余风险。
 
 ## 失败语义与关键决策

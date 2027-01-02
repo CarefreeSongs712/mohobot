@@ -124,6 +124,83 @@ async def test_valid_restore_clears_sticky_marker_and_allows_writes(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_http_restore_cleans_orphan_marker_temps_and_keeps_unrelated_user_unbanned(tmp_path):
+    root = tmp_path / "data"
+    store = BanStore(root, cache_ttl=0)
+    _write_ban_file(store, {
+        "group:1": [{"uid": "old", "time": 0, "reason": "before restore"}],
+    })
+    orphan = root / ".ban-transaction-active-orphan.tmp"
+    orphan.write_text("incomplete marker", encoding="utf-8")
+    payload = _ban_archive({
+        "group:1": [{"uid": "new", "time": 0, "reason": "restored"}],
+    })
+    panel = _panel(tmp_path, store)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=panel._app), base_url="http://testserver",
+    ) as client:
+        auth = await _login(client)
+        response = await _restore(client, auth, payload)
+
+    assert response.status_code == 200, response.text
+    assert not orphan.exists()
+    assert store._marker_state() == "healthy"
+    assert not store._marker_blocks_access()
+    assert await store.is_banned("group:1", "new") == (True, "restored")
+    assert await store.is_banned("group:1", "old") == (False, None)
+    assert await store.upsert("ban", "next", session_key="group:1") is True
+    restarted = BanStore(root, cache_ttl=0)
+    assert await restarted.is_banned("group:1", "old") == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_http_restore_orphan_marker_cleanup_failure_returns_500_and_fails_closed(
+    tmp_path, monkeypatch,
+):
+    root = tmp_path / "data"
+    store = BanStore(root, cache_ttl=0)
+    _write_ban_file(store, {
+        "group:1": [{"uid": "old", "time": 0, "reason": "keep"}],
+    })
+    original_bytes = store.banlist_path.read_bytes()
+    orphan = root / ".ban-transaction-state-orphan.tmp"
+    orphan.write_text("incomplete marker", encoding="utf-8")
+    panel = _panel(tmp_path, store)
+    payload = _ban_archive({
+        "group:1": [{"uid": "new", "time": 0, "reason": "must not restore"}],
+    })
+    real_unlink = Path.unlink
+
+    def fail_orphan_cleanup(path, *args, **kwargs):
+        if path == orphan:
+            raise PermissionError("sharing violation while cleaning orphan marker")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_orphan_cleanup)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=panel._app), base_url="http://testserver",
+    ) as client:
+        auth = await _login(client)
+        response = await _restore(client, auth, payload)
+
+    assert response.status_code == 500, response.text
+    assert orphan.exists()
+    assert store.banlist_path.read_bytes() == original_bytes
+    assert store._transaction_active is False
+    assert store._transaction_degraded is True
+    assert store._marker_state() is None
+    assert store._active_marker.is_file()
+    restarted = BanStore(root, cache_ttl=0)
+    assert await restarted.is_banned("group:1", "old") == (
+        True, "封禁名单损坏，已安全降级拦截"
+    )
+    assert await restarted.is_banned("group:1", "new") == (
+        True, "封禁名单损坏，已安全降级拦截"
+    )
+
+
+@pytest.mark.asyncio
 async def test_restore_rejects_nested_canonical_ban_file_before_replacement(tmp_path):
     store = BanStore(tmp_path / "data", cache_ttl=0)
     original = {"group:1": [{"uid": "old", "time": 0, "reason": "keep"}]}

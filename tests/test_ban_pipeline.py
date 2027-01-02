@@ -111,7 +111,7 @@ class _Plugins:
         self.trace.append(("perception", bot_id))
         return "fake perception"
 
-    async def dispatch_observed(self, bot_id, event, raw):
+    async def dispatch_observed(self, bot_id, event, raw, *, allow_no_prefix=True):
         self.trace.append(("observe", bot_id))
         return (self.consume_observed, "observer reply" if self.consume_observed else None)
 

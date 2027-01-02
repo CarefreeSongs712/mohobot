@@ -1,55 +1,30 @@
-"""跑全部回归测试(除 concurrency, 单独跑)。"""
-import asyncio
-import glob
-import importlib.util
-import inspect
-import shutil
+"""Compatibility entry point for the full pytest suite.
+
+Prefer ``python -m pytest`` directly for new workflows. This script remains for
+release checklists that historically invoked ``tests/_run_all.py``; the separately
+run concurrency and friend-audit suites are excluded to avoid duplicate work.
+"""
+
+from __future__ import annotations
+
+import subprocess
 import sys
-import tempfile
-import traceback
 from pathlib import Path
 
-failed = []
-passed = 0
-for f in sorted(glob.glob("tests/test_*.py")):
-    if "concurrency" in f:
-        continue
-    name = f.replace("/", ".").replace("\\", ".").replace(".py", "")
-    spec = importlib.util.spec_from_file_location(name, f)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
 
-    try:
-        for fn in sorted(dir(mod)):
-            if not fn.startswith("test_"):
-                continue
-            target = getattr(mod, fn)
-            params = inspect.signature(target).parameters
-            kwargs = {}
-            temp_dir = None
-            if params:
-                if set(params) == {"tmp_path"}:
-                    temp_dir = tempfile.mkdtemp(prefix="mohobot-test-")
-                    kwargs["tmp_path"] = Path(temp_dir)
-                else:
-                    raise TypeError(f"{fn} 使用了 runner 不支持的 fixture: {sorted(params)}")
-            try:
-                if asyncio.iscoroutinefunction(target):
-                    asyncio.run(target(**kwargs))
-                else:
-                    target(**kwargs)
-            finally:
-                if temp_dir:
-                    shutil.rmtree(temp_dir, ignore_errors=True)
-        passed += 1
-        print(f"PASS {f}")
-    except Exception as e:
-        failed.append((f, e))
-        print(f"FAIL {f}: {e}")
-        traceback.print_exc()
+def main() -> int:
+    root = Path(__file__).resolve().parent.parent
+    command = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-q",
+        "tests",
+        "--ignore=tests/test_concurrency.py",
+        "--ignore-glob=tests/test_friend_audit_fixes.py",
+    ]
+    return subprocess.run(command, cwd=root, check=False).returncode
 
-print("---")
-print(f"{passed} passed, {len(failed)} failed")
-if failed:
-    sys.exit(1)
+
+if __name__ == "__main__":
+    raise SystemExit(main())
