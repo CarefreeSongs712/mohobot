@@ -39,7 +39,6 @@ jobs:
     env:
       PYTHONUTF8: "1"
       PYTHON_BIN: python
-      RUN_LEGACY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -92,7 +91,7 @@ jobs:
         run: >-
           .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider
           tests/test_file_store_locks.py tests/test_review_cache_identity.py
-          tests/test_data_management.py
+          tests/test_data_management.py tests/test_ban_corruption.py tests/test_ban_restore.py
           tests/test_review_session_boundaries.py::test_session_components_reject_invalid_paths_and_chat_types
           tests/test_review_session_boundaries.py::test_authenticated_session_request_rejects_outside_history
           tests/test_review_session_boundaries.py::test_valid_merged_and_legacy_paths_remain_supported

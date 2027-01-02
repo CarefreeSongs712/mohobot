@@ -2048,10 +2048,14 @@ class PluginSystem(Interceptor):
         bot_id: str,
         event,
         raw: dict,
+        *,
+        allow_no_prefix: bool = True,
     ) -> tuple[bool, str | list[dict[str, Any]] | None]:
         """分发"消息观察"钩子: 所有消息(含群内未 @bot 的)在 gate 前先过一遍插件。
 
         用于插件捕获普通消息(活跃记录、求婚"同意/拒绝"回复、无前缀关键词触发)。
+        ``allow_no_prefix=False`` 时仍运行观察钩子保留记录类副作用, 但不执行
+        ``no_prefix_triggers`` 对应的 ``on_message`` 命令分支。
         返回 (是否消费, 回复); 不消费时消息继续走正常流程(gate → 拦截链 → LLM)。
         """
         for meta in tuple(self._plugins):
@@ -2070,7 +2074,7 @@ class PluginSystem(Interceptor):
                         return (True, response)
             except Exception as e:
                 logger.error(f"Plugin {meta['name']} observe handler error: {e}")
-            if not self._can_dispatch(meta):
+            if not allow_no_prefix or not self._can_dispatch(meta):
                 continue
             # 无前缀命令触发: 插件声明 no_prefix_triggers 后, 消息文本精确匹配
             # 集合中的词(群聊无需 @, 私聊直接) → 调用插件 on_message 处理

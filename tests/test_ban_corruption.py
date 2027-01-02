@@ -133,6 +133,59 @@ async def test_conditional_json_write_replace_failure_preserves_original() -> No
     assert not list(root.glob(".state.json-*.tmp"))
 
 
+async def test_conditional_json_replace_retries_transient_windows_sharing_violation() -> None:
+    import os
+
+    from mohobot.file_store import _json_file_signature, json_write_if_unchanged
+
+    root = _tmp()
+    path = root / "state.json"
+    path.write_text('{"old": true}', encoding="utf-8")
+    signature = _json_file_signature(path)
+    real_replace = os.replace
+    attempts = 0
+
+    def fail_once(src, dst):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            error = PermissionError("sharing violation")
+            error.winerror = 5
+            raise error
+        return real_replace(src, dst)
+
+    with patch("mohobot.file_store.os.replace", side_effect=fail_once):
+        assert await json_write_if_unchanged(path, {"new": True}, signature)
+    assert attempts == 2
+    assert json.loads(path.read_text(encoding="utf-8")) == {"new": True}
+    assert not list(root.glob(".state.json-*.tmp"))
+
+
+async def test_conditional_json_replace_persistent_permission_error_is_bounded_and_cleans_temp() -> None:
+    from mohobot.file_store import _json_file_signature, json_write_if_unchanged
+
+    root = _tmp()
+    path = root / "state.json"
+    original = '{"old": true}'
+    path.write_text(original, encoding="utf-8")
+    signature = _json_file_signature(path)
+    attempts = 0
+
+    def fail_always(src, dst):
+        nonlocal attempts
+        attempts += 1
+        error = PermissionError("sharing violation")
+        error.winerror = 5
+        raise error
+
+    with patch("mohobot.file_store.os.replace", side_effect=fail_always):
+        with pytest.raises(PermissionError, match="sharing violation"):
+            await json_write_if_unchanged(path, {"new": True}, signature)
+    assert attempts == 5
+    assert path.read_text(encoding="utf-8") == original
+    assert not list(root.glob(".state.json-*.tmp"))
+
+
 async def test_directory_fsync_failure_restores_original_and_propagates() -> None:
     import os
 
@@ -759,6 +812,73 @@ async def test_transaction_marker_failure_blocks_mutation_and_survives_restart()
     assert (await restarted.is_banned("group:1", "unknown"))[0] is True
     assert await restarted.upsert("ban", "456", session_key="group:1") is False
     restarted._transaction_marker_temp.unlink()
+
+
+async def test_marker_replace_retries_transient_permission_error_and_cleans_temp() -> None:
+    import os
+
+    from mohobot.ban.store import BanStore
+
+    store = BanStore(_tmp(), cache_ttl=0)
+    real_replace = os.replace
+    failed_once = False
+
+    def replace_once(src, dst):
+        nonlocal failed_once
+        if Path(dst) == store._degraded_marker and not failed_once:
+            failed_once = True
+            error = PermissionError("sharing violation")
+            error.winerror = 5
+            raise error
+        return real_replace(src, dst)
+
+    with patch("mohobot.file_store.os.replace", side_effect=replace_once):
+        assert await store.upsert("ban", "123", session_key="group:1") is True
+    assert failed_once
+    assert store._marker_state() == "healthy"
+    assert not list(store._degraded_marker.parent.glob(".ban-transaction-state-*.tmp"))
+
+
+async def test_marker_replace_persistent_permission_error_fails_closed_without_temp() -> None:
+    import os
+
+    from mohobot.ban.store import BanStore
+
+    root = _tmp()
+    store = BanStore(root, cache_ttl=0)
+    real_replace = os.replace
+
+    def fail_marker_replace(src, dst):
+        if Path(dst) == store._degraded_marker:
+            error = PermissionError("sharing violation")
+            error.winerror = 5
+            raise error
+        return real_replace(src, dst)
+
+    with patch("mohobot.file_store.os.replace", side_effect=fail_marker_replace):
+        assert await store.upsert("ban", "123", session_key="group:1") is False
+    assert not list(store._degraded_marker.parent.glob(".ban-transaction-state-*.tmp"))
+    restarted = BanStore(root, cache_ttl=0)
+    assert await restarted.upsert("ban", "456", session_key="group:1") is False
+
+
+async def test_restore_clears_orphan_marker_temps_and_finish_verifies_health() -> None:
+    from mohobot.ban.store import BanStore
+
+    store = BanStore(_tmp(), cache_ttl=0)
+    orphan_active = store._active_marker.parent / ".ban-transaction-active-orphan.tmp"
+    orphan_state = store._active_marker.parent / ".ban-transaction-state-orphan.tmp"
+    orphan_legacy = store._transaction_marker_temp
+    for path in (orphan_active, orphan_state, orphan_legacy):
+        path.write_text("orphan", encoding="utf-8")
+    paths = [store.banlist_path, store.banall_list_path, store.passlist_path, store.passall_list_path]
+    async with store._lock:
+        assert store._begin_restore_transaction(paths)
+        for path in (orphan_active, orphan_state, orphan_legacy):
+            assert not path.exists()
+        assert store._finish_transaction(paths)
+    assert store._marker_state() == "healthy"
+    assert not store._marker_blocks_access()
 
 
 async def test_successful_single_write_clears_intent_marker() -> None:

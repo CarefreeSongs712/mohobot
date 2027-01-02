@@ -95,7 +95,7 @@ class _PolicyPlugins:
     async def collect_perception(self, bot_id, event, raw):
         return ""
 
-    async def dispatch_observed(self, bot_id, event, raw):
+    async def dispatch_observed(self, bot_id, event, raw, *, allow_no_prefix=True):
         return (False, None)
 
     async def intercept(self, bot_id, event, raw):

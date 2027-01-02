@@ -104,7 +104,7 @@ python main.py
 python -m pytest -q tests --ignore=tests/test_concurrency.py  # 逐用例；pytest.ini 自动 await async 测试
 python -m pytest -q -n auto --dist loadfile tests --ignore=tests/test_concurrency.py  # 并行(~4-5x 快)；loadfile 让同文件用例同 worker，规避顺序/模块状态依赖
 python -m pytest -q -n auto tests/test_<你的模块>.py  # 改一个模块时只跑相关用例(秒级)
-python tests/_run_all.py          # legacy runner；CI 仅在 push main 时额外运行；常规 PR pytest 及专项见下方 CI 表
+python tests/_run_all.py          # 兼容旧调用的 pytest 转发入口；CI 直接运行 pytest，专项见下方 CI 表
 python tests/test_context_summary.py   # 单文件（多数测试自带 __main__）
 python tests/test_concurrency.py  # 被 _run_all 排除，必须单独跑
 python tests/_js_check.py         # WebUI JS 括号平衡检查（改 index.html 后跑）
@@ -113,7 +113,7 @@ python tests/test_persona_ab.py   # 人设评估离线状态机/LLM/图卡/API �
 python tests/mock_persona_ab_panel.py --port 19091  # 临时模拟 WebPanel，仅监听 localhost
 ```
 
-关键词编辑器另有按需运行的真实 Firefox 验收，不由根 pytest 或 legacy runner 自动执行：
+关键词编辑器另有按需运行的真实 Firefox 验收，不由根 pytest 或兼容入口自动执行：
 
 ```bash
 python tests/browser_keyword_editor.py
@@ -154,7 +154,7 @@ python tests/browser_keyword_editor.py --firefox /snap/firefox/current/usr/lib/f
 
 ### GitHub Actions CI
 
-`.github/workflows/ci.yml` 在 PR、`push main` / `push dev` 和手工触发时执行。只读仓库权限，不使用生产密钥；同一 PR 或 `dev` 分支的新运行会取消旧运行，`push main` 不取消旧运行。Linux 测试在 Python 3.12 与 3.13 并行运行；legacy `tests/_run_all.py` 仅在 `push main` 时额外运行。手工触发必须填写用于比较的完整 `base_sha` 与 `head_sha`，不能留空或退化扫描全仓历史。
+`.github/workflows/ci.yml` 在 PR、`push main` / `push dev` 和手工触发时执行。只读仓库权限，不使用生产密钥；同一 PR 或 `dev` 分支的新运行会取消旧运行，`push main` 不取消旧运行。Linux 测试在 Python 3.12 与 3.13 并行运行 pytest、插件热重载、mock 启停和并发专项。`tests/_run_all.py` 仅是兼容旧调用的 pytest 转发入口，不再作为额外 legacy CI job。手工触发必须填写用于比较的完整 `base_sha` 与 `head_sha`，不能留空或退化扫描全仓历史。
 
 **本地提交前不要复制 CI 的完整矩阵。** 提交前至少运行与改动直接相关的测试（例如 `python -m pytest -q tests/test_<你的模块>.py`），以及改动类型需要的 `compileall`、Ruff、`git diff --check` 或专门脚本；涉及主链/生命周期时补跑 `tests/test_concurrency.py`、`tests/test_ban_pipeline.py`、`tests/test_plugin_reload.py` 或 `tests/smoke_startup.py`。这些改动相关用例会与 CI 共跑，提供“没有跳过本地自检”的最小重叠；Windows/3.13 矩阵、完整依赖审计和密钥扫描由 CI 承担，不要求开发者提交前复跑。
 
@@ -162,8 +162,9 @@ CI 的 `secrets-diff` 只检查事件 base 到 head 最终树的新增行，并�
 
 | job | 范围 | 是否阻塞 PR |
 |---|---|---|
-| Linux tests (Python 3.12 / 3.13) | 两个版本并行执行 compileall、并行 pytest（排除并发文件，并将含性能阈值的 `test_friend_audit_fixes.py` 单独串行运行）、插件热重载专项、mock 启停、并发专项；legacy runner 仅在 `push main` 运行；失败时上传 JUnit/命令日志 | 是 |
-| Windows platform regressions (Python 3.12) | Windows 标准 `.venv/Scripts/python.exe` 与 Node 22 执行面板 DOM、文件锁、缓存身份/时间戳、备份恢复及五个非 symlink 路径边界用例 | 是 |
+| Linux tests (Python 3.12 / 3.13) | 两个版本并行执行 compileall、并行 pytest（排除并发文件，并将含性能阈值的 `test_friend_audit_fixes.py` 单独串行运行）、插件热重载专项、mock 启停、并发专项；失败时上传 JUnit/命令日志。`tests/_run_all.py` 是兼容入口，不作为额外 job | 是 |
+| Windows platform regressions (Python 3.12) | Windows 标准 `.venv/Scripts/python.exe` 与 Node 22 执行面板 DOM、文件锁、缓存身份/时间戳、备份恢复、封禁事务标记短暂 sharing violation 重试、HTTP 恢复孤儿标记成功/失败及五个非 symlink 路径边界用例 | 是 |
+| Perception calendar floor | 安装固定的 `chinese-calendar==1.12.1`，验证节假日数据下限及 2027 年感知日期边界 | 是 |
 | Added-lines secret scan | 使用固定校验和的 Gitleaks，只扫描事件 base/head 最终树新增行；报告仅包含规则、文件和行号等脱敏元数据 | 是 |
 | Resolved dependency vulnerability audit | 三个独立解析环境分别审计根运行依赖、根开发依赖和表情插件开发依赖；固定 `pip-audit==2.10.1`，未基线化的新漏洞阻塞 | 是 |
 | CI tooling regression tests | 离线验证密钥扫描范围、敏感值不进入报告，以及依赖审计基线/工具失败的 fail-closed 语义 | 是 |
@@ -181,7 +182,7 @@ CI 的 `secrets-diff` 只检查事件 base 到 head 最终树的新增行，并�
 
 仓库管理员还需在分支保护或规则集中逐项选择当前 workflow 的阻塞 job；新增或重命名 job 后同步规则，不能只固定最早的三个检查。workflow 本身不会修改保护设置，也不能仅凭全部 job 绿色断言分支保护已启用。
 
-发布前先固定候选提交 SHA，再对同一合成版本执行完整验收：根 pytest、legacy runner、并发、封禁链、插件重载、mock 启停、独立 meme 套件及其 lint、全仓语法与改动文件 lint、编译、涉及页面的行为回归，以及临时数据上的升级/恢复检查。单个 PR 的绿色结果不能替代最终候选的验收；候选内容发生变化后，重跑受影响的检查并记录新 SHA。CI 不包含的专项仍由维护者执行，命令和覆盖边界见上文。验收后通过 `dev → main` 的 release PR 发布。
+发布前先固定候选提交 SHA，再对同一合成版本执行完整验收：根 pytest、并发、封禁链、插件重载、mock 启停、独立 meme 套件及其 lint、全仓语法与改动文件 lint、编译、涉及页面的行为回归，以及临时数据上的升级/恢复检查。兼容入口 `tests/_run_all.py` 只转发根 pytest，不需重复运行。单个 PR 的绿色结果不能替代最终候选的验收；候选内容发生变化后，重跑受影响的检查并记录新 SHA。CI 不包含的专项仍由维护者执行，命令和覆盖边界见上文。验收后通过 `dev → main` 的 release PR 发布。
 
 meme 插件应在独立目录执行，避免与根测试命名空间混用：
 
@@ -196,13 +197,12 @@ meme 插件应在独立目录执行，避免与根测试命名空间混用：
 
 测试数量会随代码与收集规则变化；不把未绑定具体提交的历史计数当作当前基线。当前应以本分支实际运行结果及 workflow 定义为准。
 
-runner 机制（`tests/_run_all.py`）：
+兼容入口 `tests/_run_all.py`：
 
-- `glob("tests/test_*.py")`，跳过文件名含 `concurrency` 的。
-- 每个**文件**是一个 pass/fail 单元：`exec_module` 导入 + 依次调用所有 `test_*` 函数（同步/异步都支持）。
-- 文件内第一个失败的测试会**中断该文件剩余测试**，且没有逐用例隔离。
-- `exec_module` 在 `try` 之外 —— **导入错误会直接中断整轮**。
-- 退出码非 0 表示有失败，可直接用于 CI。
+- 将旧调用转发为当前 Python 解释器执行的 `python -m pytest -q tests`。
+- 排除 `tests/test_concurrency.py` 与 `tests/test_friend_audit_fixes.py`，二者由独立专项运行，避免重复或性能阈值受并行影响。
+- 将 pytest 子进程退出码原样返回；调用方可据此阻塞发布。
+- 新 CI 工作流直接运行 pytest 与专项测试，不把此兼容入口作为额外 legacy job。
 
 写新测试的约定：
 
@@ -1120,7 +1120,7 @@ Anysearch MCP JSON-RPC over httpx。`safe_search()` 失败返回 `""`（不阻�
 5. 要周期任务 → `on_tick` + `interval_sec`。
 6. 要配置 → 目录形态 + `_conf_schema.json` + 读 `self.plugin_config`。
 7. 写 `tests/test_myplugin.py`（参考 `tests/test_wifepicker.py` 的桩法）。
-8. `python tests/_run_all.py`；面板「插件管理」热重载验证。
+8. `python -m pytest -q tests`（或兼容入口 `python tests/_run_all.py`）；面板「插件管理」热重载验证。
 
 ### 加一个 LLM 工具
 1. 在插件里 `registry.register(LLMTool(tool_schema(...), handler))`。

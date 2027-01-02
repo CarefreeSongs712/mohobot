@@ -78,7 +78,7 @@ class _FakePlugins:
             raise RuntimeError("plugin error")
         return (True, f"来自 {bot_id} 的回复")
 
-    async def dispatch_observed(self, bot_id, event, raw):
+    async def dispatch_observed(self, bot_id, event, raw, *, allow_no_prefix=True):
         return (False, None)
 
 
@@ -218,7 +218,7 @@ class _SilentPlugins:
         self.called.append(bot_id)
         return (False, None)
 
-    async def dispatch_observed(self, bot_id, event, raw):
+    async def dispatch_observed(self, bot_id, event, raw, *, allow_no_prefix=True):
         return (False, None)
 
 

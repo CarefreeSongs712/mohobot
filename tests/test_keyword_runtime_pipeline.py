@@ -93,7 +93,7 @@ class _Plugins:
         self.trace.append(("perception", bot_id))
         return "offline perception"
 
-    async def dispatch_observed(self, bot_id, event, raw):
+    async def dispatch_observed(self, bot_id, event, raw, *, allow_no_prefix=True):
         self.trace.append(("observe", bot_id))
         return self.observed_reply is not None, self.observed_reply
 

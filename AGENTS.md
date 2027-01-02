@@ -49,17 +49,17 @@
 从仓库根执行，使用隔离的开发环境（`.venv/bin/python`）和临时数据：
 
 ```bash
-.venv/bin/python tests/_run_all.py
-.venv/bin/python tests/test_concurrency.py   # 全量 runner 排除，涉及并发/去重必须补跑
-.venv/bin/python tests/test_ban_pipeline.py  # runner 漏执行其 14 个类内用例
-.venv/bin/python tests/test_plugin_reload.py # runner 漏执行（只有 main）
+.venv/bin/python tests/_run_all.py         # 兼容入口，委托 pytest；新流程优先直接用 pytest
+.venv/bin/python tests/test_concurrency.py   # 兼容入口排除并发专项，涉及并发/去重必须补跑
+.venv/bin/python tests/test_ban_pipeline.py  # 额外直接入口，覆盖本文件的 unittest 与脚本主流程
+.venv/bin/python tests/test_plugin_reload.py # 额外直接入口（仅 main，不由 pytest 自动执行）
 .venv/bin/python tests/smoke_startup.py      # 修改装配/生命周期时补跑；mock 服务，无真实 sockets
 .venv/bin/python -m compileall -q main.py mohobot plugins review scripts tests
 ```
 
 工作区若含业务配置或运行数据，先确认相关测试是否可能写入相对路径 `./data`；优先使用临时目录或隔离副本，保留现有配置和数据。
 
-- 根测试主入口是自研 [_run_all.py](tests/_run_all.py)，按文件计数、导入错误可能中断全轮；不是统一 pytest 项目。它只发现模块顶层 test_*，不自动运行 unittest 类或 main，零用例文件也会记 PASS；封禁/消息主链修改要单独执行 `python tests/test_ban_pipeline.py`，不能把文件 PASS 当作覆盖证明。
+- 根测试使用 pytest；[_run_all.py](tests/_run_all.py) 仅是历史兼容转发入口。pytest 不会自动执行 unittest 类或模块 `__main__`，因此封禁/消息主链修改仍须单独执行 `python tests/test_ban_pipeline.py`，不能把 pytest 文件收集 PASS 当作该脚本入口已覆盖。
 - 修改主面板 JS 时提取内联脚本并执行 `node --check`；[_js_check.py](tests/_js_check.py) 仅辅助，不能用其零退出码证明语法正确。语法检查也不能替代页面行为验收。
 - 表情包插件有独立 pytest/ruff 测试，按其局部文档在插件目录运行；根 runner 不覆盖该套测试。
 - 如实报告执行命令、退出码、失败原因及未覆盖项。缺依赖不是通过；任何带日期的历史测试数字都不能替代当前实测。

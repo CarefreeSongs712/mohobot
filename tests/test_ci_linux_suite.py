@@ -10,6 +10,37 @@ ROOT = Path(__file__).resolve().parent.parent
 HARNESS = ROOT / "scripts" / "ci_linux_test_suite.sh"
 
 
+def test_legacy_runner_delegates_to_pytest_and_propagates_exit_code(monkeypatch) -> None:
+    import runpy
+    import sys
+
+    runner = ROOT / "tests" / "_run_all.py"
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        return subprocess.CompletedProcess(command, returncode=7)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(sys, "executable", "/test/python")
+    monkeypatch.setattr(sys, "argv", [str(runner)])
+    try:
+        runpy.run_path(str(runner), run_name="__main__")
+    except SystemExit as exc:
+        assert exc.code == 7
+    else:
+        raise AssertionError("legacy wrapper must propagate the pytest exit code")
+
+    command, kwargs = calls[0]
+    assert command == [
+        "/test/python", "-m", "pytest", "-q", "tests",
+        "--ignore=tests/test_concurrency.py",
+        "--ignore-glob=tests/test_friend_audit_fixes.py",
+    ]
+    assert kwargs["cwd"] == ROOT
+    assert kwargs["check"] is False
+
+
 def test_pytest_timeout_replaces_stale_success_junit_with_failure(tmp_path: Path) -> None:
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
@@ -35,7 +66,6 @@ def test_pytest_timeout_replaces_stale_success_junit_with_failure(tmp_path: Path
             **os.environ,
             "PYTHON_BIN": str(fake_python),
             "SKIP_DEPENDENCY_INSTALL": "true",
-            "RUN_LEGACY": "false",
         },
         text=True,
         capture_output=True,

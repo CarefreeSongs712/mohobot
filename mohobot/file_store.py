@@ -11,6 +11,7 @@ import json
 import os
 import stat
 import tempfile
+import time
 import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -255,6 +256,41 @@ def _fsync_parent_directory(directory: Path) -> None:
         os.close(directory_fd)
 
 
+def _replace_with_permission_retry(source: Path, destination: Path) -> None:
+    """Retry short Windows sharing violations a bounded number of times."""
+    delays = (0.01, 0.025, 0.05, 0.1)
+    for attempt in range(len(delays) + 1):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) != 5 or attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
+
+
+async def _replace_with_permission_retry_async(source: Path, destination: Path) -> None:
+    """Run bounded replace retries off-loop and drain the worker on cancellation."""
+    import asyncio
+
+    worker = asyncio.create_task(asyncio.to_thread(_replace_with_permission_retry, source, destination))
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                if current is not None:
+                    current.uncancel()
+            except Exception:
+                break
+        if worker.done() and not worker.cancelled():
+            worker.exception()  # retrieve a simultaneous replace failure
+        raise
+
+
 def _json_file_signature(path: Path) -> tuple[Any, ...] | None:
     """Return metadata plus a content digest; only ENOENT means missing."""
     try:
@@ -337,7 +373,7 @@ async def _json_write_if_unchanged_locked(
             raise OSError(f"conditional JSON write refuses symlink: {path}")
         if _json_file_signature(path) != expected_signature:
             return None
-        os.replace(temporary_path, path)
+        await _replace_with_permission_retry_async(temporary_path, path)
         if os.name != "nt":
             try:
                 _fsync_parent_directory(path.parent)
@@ -362,7 +398,7 @@ async def _json_write_if_unchanged_locked(
                                 os.fsync(stream.fileno())
                             if rollback_fd >= 0:
                                 os.close(rollback_fd)
-                            os.replace(rollback, path)
+                            await _replace_with_permission_retry_async(rollback, path)
                         finally:
                             if rollback_fd >= 0:
                                 os.close(rollback_fd)
@@ -391,6 +427,9 @@ async def _json_write_if_unchanged_locked(
         try:
             temporary_path.unlink()
         except FileNotFoundError:
+            pass
+        except OSError:
+            # The caller still receives the original write error; cleanup is best effort.
             pass
 
 

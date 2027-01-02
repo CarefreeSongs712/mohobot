@@ -718,13 +718,15 @@ class MessageHandler:
         # 但它的"消费"结果不生效 —— 不由本 bot 回复, 继续交由 gate 判定。
         if not ban_command and self._plugins is not None:
             try:
+                mention_restricted = (
+                    isinstance(event, GroupMessageEvent)
+                    and self._mention_restricts_command(bot_id, event)
+                )
                 observed_handled, observed_reply = await self._plugins.dispatch_observed(
-                    bot_id, event, raw
+                    bot_id, event, raw, allow_no_prefix=not mention_restricted,
                 )
                 if observed_handled:
-                    if isinstance(event, GroupMessageEvent) and self._mention_restricts_command(
-                        bot_id, event
-                    ):
+                    if mention_restricted:
                         logger.debug(
                             f"观察钩子消费被忽略: 指令定向给被 @ 的 bot, {bot_id} "
                             f"(group={event.group_id})"

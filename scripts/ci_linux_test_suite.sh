@@ -6,7 +6,6 @@ mkdir -p artifacts
 : > artifacts/test-summary.txt
 rm -f artifacts/junit.xml
 PYTHON_BIN=${PYTHON_BIN:-python}
-RUN_LEGACY=${RUN_LEGACY:-false}
 SKIP_DEPENDENCY_INSTALL=${SKIP_DEPENDENCY_INSTALL:-false}
 failures=0
 run_check() {
@@ -57,8 +56,5 @@ run_check friend-audit 3m "$PYTHON_BIN" -m pytest -q -p no:xdist \
 run_check plugin-reload 2m "$PYTHON_BIN" tests/test_plugin_reload.py
 run_check startup-smoke 3m "$PYTHON_BIN" tests/smoke_startup.py
 run_check concurrency 5m "$PYTHON_BIN" tests/test_concurrency.py
-if [ "$RUN_LEGACY" = true ]; then
-  run_check legacy-runner 8m "$PYTHON_BIN" tests/_run_all.py
-fi
 printf '\nTotal failed checks: %s\n' "$failures" | tee -a artifacts/test-summary.txt
 exit "$((failures > 0))"

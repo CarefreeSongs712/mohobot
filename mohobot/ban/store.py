@@ -26,7 +26,7 @@ from loguru import logger
 from mohobot.ban.models import UserDataList, UserDataModel
 from mohobot.file_store import (
     JsonWriteCompensatedError, JsonWriteRollbackError, _get_lock, _json_file_signature,
-    json_read, json_write_if_unchanged,
+    _replace_with_permission_retry, json_read, json_write_if_unchanged,
 )
 
 
@@ -114,6 +114,8 @@ class BanStore:
             return True
         if any(self._active_marker.parent.glob(".ban-transaction-active-*.tmp")):
             return True
+        if any(self._active_marker.parent.glob(".ban-transaction-state-*.tmp")):
+            return True
         return self._marker_state() not in (None, "healthy")
 
     def _marker_blocks_access(self) -> bool:
@@ -138,7 +140,8 @@ class BanStore:
                 marker.write("state=active\n")
                 marker.flush()
                 os.fsync(marker.fileno())
-            os.replace(marker_path, self._active_marker)
+            _replace_with_permission_retry(marker_path, self._active_marker)
+            marker_path = None
             self._fsync_directory(self._active_marker.parent)
             return True
         except OSError as exc:
@@ -146,9 +149,15 @@ class BanStore:
             return False
         finally:
             if marker_fd >= 0:
-                os.close(marker_fd)
+                try:
+                    os.close(marker_fd)
+                except OSError as cleanup_error:
+                    logger.warning("封禁活动临时标记句柄关闭失败: {}", cleanup_error)
             if marker_path is not None:
-                marker_path.unlink(missing_ok=True)
+                try:
+                    marker_path.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    logger.warning("封禁活动临时标记清理失败: {} ({})", marker_path, cleanup_error)
 
     def _clear_active_marker(self) -> bool:
         try:
@@ -224,17 +233,30 @@ class BanStore:
     ) -> bool:
         """Atomically persist the journal; only a durable healthy state opens access."""
         payload = f"state={state}\nfiles={','.join(path.name for path in paths)}\ndetail={detail}\n"
+        marker_path: Path | None = None
         try:
-            with self._transaction_marker_temp.open("x", encoding="utf-8") as marker:
+            fd, name = tempfile.mkstemp(
+                prefix=".ban-transaction-state-", suffix=".tmp",
+                dir=self._degraded_marker.parent,
+            )
+            marker_path = Path(name)
+            with os.fdopen(fd, "w", encoding="utf-8") as marker:
                 marker.write(payload)
                 marker.flush()
                 os.fsync(marker.fileno())
-            os.replace(self._transaction_marker_temp, self._degraded_marker)
+            _replace_with_permission_retry(marker_path, self._degraded_marker)
+            marker_path = None
             self._fsync_directory(self._degraded_marker.parent)
             return True
         except OSError as exc:
             logger.critical("封禁事务标记写入失败: {}", exc)
             return False
+        finally:
+            if marker_path is not None:
+                try:
+                    marker_path.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    logger.warning("封禁事务临时标记清理失败: {} ({})", marker_path, cleanup_error)
 
     def _begin_transaction(self, paths: list[Path]) -> bool:
         if self._transaction_active:
@@ -253,17 +275,38 @@ class BanStore:
         self._transaction_active = True
         return True
 
+    def _clear_orphan_marker_temps(self) -> bool:
+        """Clear only transaction temp files while holding the store lock."""
+        parent = self._active_marker.parent
+        patterns = (
+            ".ban-transaction-active-*.tmp",
+            ".ban-transaction-state-*.tmp",
+        )
+        try:
+            candidates = [parent / ".ban-transaction-state.tmp"]
+            for pattern in patterns:
+                candidates.extend(parent.glob(pattern))
+            for path in candidates:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.critical("无法清理封禁事务孤儿临时标记 {}: {}", path, exc)
+                    return False
+            self._fsync_directory(parent)
+            return True
+        except OSError as exc:
+            logger.critical("无法同步封禁事务孤儿标记清理: {}", exc)
+            return False
+
     def _begin_restore_transaction(self, paths: list[Path]) -> bool:
         """Validated backup restore is the only operation allowed to repair a sticky marker."""
         if self._transaction_active:
             return False
-        try:
-            self._transaction_marker_temp.unlink(missing_ok=True)
-            self._fsync_directory(self._degraded_marker.parent)
-        except OSError as exc:
-            logger.critical("无法准备封禁恢复事务标记: {}", exc)
-            return False
+        # Establish durable fail-closed intent before removing any orphan evidence.
         if not self._write_active_marker():
+            self._transaction_degraded = True
+            return False
+        if not self._clear_orphan_marker_temps():
             self._transaction_degraded = True
             return False
         if not self._write_marker_state("active", paths, "validated backup restore in progress"):
@@ -300,6 +343,10 @@ class BanStore:
         self._transaction_active = False
         self._transaction_degraded = False
         self._transaction_touched.clear()
+        if self._marker_blocks_access():
+            self._transaction_degraded = True
+            logger.critical("封禁事务收尾后仍检测到未清除的事务标记: {}", self._dir)
+            return False
         return True
 
     def _clear_degraded_marker(self) -> bool:
