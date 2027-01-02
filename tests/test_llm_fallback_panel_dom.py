@@ -146,18 +146,22 @@ const run = source => vm.runInContext(source, context);
   assert.match(fallbackBox.innerHTML, /gone-model（当前未登记，保留原值）/);
   assert.match(fallbackBox.innerHTML, /value="new-default"/);
 
-  // Switching modes and tabs retains each role's inactive ordered targets.
+  // Switching away from custom clears the hidden target list; switching back starts empty.
   run(`providerFallbackSetMode('primary_only');
        providerFallbackSelectRole('emotion');
        providerFallbackMoveTarget(0, 1);
        providerFallbackSelectRole('vision');
+       providerFallbackSetMode('primary_only');
        providerFallbackSelectRole('chat');
        providerFallbackSetMode('custom');`);
-  assert.match(fallbackBox.innerHTML, /missing-provider（当前未登记，保留原值）/);
-  const retained = JSON.parse(run('JSON.stringify(providerFallbackDraft.scenarios)'));
-  assert.deepEqual(retained.vision, {mode:'primary_only', targets:[{provider:'p1',model:'vision-v1'}]});
-  assert.deepEqual(retained.emotion, {mode:'custom', targets:[{provider:'p2',model:'emotion-v2'}]});
-  assert.deepEqual(retained.chat.targets.map(target => target.provider), ['p2','missing-provider']);
+  const cleared = JSON.parse(run('JSON.stringify(providerFallbackDraft.scenarios)'));
+  assert.deepEqual(cleared.vision, {mode:'primary_only', targets:[]});
+  assert.deepEqual(cleared.emotion, {mode:'custom', targets:[{provider:'p2',model:'emotion-v2'}]});
+  assert.deepEqual(cleared.chat.targets, []);
+  assert.doesNotMatch(fallbackBox.innerHTML, /missing-provider（当前未登记，保留原值）/);
+  run(`providerFallbackDraft.scenarios.vision = {
+    mode:'primary_only',targets:[{provider:'p1',model:'vision-v1'}],
+  };`);
 
   // Explicit target add, edit, reorder, and remove are deterministic.
   run(`providerFallbackDraft.scenarios.chat={mode:'custom',targets:[]};

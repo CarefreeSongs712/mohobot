@@ -398,6 +398,12 @@ def _normalize_llm_fallback_scenarios(value, *, strict: bool = False) -> dict[st
             invalid(f"{role}: 降级模式无效")
             result[role] = {"mode": "primary_only", "targets": []}
             continue
+        mode = policy["mode"]
+        if mode != "custom":
+            # Hidden legacy lists must not keep blocking provider edits after a
+            # role is switched back to inherit / primary_only.
+            result[role] = {"mode": mode, "targets": []}
+            continue
         raw_targets = policy.get("targets", [])
         if not isinstance(raw_targets, list):
             invalid(f"{role}: 备用名单必须是数组")
@@ -418,16 +424,18 @@ def _normalize_llm_fallback_scenarios(value, *, strict: bool = False) -> dict[st
                 continue
             seen.add(pair)
             targets.append({"provider": pair[0], "model": pair[1]})
-        result[role] = {"mode": policy["mode"], "targets": targets}
+        result[role] = {"mode": mode, "targets": targets}
     return result
 
 
 def validate_llm_fallback_references(scenarios: dict, providers: list[dict]) -> None:
-    """Check references against post-edit providers, including saved inactive lists."""
+    """Check active custom references against post-edit providers."""
     by_id = {provider["id"]: provider for provider in providers}
     for role, policy in scenarios.items():
+        if not isinstance(policy, dict) or policy.get("mode") != "custom":
+            continue
         seen = set()
-        for index, target in enumerate(policy["targets"], 1):
+        for index, target in enumerate(policy.get("targets") or [], 1):
             provider = by_id.get(target["provider"])
             label = f"{role}: 第 {index} 个备用项"
             if provider is None:

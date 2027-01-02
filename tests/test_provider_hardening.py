@@ -372,6 +372,43 @@ def test_put_providers_explicitly_clears_models_or_rejects_dangling_fallback():
         assert by["snowluma"]["api_key"] == "sk-SUPER-SECRET-snow"
 
 
+def test_legacy_inactive_fallback_targets_do_not_block_provider_edits():
+    """Issue #255: hidden targets left by an inherit/primary_only role must not block saves."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        cfg_path = tmp / "global.yaml"
+        cfg = GlobalConfig()
+        cfg.llm = _llm()
+        cfg.llm.providers[0]["models"] = ["gpt-4o", "claude-sonnet-4"]
+        # Simulate config residue written by an older panel build.
+        cfg.llm.fallback.scenarios = {
+            "vision": {"mode": "primary_only", "targets": [{"provider": "snowluma", "model": "claude-sonnet-4"}]},
+        }
+        cfg.save(cfg_path)
+        raw = cfg_path.read_text(encoding="utf-8")
+        assert "claude-sonnet-4" in raw
+
+        loaded = GlobalConfig.load(cfg_path)
+        assert loaded.llm.fallback.scenarios == {
+            "vision": {"mode": "primary_only", "targets": []},
+        }
+        loaded.save(cfg_path)
+
+        client, auth, cfg_path = _panel(tmp, loaded)
+        payload = {"data": {"providers": [
+            {"id": "snowluma", "name": "S", "base_url": "https://snow.example/v1",
+             "api_key": "", "models": [], "models_explicit": True},
+            {"id": "deepseek", "name": "D", "base_url": "https://api.deepseek.com",
+             "api_key": "", "models": ["deepseek-chat"], "models_explicit": True},
+        ]}}
+        accepted = client.put("/api/providers", headers=auth, json=payload)
+        assert accepted.status_code == 200, accepted.text
+        reloaded = GlobalConfig.load(cfg_path)
+        by = {p["id"]: p for p in reloaded.llm.providers}
+        assert by["snowluma"]["models"] == []
+        assert reloaded.llm.fallback.scenarios["vision"]["targets"] == []
+
+
 # ── P3: 前端静态断言(缓存刷新/失败不清空) ─────────────────
 
 def test_frontend_refreshes_provider_cache_safely():
